@@ -1,0 +1,6 @@
+name = "agentdm"
+compatibility_date = "2026-11-01"
+routes = [{ pattern = "agentdm.milliways.ai", custom_domain = true }]
+
+[assets]
+directory = "."
