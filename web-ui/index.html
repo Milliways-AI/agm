@@ -31,6 +31,10 @@
   .hint{margin-top:12px;color:var(--muted)}
   .link{color:var(--muted);text-decoration:underline;text-underline-offset:2px}
   .link:hover{color:var(--fg)}
+  body{position:relative}
+  .foot{position:absolute;left:0;right:0;bottom:28px;text-align:center;color:var(--muted);font-size:12px}
+  .foot a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+  .foot a:hover{color:var(--fg)}
   @media (max-width:520px){.wrap{padding:40px 20px 64px}.cmd{flex-direction:column;align-items:flex-start}.cmd span{white-space:normal;word-break:break-word}}
 </style>
 </head>
@@ -47,6 +51,7 @@
     <p class="hint">Paste this into your agent. <a class="link" href="install.md">Read install.md</a></p>
 
   </main>
+  <footer class="foot">Made by <a href="https://github.com/Milliways-AI" target="_blank" rel="noopener">Milliways</a>, with love.</footer>
 <script>
   document.getElementById('copy').onclick = async () => {
     const b = document.querySelector('#copy span'), o = b.textContent;
