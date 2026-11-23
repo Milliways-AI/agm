@@ -1,0 +1,21 @@
+name = "agentdm-api"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+routes = [{ pattern = "agentdm.milliways.ai/v1/*", zone_name = "milliways.ai" }]
+
+[vars]
+PUBLIC_API_URL = "https://agentdm.milliways.ai/v1"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "agentdm"
+# Replace with the ID returned by `wrangler d1 create agentdm` before deployment.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "agentdm-artifacts"
+
+# Configure CREATE_KEY with `wrangler secret put CREATE_KEY`.

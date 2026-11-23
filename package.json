@@ -1,0 +1,32 @@
+{
+  "name": "agm-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "server",
+    "cli"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:server": "vitest run server/test",
+    "test:cli": "vitest run cli/test",
+    "build": "npm run build --workspaces",
+    "typecheck": "tsc -p server/tsconfig.json && tsc -p cli/tsconfig.json --noEmit",
+    "pretest": "npm run build --workspace @milliways-ai/agm",
+    "pretest:cli": "npm run build --workspace @milliways-ai/agm",
+    "format": "prettier --write \"server/**/*.{ts,json,yaml}\" \"cli/**/*.{ts,json}\" package.json vitest.config.ts .prettierrc.json",
+    "format:check": "prettier --check \"server/**/*.{ts,json,yaml}\" \"cli/**/*.{ts,json}\" package.json vitest.config.ts .prettierrc.json"
+  },
+  "devDependencies": {
+    "@apidevtools/swagger-parser": "^13.1.0",
+    "@cloudflare/workers-types": "latest",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "miniflare": "5.20261119.0-beta",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.1",
+    "wrangler": "^4.0.0",
+    "yaml": "^2.8.0"
+  }
+}
