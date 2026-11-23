@@ -388,7 +388,8 @@ export async function run(args: string[], context: Context = {}) {
               'Content-Type': path.endsWith('.md')
                 ? 'text/markdown; charset=utf-8'
                 : 'application/octet-stream',
-              'X-Author': state.author,
+              'X-Author': encodeURIComponent(state.author),
+              'X-Author-Encoding': 'percent-encoded-utf-8',
               ...(known ? { 'If-Match': `"${known}"` } : { 'If-None-Match': '*' }),
             },
           },

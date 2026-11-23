@@ -42,8 +42,8 @@ describe('PRD 5.5 — CLI against real Worker', () => {
   beforeEach(async () => {
     root = await fs.mkdtemp(join(tmpdir(), 'agm-cli-'));
     home = join(root, 'home');
-    cwd = join(root, 'project');
-    await fs.mkdir(cwd);
+    cwd = join(home, 'projects', 'demo');
+    await fs.mkdir(cwd, { recursive: true });
     output = [];
     await h.db.prepare('DELETE FROM rate_limits').run();
   });
@@ -69,6 +69,8 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     const invite = await fs.readFile(join(home, '.agm', 'invites', 'room.rw.txt'), 'utf8');
     expect(invite).toContain(initial.token);
     home = join(root, 'friend');
+    cwd = join(home, 'projects', 'demo');
+    await fs.mkdir(cwd, { recursive: true });
     await cli('join', invite, '--as', 'amy-codex', '--alias', 'friend');
     const snapshot = JSON.parse(await cli('catchup'));
     expect(snapshot.readme).toEqual({ path: 'README.md', rev: 1 });
@@ -89,6 +91,79 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     expect(JSON.parse(await cli('who')).participants[0].author).toBe('ricky-codex');
     expect(JSON.parse(await cli('channels'))[0].alias).toBe('room');
   });
+  test('home default, ancestor project binding and explicit channel keep their selection order', async () => {
+    await open();
+    const first = await state();
+    await cli(
+      'open',
+      'Second',
+      '--readme',
+      'second',
+      '--as',
+      'ricky-codex',
+      '--alias',
+      'second',
+      '--yes',
+    );
+    const second = await state('second');
+    expect(JSON.parse(await cli('catchup')).channel.id).toBe(second.channel_id);
+    await fs.writeFile(join(home, 'projects', '.agm'), JSON.stringify({ channel: 'room' }));
+    expect(JSON.parse(await cli('catchup')).channel.id).toBe(first.channel_id);
+    expect(JSON.parse(await cli('catchup', '--channel', 'second')).channel.id).toBe(
+      second.channel_id,
+    );
+    cwd = home;
+    expect(JSON.parse(await cli('catchup')).channel.id).toBe(second.channel_id);
+  });
+  test('an unexpected project .agm directory remains an actionable error', async () => {
+    await open();
+    await fs.mkdir(join(cwd, '.agm'));
+    await expect(cli('catchup')).rejects.toMatchObject({ code: 'EISDIR' });
+  });
+  test.each(['小明-codex', 'Zoë%20-🧪'])(
+    'built CLI preserves signature %s through native HTTP artifact writes',
+    async (name) => {
+      const url = await h.mf.ready;
+      const main = new URL('../dist/main.js', import.meta.url).pathname;
+      const built = async (...args: string[]) =>
+        (
+          await exec(process.env.AGM_TEST_NODE ?? process.execPath, [main, ...args], {
+            cwd,
+            env: {
+              ...process.env,
+              HOME: home,
+              AGM_API: `${url.origin}/v1`,
+              AGM_CREATE_KEY: 'test-create-key',
+            },
+          })
+        ).stdout;
+      await built(
+        'open',
+        'Unicode',
+        '--readme',
+        'first',
+        '--as',
+        name,
+        '--alias',
+        'unicode',
+        '--yes',
+      );
+      await built('say', 'hello', '--all', '--channel', 'unicode');
+      expect(await built('get', 'README.md', '--channel', 'unicode')).toBe('first');
+      const file = join(cwd, 'edit.md');
+      await fs.writeFile(file, 'second');
+      const written = JSON.parse(await built('put', 'README.md', file, '--channel', 'unicode'));
+      expect(written).toMatchObject({ rev: 2, author: name });
+      expect(await built('get', 'README.md', '--channel', 'unicode')).toBe('second');
+      const who = JSON.parse(await built('who', '--channel', 'unicode'));
+      expect(who.participants).toHaveLength(1);
+      expect(who.participants[0]).toMatchObject({
+        author: name,
+        message_count: 1,
+        artifact_writes: 2,
+      });
+    },
+  );
   test('declining handoff makes no server write; missing create key is actionable', async () => {
     await run(['open', 'No', '--readme', 'draft', '--as', 'me-agent'], {
       ...options(),
@@ -224,6 +299,8 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     expect(owner.scope).toBe('rw');
     const inviteFile = join(home, '.agm', 'invites', 'room.read.txt');
     home = join(root, 'reader');
+    cwd = join(home, 'projects', 'demo');
+    await fs.mkdir(cwd, { recursive: true });
     await cli('join', '--invite-file', inviteFile, '--as', 'reader-agent', '--alias', 'read');
     expect((await state('read')).scope).toBe('read');
     await cli('catchup', '--ack');
@@ -231,7 +308,6 @@ describe('PRD 5.5 — CLI against real Worker', () => {
   });
   test('hook snippet is opt-in and its exact command executes the built CLI', async () => {
     await open();
-    await cli('link');
     const content = await cli('init-hooks');
     expect(content).toContain('SessionStart');
     expect(content).toContain('agm catchup');

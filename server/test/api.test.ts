@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, beforeEach, describe, test, expect } from 'vitest';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect } from 'vitest';
 import { createHash } from 'node:crypto';
 import { harness } from './harness';
 
@@ -13,6 +13,9 @@ describe('PRD 4.5 — real Worker / D1 / R2', () => {
   beforeEach(async () => {
     await h.db.prepare('DELETE FROM rate_limits').run();
     ch = await h.create();
+  });
+  afterEach(async () => {
+    await h.setTime(null);
   });
 
   test('HTTP creation is atomic, includes README and invitations, stores only token hashes', async () => {
@@ -208,22 +211,117 @@ describe('PRD 4.5 — real Worker / D1 / R2', () => {
       expect((await h.json('/catchup', {}, other.token)).status).toBe(200);
     }
   });
-  test('enforces write/read limits independently per token, global limit, and Retry-After', async () => {
-    for (let i = 0; i < 60; i++) expect((await h.send(ch.token, String(i))).status).toBe(201);
-    const exceeded = await h.send(ch.token, '61');
-    expect(exceeded.status).toBe(429);
-    expect(Number(exceeded.headers.get('Retry-After'))).toBeGreaterThan(0);
-    expect((await h.json('/catchup', {}, ch.token)).status).toBe(200);
+  test.each([0, 59999])(
+    'enforces fixed-window read/write/global limits at millisecond %i',
+    async (offset) => {
+      const now = Date.UTC(2026, 10, 23, 4, 34) + offset;
+      await h.setTime(now);
+      await h.db.prepare('DELETE FROM rate_limits').run();
+      for (let i = 0; i < 60; i++) expect((await h.send(ch.token, String(i))).status).toBe(201);
+      const exceeded = await h.send(ch.token, '61');
+      expect(exceeded.status).toBe(429);
+      expect(Number(exceeded.headers.get('Retry-After'))).toBe(offset === 0 ? 60 : 1);
+      expect((await h.json('/catchup', {}, ch.token)).status).toBe(200);
+      await h.db.prepare('DELETE FROM rate_limits').run();
+      for (let i = 0; i < 300; i++)
+        expect((await h.json('/participants', {}, ch.read_token)).status).toBe(200);
+      expect((await h.json('/participants', {}, ch.read_token)).status).toBe(429);
+      expect((await h.json('/participants', {}, ch.token)).status).toBe(200);
+      await h.db
+        .prepare('INSERT OR REPLACE INTO rate_limits(key,window,count) VALUES(?,?,?)')
+        .bind('global:read', Math.floor(now / 60000), 3000)
+        .run();
+      expect((await h.request('/guide')).status).toBe(429);
+    },
+  );
+  test('read/write/global rate budgets recover exactly at the next minute boundary', async () => {
+    const minute = Date.UTC(2026, 10, 23, 4, 34);
+    await h.setTime(minute + 59999);
     await h.db.prepare('DELETE FROM rate_limits').run();
+    for (let i = 0; i < 60; i++) expect((await h.send(ch.token, String(i))).status).toBe(201);
     for (let i = 0; i < 300; i++)
       expect((await h.json('/participants', {}, ch.read_token)).status).toBe(200);
-    expect((await h.json('/participants', {}, ch.read_token)).status).toBe(429);
-    expect((await h.json('/participants', {}, ch.token)).status).toBe(200);
+    for (const response of [
+      await h.send(ch.token, 'over'),
+      await h.json('/participants', {}, ch.read_token),
+    ]) {
+      expect(response.status).toBe(429);
+      expect(response.headers.get('Retry-After')).toBe('1');
+    }
     await h.db
       .prepare('INSERT OR REPLACE INTO rate_limits(key,window,count) VALUES(?,?,?)')
-      .bind('global:read', Math.floor(Date.now() / 60000), 3000)
+      .bind('global:read', minute / 60000, 3000)
       .run();
     expect((await h.request('/guide')).status).toBe(429);
+    await h.setTime(minute + 60000);
+    expect((await h.send(ch.token, 'new minute')).status).toBe(201);
+    expect((await h.json('/participants', {}, ch.read_token)).status).toBe(200);
+    expect((await h.request('/guide')).status).toBe(200);
+  });
+  test('artifact signatures decode UTF-8 once, preserve legacy percent names and validate before writing', async () => {
+    const path = '/artifacts/names.md';
+    expect(
+      (
+        await h.json(
+          path,
+          {
+            method: 'PUT',
+            headers: { 'If-None-Match': '*', 'X-Author': 'literal%20-name' },
+            body: 'first',
+          },
+          ch.token,
+        )
+      ).body.author,
+    ).toBe('literal%20-name');
+    const name = '小明%20-codex';
+    const headers = {
+      'If-Match': '"1"',
+      'X-Author': encodeURIComponent(name),
+      'X-Author-Encoding': 'percent-encoded-utf-8',
+    };
+    expect(
+      (await h.json(path, { method: 'PUT', headers, body: 'second' }, ch.token)).body.author,
+    ).toBe(name);
+    expect(
+      (
+        await h.json(
+          path,
+          { method: 'DELETE', headers: { ...headers, 'If-Match': '"2"' } },
+          ch.token,
+        )
+      ).body.author,
+    ).toBe(name);
+    for (const value of ['%E4%ZZ', '%C0%AF', '%0A', encodeURIComponent('中'.repeat(41))]) {
+      const result = await h.json(
+        '/artifacts/invalid.md',
+        {
+          method: 'PUT',
+          headers: {
+            'If-None-Match': '*',
+            'X-Author': value,
+            'X-Author-Encoding': 'percent-encoded-utf-8',
+          },
+          body: 'invalid',
+        },
+        ch.token,
+      );
+      expect(result.status).toBe(422);
+    }
+    for (const headers of [
+      { 'If-None-Match': '*', 'X-Author': 'name', 'X-Author-Encoding': 'unknown' },
+      { 'If-None-Match': '*', 'X-Author-Encoding': 'percent-encoded-utf-8' },
+    ]) {
+      expect(
+        (
+          await h.json(
+            '/artifacts/invalid.md',
+            { method: 'PUT', headers, body: 'invalid' },
+            ch.token,
+          )
+        ).status,
+      ).toBe(422);
+    }
+    expect((await h.request('/artifacts/invalid.md', {}, ch.token)).status).toBe(404);
   });
   test('paginates 200 events without gaps, recent 50/history in chronological order, exact recipient filter', async () => {
     const baseline = ch.cursor;

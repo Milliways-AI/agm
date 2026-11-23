@@ -1,5 +1,5 @@
 import { promises as fs, constants } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export interface State {
@@ -85,13 +85,18 @@ export class Store {
   }
   async current(alias?: string) {
     if (alias) return aliasName(alias);
-    let directory = this.cwd;
+    let directory = resolve(this.cwd);
     while (true) {
-      try {
-        const config = await readJSON<{ channel: string }>(join(directory, '.agm'));
-        return aliasName(config.channel);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const candidate = join(directory, '.agm');
+      // ~/.agm is our private state directory, not a project binding file.
+      // Other malformed project bindings must still surface as errors.
+      if (candidate !== resolve(this.root)) {
+        try {
+          const config = await readJSON<{ channel: string }>(candidate);
+          return aliasName(config.channel);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        }
       }
       const parent = dirname(directory);
       if (parent === directory) break;

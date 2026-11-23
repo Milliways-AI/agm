@@ -52,6 +52,22 @@ export function author(value: unknown): string {
     fail(422, 'validation_error', 'author must be 1–40 characters and cannot be *.');
   return value;
 }
+export function artifactAuthor(headers: Headers): string {
+  const value = headers.get('X-Author');
+  const encoding = headers.get('X-Author-Encoding');
+  // An explicit encoding marker preserves literal percent signs in existing
+  // clients' plain X-Author headers. Decode once, then validate the signature.
+  if (encoding === null) return author(value ?? 'anonymous');
+  if (encoding !== 'percent-encoded-utf-8' || value === null)
+    fail(422, 'validation_error', 'X-Author-Encoding requires X-Author and percent-encoded-utf-8.');
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    fail(422, 'validation_error', 'X-Author must contain valid percent-encoded UTF-8.');
+  }
+  return author(decoded);
+}
 export function pathName(value: unknown): string {
   if (
     typeof value !== 'string' ||

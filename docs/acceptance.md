@@ -12,15 +12,17 @@ Run from the root: `npm ci`, `npm run typecheck`, `npm test`, `npm run build`, `
 | Concurrent writes | `concurrent PUTs yield one winner…`: simultaneous rev-1 writes => 200/409, current_rev 2, 428, no loser R2 object | None |
 | History | `history retains exact bytes/hash…`: old content, SHA-256 and ETag after update and deletion | None |
 | Read-only | `read-only token reads…`: catchup/read allowed, message/put/delete/rotate all 403 | None |
-| Author/recipients | `validates author, recipients…`: missing/invalid fields 422, unknown name 201 + warning | None |
+| Author/recipients | `validates author, recipients…`: missing/invalid fields 422, unknown name 201 + warning; artifact header tests preserve Unicode and literal percent names on PUT/DELETE, reject malformed encoding | None |
 | To me | Incremental and pagination tests assert exact IDs; broadcasts excluded | None |
 | Participants | Incremental test checks new signature, message_count and artifact_writes | None |
 | Idempotency | `idempotency is atomic…`: 5 concurrent retries create one message/event/count; cross-channel and expiry checks | None |
 | Isolation/rotation | `channel tokens cannot cross-read…`: scoped paths/replies, rw/read rotation, old tokens 401 | None |
-| Rate limit | `enforces write/read limits…`: real 61st write / 301st read => 429, Retry-After, separate/global buckets | None |
+| Rate limit | `enforces fixed-window…`: real 61st write / 301st read => 429 at frozen millisecond 0 and 59999, exact Retry-After, separate/global buckets; `budgets recover…` advances 1 ms into the next minute and checks recovery | None |
 | Guide learning | `guide contains 4.3(a–g)…`: text content, invite parsing, initial catchup and first write | Give only an invitation to an unfamiliar agent and verify independent onboarding; automation is not a claim of actual agent learning |
 
 Additional checks cover 200-event pagination without gaps, chronological history, prefix filtering, Unicode paths, malformed inputs, 10 MiB and concurrent 1 GiB quota enforcement, tombstones, OpenAPI schema validation and initial snapshots.
+
+The test harness controls `Date.now` inside workerd using `server/test/worker.ts`, resetting it after each API case. Production builds and Wrangler use `server/src/index.ts` directly; no test clock route or override ships.
 
 ## PRD 5.5
 
@@ -35,6 +37,8 @@ Additional checks cover 200-event pagination without gaps, chronological history
 | Hook | `hook snippet is opt-in…`: exact generated command runs the built `agm` in a separate process against the Worker; no host config edits | Apply/review snippet and start a real Claude Code session; confirm output appears in context |
 
 Additional CLI coverage: install-page command aliases, confirmation cancellation, missing create key, explicit/default reply recipients, refs, read-only joins, selection, full pagination, network failure and credential redirect rejection. To run the hook subprocess on an additional Node binary, set `AGM_TEST_NODE=/absolute/path/to/node` when running the CLI suite; this does not change the Node version running Vitest/Miniflare.
+
+Review regressions use projects under the test home (`~/projects/demo`), verify global/ancestor/explicit selection priority, and execute the generated hook without a project binding. Separate built CLI processes use native HTTP fetch for `open → say → get → put → get → who` with `小明-codex` and `Zoë%20-🧪`, checking that messages/artifacts belong to the same participant. `AGM_TEST_NODE` also selects the Node version for these processes. These automated checks do not complete the manual PRD 5.5 handoff acceptance.
 
 ## Suggested manual acceptance (about 10–15 minutes)
 

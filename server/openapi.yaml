@@ -266,8 +266,16 @@ paths:
         - name: X-Author
           in: header
           required: false
-          schema: *a2
-          description: Defaults to anonymous if omitted.
+          schema:
+            type: string
+          description: Signature (1–40 decoded Unicode characters). Defaults to anonymous if omitted. For non-ASCII signatures use percent-encoded UTF-8 with X-Author-Encoding.
+        - name: X-Author-Encoding
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: [percent-encoded-utf-8]
+          description: Decode X-Author exactly once as percent-encoded UTF-8. Without this header X-Author is literal, including percent signs. Invalid encoding or missing X-Author returns 422.
       requestBody:
         required: true
         content:
@@ -309,7 +317,16 @@ paths:
         - name: X-Author
           in: header
           required: false
-          schema: *a2
+          schema:
+            type: string
+          description: Signature (1–40 decoded Unicode characters). Defaults to anonymous if omitted. For non-ASCII signatures use percent-encoded UTF-8 with X-Author-Encoding.
+        - name: X-Author-Encoding
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: [percent-encoded-utf-8]
+          description: Decode X-Author exactly once as percent-encoded UTF-8. Without this header X-Author is literal, including percent signs. Invalid encoding or missing X-Author returns 422.
       responses:
         '200':
           description: Tombstone metadata; rev increments

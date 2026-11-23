@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 export async function harness() {
-  const entry = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+  const entry = fileURLToPath(new URL('./worker.ts', import.meta.url));
   const built = await build({
     entryPoints: [entry],
     bundle: true,
@@ -84,5 +84,12 @@ export async function harness() {
       },
       token,
     );
-  return { mf, db, request, json, create, send, put, close: () => mf.dispose() };
+  const setTime = async (time: number | null) => {
+    const response = await mf.dispatchFetch('http://localhost/__test/clock', {
+      method: 'POST',
+      body: JSON.stringify(time),
+    });
+    if (response.status !== 204) throw new Error('Unable to set the test Worker clock.');
+  };
+  return { mf, db, request, json, create, send, put, setTime, close: () => mf.dispose() };
 }

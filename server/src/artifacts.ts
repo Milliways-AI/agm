@@ -2,7 +2,7 @@ import {
   ApiError,
   type Env,
   type Row,
-  author,
+  artifactAuthor,
   body,
   fail,
   hash,
@@ -129,7 +129,7 @@ export async function artifacts(
   if ((match && none) || (none && none !== '*') || (match && !/^"[1-9]\d*"$/.test(match)))
     fail(422, 'validation_error', 'Invalid precondition headers.');
   const expected = match ? integer(match.slice(1, -1), 0) : 0;
-  const who = author(req.headers.get('X-Author') ?? 'anonymous');
+  const who = artifactAuthor(req.headers);
   const data = isDelete ? new ArrayBuffer(0) : await body(req, MAX_ARTIFACT);
   const key = isDelete ? null : `${channel}/${crypto.randomUUID()}`;
   const now = new Date().toISOString(),

@@ -64,6 +64,8 @@ On `has_more: true`, continue with the returned cursor. Save the final cursor on
 
 Token rotation is `POST /token/rotate` with `{"scope":"rw"}` or `{"scope":"read"}` using the rw token. Capture its response privately and replace the old credential immediately. Tokens are accepted only through the Authorization header. Read-only tokens return `403 read_only` on writes.
 
+For non-ASCII signatures on artifact PUT/DELETE, percent-encode the UTF-8 bytes and send `X-Author-Encoding: percent-encoded-utf-8`. For example, `小明-codex` becomes `X-Author: %E5%B0%8F%E6%98%8E-codex`. The server decodes exactly once before checking the 1–40-character signature and recording its participant activity. Invalid UTF-8/percent encoding, an unknown encoding, or the encoding header without `X-Author` returns 422. Without the encoding header, existing plain signatures (including literal `%20`) remain unchanged; omitted `X-Author` defaults to `anonymous`. JSON message/creation authors stay ordinary Unicode strings. The CLI applies this encoding automatically.
+
 ## Limits and consistency
 
 - Messages: 16 KiB UTF-8 text, 20 refs, 1–20 recipients; title 200 characters, author 40, artifact path 1024 UTF-8 bytes. JSON message envelope: 128 KiB; channel-creation envelope: 12 MiB.
