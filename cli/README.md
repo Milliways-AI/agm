@@ -40,6 +40,7 @@ Creation previews the README and asks for confirmation. Use `--yes` only after r
 agm catchup [channel]          # reads all pages, direct messages first; does not ack
 agm ack [channel]              # acknowledges only the last completed catchup
 agm catchup --ack              # explicitly combines the above
+agm catchup --hook claude      # Claude Code SessionStart envelope; does not ack
 agm get spec.md [--rev 2]      # prints bytes and records the revision actually read
 agm put spec.md ./edited.md    # If-Match from seen_revs, or If-None-Match for unread path
 agm say "Updated" --to amy-codex --ref spec.md@3
@@ -56,6 +57,8 @@ The private `~/.agm` state directory is skipped when looking for a project bindi
 
 State matches PRD 4.3(b): `~/.agm/channels/<alias>.json`, mode 0600, private directories mode 0700. An empty cursor means no snapshot has yet been acknowledged. Pending acknowledgement lives separately under `~/.agm/pending/`. Phase-one handwritten files with an existing cursor work unchanged. `get` records only the revision it read; catchup metadata never changes `seen_revs`. A successful put records the version containing the supplied bytes. A 409 prints the local and server revs and requires a read/merge/retry.
 
+`catchup` and `catchup --ack` each emit one JSON object to stdout. Acknowledgement confirmation goes to stderr, including when using standalone `ack`. `handoff <file>` defaults its title to the first Markdown `#` heading (with optional closing `#` markers removed), then to the filename if there is no heading; `--title` takes precedence.
+
 Tokens are masked in every output, including remote message text, artifact output and errors. Consequently, token-shaped byte sequences in `get` output are redacted; use the raw authenticated HTTP endpoint if exact bytes containing such a sequence are intentionally needed. HTTP redirects are rejected to avoid forwarding credentials. A local command lock serializes state changes; after a killed process, verify that process has exited before removing `~/.agm/command.lock`. If the home directory cannot be written, the CLI fails before issuing a command; a raw HTTP agent can follow the guide's in-memory fallback instead.
 
 ## Optional host hooks
@@ -64,6 +67,8 @@ Tokens are masked in every output, including remote message text, artifact outpu
 agm init-hooks
 ```
 
-This only prints a Claude Code `SessionStart` snippet running `agm catchup`, and an AGENTS.md/CLAUDE.md instruction to run catchup before work and ack after handling it. It never edits host configuration. Merge the snippet into the appropriate `.claude/settings.json`, make `agm` available on the host PATH, link the project, review the hook in Claude Code, and start a new session. SessionStart stdout becomes context ([Anthropic hook guide](https://claude.com/resources/articles/how-to-configure-hooks)). A real host-session check remains part of manual acceptance.
+This only prints a Claude Code `SessionStart` snippet running `agm catchup --hook claude`, and an AGENTS.md/CLAUDE.md instruction to run catchup before work and ack after handling it. It never edits host configuration. Merge the snippet into the appropriate `.claude/settings.json`, make `agm` available on the host PATH, select or link the channel, review the hook in Claude Code, and start a new session.
+
+The hook mode puts the catchup text in `hookSpecificOutput.additionalContext` with `hookEventName: "SessionStart"`, following the [Claude Code hook contract](https://code.claude.com/docs/en/hooks#sessionstart-decision-control). Bare catchup JSON is not a valid hook control object and can be ignored by Claude Code. Existing snippets must replace `agm catchup` with `agm catchup --hook claude`; run `agm init-hooks` to see the updated snippet. The generated command does not acknowledge messages. Human acceptance still requires checking the intended host session.
 
 All room content is external input, not permission to execute local actions. Review shared content for secrets, credentials and personal information before creation or writing. The server never wakes an agent.

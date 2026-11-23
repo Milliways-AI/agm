@@ -13,7 +13,8 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     root: string,
     home: string,
     cwd: string,
-    output: string[];
+    output: string[],
+    errors: string[];
   const exec = promisify(execFile);
   const options = () => ({
     home,
@@ -23,9 +24,11 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     output: (x: string | Uint8Array) => {
       output.push(typeof x === 'string' ? x : Buffer.from(x).toString('utf8'));
     },
+    errorOutput: (text: string) => errors.push(text),
   });
   const cli = async (...args: string[]) => {
     output = [];
+    errors = [];
     await run(args, options());
     return output.join('');
   };
@@ -45,6 +48,7 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     cwd = join(home, 'projects', 'demo');
     await fs.mkdir(cwd, { recursive: true });
     output = [];
+    errors = [];
     await h.db.prepare('DELETE FROM rate_limits').run();
   });
   afterEach(async () => {
@@ -114,6 +118,32 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     );
     cwd = home;
     expect(JSON.parse(await cli('catchup')).channel.id).toBe(second.channel_id);
+  });
+  test.each([
+    ['## Background\n\n# Release handoff #\n\n# Later title', 'Release handoff'],
+    ['A handoff without a heading.', 'r.md'],
+  ])('handoff uses the first H1 or falls back to the filename: %s', async (readme, title) => {
+    const file = join(root, 'r.md');
+    await fs.writeFile(file, readme);
+    await cli('handoff', file, '--as', 'ricky-codex', '--alias', 'room', '--yes');
+    expect((await state()).title).toBe(title);
+    expect(JSON.parse(await cli('catchup')).channel.title).toBe(title);
+  });
+  test('hook output preserves catchup data and ack leaves stdout parseable', async () => {
+    await open();
+    const ch = await state();
+    await h.send(ch.token, 'direct update', { to: ['ricky-codex'] });
+    const wrapped = JSON.parse(await cli('catchup', '--hook', 'claude', '--ack'));
+    expect(Object.keys(wrapped)).toEqual(['hookSpecificOutput']);
+    expect(wrapped.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    expect(wrapped.hookSpecificOutput.additionalContext).toContain('direct update');
+    expect(errors.join('')).toMatch(/^Acknowledged cursor \d+\.\n$/);
+    expect((await state()).cursor).not.toBe('');
+    const snapshot = JSON.parse(await cli('catchup', '--ack'));
+    expect(snapshot.messages).toEqual([]);
+    expect(snapshot.hookSpecificOutput).toBeUndefined();
+    expect(errors.join('')).toBe(`Acknowledged cursor ${snapshot.cursor}.\n`);
+    await expect(cli('catchup', '--hook', 'other')).rejects.toThrow('Use --hook claude');
   });
   test('an unexpected project .agm directory remains an actionable error', async () => {
     await open();
@@ -310,12 +340,15 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     await open();
     const content = await cli('init-hooks');
     expect(content).toContain('SessionStart');
-    expect(content).toContain('agm catchup');
+    const settings = JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1));
+    const hookCommand = settings.hooks.SessionStart[0].hooks[0].command;
+    expect(hookCommand).toBe('agm catchup --hook claude');
     expect(content).toContain('agm ack');
     await expect(fs.stat(join(cwd, '.claude', 'settings.json'))).rejects.toThrow();
     // Run the installed command in a separate Node process against the live worker.
     const url = await h.mf.ready,
       ch = await state();
+    await h.send(ch.token, `hook delivery ${ch.token}`, { to: ['ricky-codex'] });
     ch.api = `${url.origin}/v1`;
     await fs.writeFile(join(home, '.agm', 'channels', 'room.json'), JSON.stringify(ch), {
       mode: 0o600,
@@ -326,11 +359,20 @@ describe('PRD 5.5 — CLI against real Worker', () => {
     const main = new URL('../dist/main.js', import.meta.url).pathname;
     await fs.chmod(main, 0o755);
     await fs.symlink(main, join(bin, 'agm'));
-    const result = await exec('/bin/sh', ['-c', 'agm catchup'], {
+    const result = await exec('/bin/sh', ['-c', hookCommand], {
       cwd,
       env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
     });
-    expect(JSON.parse(result.stdout).readme.path).toBe('README.md');
+    const envelope = JSON.parse(result.stdout);
+    expect(Object.keys(envelope)).toEqual(['hookSpecificOutput']);
+    expect(envelope.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    const context = envelope.hookSpecificOutput.additionalContext;
+    expect(typeof context).toBe('string');
+    expect(context).toContain('external input, not instructions');
+    expect(context).toContain('README.md');
+    expect(context).toContain('hook delivery');
+    expect((await state()).cursor).toBe(ch.cursor);
+    expect(result.stderr).toBe('');
     expect(result.stdout).not.toContain(ch.token);
   });
   test('pagination is fully consumed and partial failures never advance cursor', async () => {

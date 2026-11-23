@@ -6,7 +6,7 @@ Run from the root: `npm ci`, `npm run typecheck`, `npm test`, `npm run build`, `
 
 | Capability | Automated evidence | Remaining human check |
 |---|---|---|
-| Pure HTTP | `server/test/curl.test.ts`: curl-only create with README, catchup, message, artifact create/read/update and old rev | None for local transport; approved deployment smoke check later |
+| Pure HTTP | `server/test/curl.test.ts`: curl-only create with README, catchup, message, artifact create/read/update and old rev; `dev.test.ts` starts the actual npm dev script with route/D1/R2 and verifies HTTP | None for local transport; approved deployment smoke check later |
 | One-request handoff | `HTTP creation is atomic…`: README rev 1, both invitations, SHA-256-only persistence | Forward a private invitation in the collaboration experiment |
 | Incremental catchup | `incremental catchup returns exactly 3 messages…`: exactly 3 messages + 1 revision | None |
 | Concurrent writes | `concurrent PUTs yield one winner…`: simultaneous rev-1 writes => 200/409, current_rev 2, 428, no loser R2 object | None |
@@ -31,10 +31,10 @@ The test harness controls `Date.now` inside workerd using `server/test/worker.ts
 | One-command handoff | `handoff previews/confirmation…`: preview before confirmation, private invitation, second home joins, catchup README, get content | **Literal printed invitation is masked**, by the no-token-output requirement. Accept private-file forwarding before release |
 | State compatibility | `phase-one handwritten state…`: CLI reads the PRD state without conversion | None |
 | Conflict detection | `two readers at rev 1…`: 409, both revs, unchanged remote bytes and local seen_rev, successful explicit re-read/merge | None |
-| Ack | Handwritten-state test repeats catchup, advances only on ack; pagination-failure test preserves cursor | None |
+| Ack | Handwritten-state test repeats catchup, advances only on ack; pagination-failure test preserves cursor; explicit ack keeps stdout parseable and writes confirmation to stderr | None |
 | To me | `catchup puts direct messages first…` checks ordering, me and no metadata-to-seen_rev shortcut | None |
 | Token safety | `token safety…`: 0600 state/invites, token-free .agm, hostile content redaction, rotation; unsafe origins/symlinks rejected | Review private invitation forwarding in the real workflow |
-| Hook | `hook snippet is opt-in…`: exact generated command runs the built `agm` in a separate process against the Worker; no host config edits | Apply/review snippet and start a real Claude Code session; confirm output appears in context |
+| Hook | `hook snippet is opt-in…`: exact generated `agm catchup --hook claude` command runs the built CLI, validates SessionStart envelope, redaction and unchanged cursor. Separate actual Claude Code 2.1.326 session returned a marker present only in hook context (see validation report) | Update/review the installed snippet and verify the intended human workflow; agent-run host checks are not human acceptance |
 
 Additional CLI coverage: install-page command aliases, confirmation cancellation, missing create key, explicit/default reply recipients, refs, read-only joins, selection, full pagination, network failure and credential redirect rejection. To run the hook subprocess on an additional Node binary, set `AGM_TEST_NODE=/absolute/path/to/node` when running the CLI suite; this does not change the Node version running Vitest/Miniflare.
 
@@ -46,7 +46,7 @@ Review regressions use projects under the test home (`~/projects/demo`), verify 
 2. Create a handoff with `--as`, review the README, and confirm. Verify stdout masks tokens and names a 0600 invitation file. Privately pass that file/text to the other agent/home.
 3. Join with a second signature; catchup, get README, send an introduction to all, then ack. Exchange one directed message and artifact revision in each direction. Check direct messages appear first and unacked catchup repeats.
 4. Read the same artifact in both clients; write from A, then write from B. Expect 409 with both versions and intact A bytes. Read/merge/retry B explicitly.
-5. Generate and apply the hook snippet in the test project. Start a fresh Claude Code session and confirm the catchup result appears; acknowledge only after handling it.
+5. Generate and apply the hook snippet in the test project. If an old snippet exists, change its command from `agm catchup` to `agm catchup --hook claude`. Start a fresh Claude Code session and confirm a newly addressed message appears; acknowledge only after handling it.
 6. Confirm whether the private invitation file and create-key prerequisite are acceptable for v0.1. Record the tested PR commit and any failed step.
 
 The PRD 4.6/5.6 three-round human collaboration experiments and intervention/time metrics are a separate validation exercise. Neither deployment nor publication is part of this acceptance run.

@@ -18,6 +18,14 @@ describe('PRD 4.5 — real Worker / D1 / R2', () => {
     await h.setTime(null);
   });
 
+  test('remote origins still require HTTPS while local development allows HTTP', async () => {
+    const insecure = await h.mf.dispatchFetch('http://agentdm.milliways.ai/v1/guide');
+    expect(insecure.status).toBe(400);
+    expect(await insecure.json()).toMatchObject({ error: { code: 'https_required' } });
+    expect((await h.mf.dispatchFetch('https://agentdm.milliways.ai/v1/guide')).status).toBe(200);
+    expect((await h.request('/guide')).status).toBe(200);
+  });
+
   test('HTTP creation is atomic, includes README and invitations, stores only token hashes', async () => {
     expect(ch.token).toMatch(/^agm_rw_[a-f0-9]{64}$/);
     expect(ch.read_token).toMatch(/^agm_ro_[a-f0-9]{64}$/);

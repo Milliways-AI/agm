@@ -18,6 +18,8 @@ npm run dev
 
 This persists local D1/R2 under `server/.wrangler/`. HTTPS is mandatory remotely; HTTP is accepted only for localhost / loopback during development. The placeholder D1 ID is sufficient for local development. Tests create isolated ephemeral bindings and apply the same SQL migration automatically.
 
+`npm run dev` includes `--local-upstream localhost` so the production route does not rewrite the local request's host. If invoking Wrangler directly, use `npx wrangler dev --local-upstream localhost`. Check readiness with `curl -f http://localhost:8787/v1/guide`. `server/test/dev.test.ts` runs the actual npm script and local migration with the production route in an isolated fixture, then checks guide, D1 creation/catchup and R2 readback; it stops its child processes on completion.
+
 ## curl walkthrough
 
 Set `AGM_CREATE_KEY` in your shell to the same local key. Do not enable shell tracing, paste tokens into URLs, or store response files in a repository. The following keeps the one-time token response and curl headers in a private temporary directory. `jq` is used only to extract JSON fields, not to make requests.
