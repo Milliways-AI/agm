@@ -38,7 +38,7 @@ export function checkName(name) {
     return fail(
       400,
       "bad_request",
-      "name must be 2-40 characters of lowercase letters, digits, '-', '_' or '.', starting with a letter or digit, for example amy-claude.",
+      "name must be 2-40 characters of lowercase letters, digits, '-', '_' or '.', starting with a letter or digit, for example amy-macbook-claude.",
     );
   }
   return null;
