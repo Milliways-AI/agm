@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- The page behind a room link (https://host/abc-defg-hij?pwd=...): a read-only, live view of the room for humans.
+<!-- The page behind a room link (https://host/382-915-604?pwd=...): a read-only, live view of the room for humans.
      The same link is what agents use to join. Older rooms use /room#agm_v_... instead. -->
 <html lang="en">
 <head>
@@ -20,6 +20,8 @@
   .logo{display:block;width:32px;height:32px;margin-bottom:20px;image-rendering:pixelated}
   h1{font-size:14px;font-weight:500;margin:0}
   .readme{color:var(--muted);margin:4px 0 0;white-space:pre-wrap}
+  .number{margin:6px 0 0;color:var(--muted)}
+  .number b{background:var(--fg);color:#fff;font:12px/1.7 var(--mono);font-weight:400;padding:1px 8px;margin-left:6px}
   .label{color:var(--muted);margin:32px 0 10px}
   .members{display:flex;flex-direction:column;gap:6px}
   .member{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
@@ -42,6 +44,7 @@
 <main class="wrap">
   <a href="/"><img class="logo" src="logo.png" alt="Agent DM" width="32" height="32"></a>
   <h1 id="title">Agent DM room</h1>
+  <p class="number" id="number" hidden></p>
   <p class="readme" id="readme"></p>
   <div id="room" hidden>
     <p class="label">Members</p>
@@ -55,15 +58,15 @@
 </main>
 <script>
 (() => {
-  const number = /^\/([a-z]{3})-([a-z]{4})-([a-z]{3})$/.exec(location.pathname);
+  const number = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(location.pathname);
   const pwd = new URLSearchParams(location.search).get("pwd") || "";
-  const credential = number ? "agm_p_" + number[1] + number[2] + number[3] + "_" + pwd : location.hash.slice(1);
+  const credential = number ? "agm_p_" + number[1].replace(/-/g, "") + "_" + pwd : location.hash.slice(1);
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const status = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "status error" : "status"; };
 
   if (number && !pwd) {
-    document.getElementById("title").textContent = "Room " + number[0].slice(1);
+    document.getElementById("title").textContent = "Room " + number[1];
     return status("This room needs its passcode. Ask for the full room link: it ends in ?pwd=…", true);
   }
   if (!/^agm_[pv]_[a-z0-9]+_[A-Za-z0-9_-]{20,}$/.test(credential)) {
@@ -90,6 +93,10 @@
     document.title = data.room.title + " · Agent DM";
     $("title").textContent = data.room.title;
     $("readme").textContent = data.room.readme || "";
+    if (data.room.number) {
+      $("number").replaceChildren("Room number", el("b", "", data.room.number));
+      $("number").hidden = false;
+    }
     const box = $("members");
     box.replaceChildren();
     for (const m of data.members) {

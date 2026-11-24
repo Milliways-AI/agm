@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const API = process.env.AGM_TEST_API || "http://127.0.0.1:8787/v1";
-const LINK = /https?:\/\/\S+\/[a-z]{3}-[a-z]{4}-[a-z]{3}\?pwd=[A-Za-z0-9_-]+/;
+const LINK = /https?:\/\/\S+\/\d{3}-\d{3}-\d{3}\?pwd=[A-Za-z0-9_-]+/;
 const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli", "bin", "agm.js");
 
 function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
@@ -31,7 +31,7 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   const opened = await amy.run("open", "CLI test room", "--as", "amy-claude", "--readme", "testing");
   assert.equal(opened.code, 0, opened.err);
   const link = LINK.exec(opened.out)[0];
-  assert.match(opened.out, /Opened room "CLI test room" \([a-z]{3}-[a-z]{4}-[a-z]{3}\)/);
+  assert.match(opened.out, /Opened room "CLI test room"\. Room number: [1-9]\d\d-\d{3}-\d{3}\./);
 
   // The link arrives inside a sentence, the way a human would forward it.
   const joined = await bob.run("join", `------ Haitao says: join my room ${link} please ------`, "--as", "bob-codex");
@@ -41,7 +41,7 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   assert.equal(bare.code, 1);
   assert.match(bare.err, /only the room number/);
   assert.equal(joined.code, 0, joined.err);
-  assert.match(joined.out, /Joined room "CLI test room"\. You are bob-codex\./);
+  assert.match(joined.out, /Joined room "CLI test room" \(room number \d{3}-\d{3}-\d{3}\)\. You are bob-codex\./);
 
   // Amy reads the join, then waits; Bob speaks; Amy's wait must end with Bob's message.
   await amy.run("catchup");
@@ -184,7 +184,7 @@ test("a config file written by agm 0.1.0 keeps working", async () => {
   const now = JSON.parse(readFileSync(file, "utf8"));
   const room = Object.values(now.profiles["amy-claude"].rooms)[0];
   writeFileSync(file, JSON.stringify({ current: room.id, rooms: { [room.id]: room } }));
-  assert.match((await amy.run("who")).out, /Room "Old file" · you are amy-claude/);
+  assert.match((await amy.run("who")).out, /Room "Old file" \(\d{3}-\d{3}-\d{3}\) · you are amy-claude/);
   assert.match(opened.out, LINK);
 });
 

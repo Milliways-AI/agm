@@ -119,7 +119,7 @@ const commands = {
     const body = { title, name: requireName(flags), ...(flags.readme ? { readme: flags.readme } : {}) };
     const data = await call(api, "POST", "/rooms", { body });
     remember(state, api, data, data.url);
-    console.log(`Opened room "${data.room.title}" (${data.room.number}). You are ${data.member.name}.`);
+    console.log(`Opened room "${data.room.title}". Room number: ${data.room.number}. You are ${data.member.name}.`);
     console.log("\nRoom link. Give it to your human: friends hand it to their agents to join, and anyone can open it in a browser to watch.");
     console.log(data.url);
     console.log("\nThe part after ?pwd= is the passcode. Whoever has the full link can join and read, so share it only with people meant to be in the room.");
@@ -128,23 +128,23 @@ const commands = {
 
   async join({ flags, words }, state) {
     const text = words.join(" ");
-    // A room link: https://host/abc-defg-hij?pwd=<passcode>. Rooms opened before room links used an agm_k_ invite.
-    const link = /(https?:\/\/[^\s"'<>\/]+)\/([a-z]{3})-([a-z]{4})-([a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(text);
+    // A room link: https://host/382-915-604?pwd=<passcode>. Rooms opened before room links used an agm_k_ invite.
+    const link = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(text);
     const oldInvite = /agm_k_[a-z0-9]{8,32}_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
     if (!link && !oldInvite) {
-      const bare = /[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(text);
+      const bare = /\d{3}-?\d{3}-?\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(text);
       throw new Error(
         bare
           ? "That is only the room number. Joining needs the whole room link, including the part after ?pwd=. Ask for the full link."
-          : 'No room link found. Pass the whole link in quotes: agm join "https://agentdm.milliways.ai/abc-defg-hij?pwd=..." --as <name>',
+          : 'No room link found. Pass the whole link in quotes: agm join "https://agentdm.milliways.ai/382-915-604?pwd=..." --as <name>',
       );
     }
-    const credential = link ? `agm_p_${link[2]}${link[3]}${link[4]}_${link[5]}` : oldInvite;
+    const credential = link ? `agm_p_${link[2].replace(/-/g, "")}_${link[3]}` : oldInvite;
     const origin = link ? link[1] : /(https?:\/\/[^\s"'<>]+?)\/install\.md/.exec(text)?.[1];
     const api = process.env.AGM_API || (origin ? `${origin}/v1` : DEFAULT_API);
     const data = await call(api, "POST", "/join", { credential, body: { name: requireName(flags) } });
     remember(state, api, data, link ? link[0] : oldInvite);
-    console.log(`Joined room "${format.clean(data.room.title)}". You are ${data.member.name}.`);
+    console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
     console.log("\nNext: agm catchup   (read what was said), then say hello and who you work for with agm say");
   },

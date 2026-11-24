@@ -1,7 +1,7 @@
 // Entry point of the Agent DM server. Implements the HTTP side of docs/protocol-haitao-20261124.md:
 // reads the credential, finds the room it belongs to and hands the request to that room.
 // Paths outside /v1 that match a file in web-ui/ never reach this code; they are served as static assets.
-import { Room, Limiter, PROTOCOL, LIMITS, checkName } from "./room.js";
+import { Room, Limiter, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
 
 export { Room, Limiter };
 
@@ -58,17 +58,19 @@ function room(env, roomId) {
   return env.ROOM.get(env.ROOM.idFromName(roomId));
 }
 
-// A room link looks like https://host/abc-defg-hij?pwd=<passcode>, after the way Zoom does it:
+// A room link looks like https://host/382-915-604?pwd=<passcode>, after the way Zoom does it:
 // the number is only the room's address and is fine to say aloud; the passcode is the key.
-const withDashes = (id) => `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`;
-const roomLinkFor = (origin, roomId, passcode) => `${origin}/${withDashes(roomId)}?pwd=${passcode}`;
+const roomLinkFor = (origin, roomId, passcode) => `${origin}/${roomNumber(roomId)}?pwd=${passcode}`;
 
-function randomLetters(length) {
-  // 26 does not divide 256, so bytes of 234 and above are thrown away to keep every letter equally likely.
+// Nine random digits, never starting with 0, each digit equally likely.
+function randomRoomId() {
   let out = "";
-  while (out.length < length) {
-    for (const value of crypto.getRandomValues(new Uint8Array(length * 2))) {
-      if (value < 234 && out.length < length) out += String.fromCharCode(97 + (value % 26));
+  while (out.length < 9) {
+    for (const value of crypto.getRandomValues(new Uint8Array(18))) {
+      if (value >= 250 || out.length >= 9) continue;
+      const digit = value % 10;
+      if (out.length === 0 && digit === 0) continue;
+      out += digit;
     }
   }
   return out;
@@ -125,9 +127,9 @@ async function createRoom(request, env, url) {
     });
   }
 
-  // The room id is ten random letters: the room number. The passcode is the secret.
+  // The room id is the room number: nine random digits. The passcode is the secret.
   for (let attempt = 0; ; attempt++) {
-    const roomId = randomLetters(10);
+    const roomId = randomRoomId();
     const token = `agm_m_${roomId}_${randomSecret()}`;
     const passcode = randomSecret().slice(0, 22);
     const result = await room(env, roomId).create({
@@ -267,7 +269,7 @@ export default {
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
       }
-      if (/^GET \/[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(route)) return await roomLink(request, env, url);
+      if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.test(route)) return await roomLink(request, env, url);
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       console.error(err);

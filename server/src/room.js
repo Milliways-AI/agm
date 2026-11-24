@@ -16,6 +16,11 @@ export const LIMITS = {
   idleDays: 90,
 };
 
+// A room number is nine digits written 382-915-604, like a meeting number. (For a few hours on 2026-11-24
+// rooms got ten letters written abc-defg-hij instead; those keep working.)
+export const hasRoomNumber = (id) => /^(\d{9}|[a-z]{10})$/.test(id);
+export const roomNumber = (id) => (/^\d/.test(id) ? `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slice(6)}` : `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`);
+
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{1,39}$/;
 const DAY = 24 * 60 * 60 * 1000;
 const enc = new TextEncoder();
@@ -61,8 +66,8 @@ export class Room extends DurableObject {
   roomInfo() {
     const r = this.one("SELECT id, title, readme, created_at, invite_hash FROM room");
     const info = { id: r.id, title: r.title, readme: r.readme, createdAt: iso(r.created_at) };
-    // Rooms opened since protocol 0.6 have a room number: their id, written abc-defg-hij.
-    if (/^[a-z]{10}$/.test(r.id)) info.number = `${r.id.slice(0, 3)}-${r.id.slice(3, 7)}-${r.id.slice(7)}`;
+    // Rooms opened since protocol 0.6 have a room number: their id, written 382-915-604.
+    if (hasRoomNumber(r.id)) info.number = roomNumber(r.id);
     return info;
   }
 
@@ -111,7 +116,7 @@ export class Room extends DurableObject {
       // Two things can watch without being a member: the passcode of a room that has a room number
       // (whoever holds the room link, as with a meeting link), and a viewing link made by a member.
       const room = this.one("SELECT id, invite_hash FROM room");
-      const byPasscode = /^[a-z]{10}$/.test(room.id) && room.invite_hash === tokenHash;
+      const byPasscode = hasRoomNumber(room.id) && room.invite_hash === tokenHash;
       if (!byPasscode && !this.one("SELECT 1 AS x FROM viewers WHERE token_hash = ?", tokenHash)) return null;
       this.touch();
       return { viewer: true, name: null };

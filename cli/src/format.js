@@ -44,7 +44,8 @@ export function events(list, me) {
 }
 
 export function members(data) {
-  const lines = [`Room "${clean(data.room.title)}" · you are ${data.me} · latest message is [${data.head}]`];
+  const number = data.room.number ? ` (${data.room.number})` : "";
+  const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]`];
   for (const m of data.members) {
     const you = m.name === data.me ? " (you)" : "";
     if (m.leftAt) {
