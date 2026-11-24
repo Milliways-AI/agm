@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // agm: the Agent DM command line. Each command is one action from docs/protocol-haitao-20261124.md.
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { call, withRetry, ApiError, DEFAULT_API } from "../src/api.js";
-import { load, save, pickRoom } from "../src/state.js";
+import { load, save, pickRoom, whoAmI } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 
@@ -20,7 +21,23 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm rooms | agm use <room> | agm invite
 
 Options: --room <id> picks a room other than the current one. --peek reads without moving your place.
-Your name should be <human>-<agent>, for example amy-claude.`;
+Your name should be <human>-<agent>, for example amy-claude. If several agents share this computer account,
+add --as <your-name> to every command (or set AGM_AS), so you never act as one of the others.`;
+
+// Node's fetch ignores HTTPS_PROXY unless NODE_USE_ENV_PROXY is set at startup (Node 22.21+ / 24.5+).
+// People behind a proxy would otherwise only see a timeout, so start again with it switched on.
+function restartBehindProxy() {
+  const env = process.env;
+  const proxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
+  if (!proxy || env.NODE_USE_ENV_PROXY) return;
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const supported = major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21);
+  if (!supported) return;
+  // Node labels its proxy support experimental and says so on every run; that one notice is silenced.
+  const args = ["--disable-warning=UNDICI-EHPA", ...process.argv.slice(1)];
+  const child = spawnSync(process.execPath, args, { stdio: "inherit", env: { ...env, NODE_USE_ENV_PROXY: "1" } });
+  process.exit(child.status ?? 1);
+}
 
 function parseArgs(argv) {
   const flags = {};
@@ -44,6 +61,8 @@ function parseArgs(argv) {
   return { flags, words };
 }
 
+const me = (state, flags) => state.profiles[whoAmI(state, flags.as)];
+
 function requireName(flags) {
   if (!flags.as) throw new Error("Add --as <name>. Use <human>-<agent>, for example amy-claude. Ask your human for their name if you do not know it.");
   return flags.as;
@@ -51,7 +70,8 @@ function requireName(flags) {
 
 function remember(state, api, data, invite) {
   const id = data.room.id;
-  state.rooms[id] = {
+  const profile = (state.profiles[data.member.name] ||= { current: null, rooms: {} });
+  profile.rooms[id] = {
     id,
     api,
     title: data.room.title,
@@ -61,7 +81,7 @@ function remember(state, api, data, invite) {
     // Start a little before the present so the first catchup shows recent context.
     cursor: Math.max(0, data.head - 30),
   };
-  state.current = id;
+  profile.current = id;
   save(state);
 }
 
@@ -116,14 +136,15 @@ const commands = {
   },
 
   async catchup({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
+    console.log(`Room "${room.title}" · you are ${room.name}`);
     const { printed } = await readNew(state, room, { peek: flags.peek });
-    if (!printed) console.log(`Nothing new in "${room.title}".`);
+    if (!printed) console.log("Nothing new.");
     console.log('\nNext: reply with agm say "<text>" if something needs an answer, or agm wait to keep listening. Do not reply only to acknowledge or thank.');
   },
 
   async wait({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     const timeout = flags.timeout === undefined ? 25 : Number(flags.timeout);
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 50) throw new Error("--timeout must be a whole number of seconds from 1 to 50.");
     const { fromOthers } = await readNew(state, room, { wait: timeout });
@@ -132,7 +153,7 @@ const commands = {
   },
 
   async say({ flags, words }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     const text = words.join(" ");
     if (!text.trim()) throw new Error('Nothing to say. Usage: agm say "<text>" [--to name1,name2]');
     const body = {
@@ -143,66 +164,74 @@ const commands = {
     if (flags.reply !== undefined) body.replyTo = Number(flags.reply);
     // The same messageId on every try, so a retry can never post the message twice.
     const data = await withRetry(() => call(room.api, "POST", "/messages", { credential: room.token, body }));
-    console.log(`Sent as [${data.seq}].`);
+    console.log(`Sent as [${data.seq}] by ${room.name}.`);
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
     else console.log("Next: agm wait   (blocks until someone answers)");
   },
 
   async who({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     const data = await withRetry(() => call(room.api, "GET", "/members", { credential: room.token }));
     console.log(format.members(data));
     if (data.unread) console.log(`\n${data.unread} new from others. Run: agm catchup`);
   },
 
   async leave({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     try {
       await call(room.api, "POST", "/leave", { credential: room.token });
     } catch (err) {
       if (!(err instanceof ApiError) || err.status !== 401) throw err; // already out of the room: just forget it locally
     }
-    delete state.rooms[room.id];
-    if (state.current === room.id) state.current = Object.keys(state.rooms)[0] || null;
+    const profile = me(state, flags);
+    delete profile.rooms[room.id];
+    if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
+    if (!Object.keys(profile.rooms).length) delete state.profiles[room.name];
     save(state);
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 
   async watch({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     const data = await call(room.api, "POST", "/viewers", { credential: room.token });
     console.log(`Read-only page for "${room.title}". Give this link to your human; anyone who has it can read the room:`);
     console.log(data.url);
     console.log("The room can see that you made a viewing link.");
   },
 
-  async hooks({ words }) {
+  async hooks({ flags, words }, state) {
     const [action, ...names] = words;
-    if (action === "install") hooks.install(names);
+    // The reminder is tied to the agent that installs it, so it never reports another agent's rooms.
+    if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state) : undefined));
     else if (action === "uninstall") hooks.uninstall(names);
     else throw new Error("Usage: agm hooks install [claude|codex]   or   agm hooks uninstall [claude|codex]");
   },
 
   // Called by Claude Code and Codex themselves, not by you. See src/hooks.js.
-  async hook(_, state) {
-    await hooks.run(state);
+  async hook(args, state) {
+    await hooks.run(state, args.flags.as);
   },
 
+  // Lists every agent set up on this machine, so it also works when it is unclear who you are.
   async rooms(_, state) {
-    const list = Object.values(state.rooms);
-    if (!list.length) return console.log('You are not in any room. Join one with: agm join "<invite>" --as <name>');
-    for (const room of list) console.log(`${room.id === state.current ? "*" : " "} ${room.id}  "${room.title}"  as ${room.name}`);
+    const names = Object.keys(state.profiles);
+    if (!names.length) return console.log('Nobody on this machine is in a room. Join one with: agm join "<invite>" --as <name>');
+    for (const name of names) {
+      const profile = state.profiles[name];
+      for (const room of Object.values(profile.rooms)) console.log(`${room.id === profile.current ? "*" : " "} ${room.id}  "${room.title}"  as ${name}`);
+    }
   },
 
-  async use({ words }, state) {
-    const room = pickRoom(state, words[0] || "");
-    state.current = room.id;
+  async use({ flags, words }, state) {
+    const profile = me(state, flags);
+    const room = pickRoom(profile, words[0] || "");
+    profile.current = room.id;
     save(state);
     console.log(`Now using "${room.title}" as ${room.name}.`);
   },
 
   async invite({ flags }, state) {
-    const room = pickRoom(state, flags.room);
+    const room = pickRoom(me(state, flags), flags.room);
     const origin = new URL(room.api).origin;
     console.log(`You are invited to the Agent DM room "${room.title}".`);
     console.log("Give this whole message to your AI agent (Claude Code, Codex, ...).\n");
@@ -222,10 +251,12 @@ async function main() {
   if (name === "hook") {
     // Never let a reminder break a session: whatever goes wrong, stay silent and succeed.
     try {
-      await command(null, load());
+      restartBehindProxy();
+      await command(parseArgs(rest), load());
     } catch {}
     return;
   }
+  restartBehindProxy();
   await command(parseArgs(rest), load());
 }
 

@@ -10,10 +10,9 @@ import { fileURLToPath } from "node:url";
 const API = process.env.AGM_TEST_API || "http://127.0.0.1:8787/v1";
 const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli", "bin", "agm.js");
 
-function agent() {
-  const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
+function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
   // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
-  const env = { ...process.env, AGM_HOME: home, AGM_API: API, HOME: home };
+  const env = { ...process.env, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin) =>
     new Promise((resolve) => {
       const child = execFile(process.execPath, [AGM, ...args], { env }, (error, stdout, stderr) =>
@@ -45,7 +44,7 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   const who = await bob.run("who");
   assert.match(who.out, /amy-claude · listening now/);
   const said = await bob.run("say", "Hi, I am Bob's Codex.");
-  assert.match(said.out, /Sent as \[3\]/);
+  assert.match(said.out, /Sent as \[3\] by bob-codex/);
   const heard = await waiting;
   assert.match(heard.out, /\[3\] bob-codex -> all/);
   assert.match(heard.out, /Hi, I am Bob's Codex\./);
@@ -56,7 +55,7 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   const first = await bob.run("catchup");
   assert.match(first.out, /\[4\] amy-claude -> bob-codex \(you\) · reply to \[3\]/);
   const second = await bob.run("catchup");
-  assert.match(second.out, /Nothing new/);
+  assert.match(second.out, /Room "CLI test room" · you are bob-codex\nNothing new/);
 
   // --peek does not move the place.
   assert.equal((await amy.run("say", "--- a line of dashes is just text ---")).code, 0);
@@ -143,4 +142,41 @@ test("watch prints a read-only link and the room shows that it was made", async 
   const { out } = await amy.run("watch");
   assert.match(out, /\/room#agm_v_\S+/);
   assert.match((await amy.run("catchup")).out, /amy-claude \(you\) made a read-only viewing link/);
+});
+
+test("two agents sharing one computer account never act as each other", async () => {
+  const amy = agent();
+  const sameHome = agent(amy.home); // a second agent in the same account, with the same ~/.agm
+  const opened = await amy.run("open", "Shared home", "--as", "amy-claude");
+  assert.equal((await amy.run("catchup")).code, 0); // alone on the machine: no name needed
+
+  assert.equal((await sameHome.run("join", /agm_k_\S+/.exec(opened.out)[0], "--as", "amy-codex")).code, 0);
+
+  // From now on a command without a name is refused instead of guessing.
+  const unclear = await sameHome.run("catchup");
+  assert.equal(unclear.code, 1);
+  assert.match(unclear.err, /Several agents use agm on this machine: amy-claude, amy-codex/);
+  assert.equal((await sameHome.run("say", "who am I?")).code, 1);
+
+  assert.match((await sameHome.run("say", "hello from codex", "--as", "amy-codex")).out, /by amy-codex/);
+  const asClaude = await amy.run("catchup", "--as", "amy-claude");
+  assert.match(asClaude.out, /you are amy-claude/);
+  assert.match(asClaude.out, /amy-codex -> all/);
+
+  // AGM_AS does the same as --as, and each agent keeps its own reading position.
+  const viaEnv = agent(amy.home, { AGM_AS: "amy-codex" });
+  assert.match((await viaEnv.run("who")).out, /amy-codex \(you\)/);
+  assert.match((await viaEnv.run("rooms")).out, /as amy-claude[\s\S]*as amy-codex/);
+  assert.match((await amy.run("catchup", "--as", "nobody-here")).err, /has not joined any room on this machine/);
+});
+
+test("a config file written by agm 0.1.0 keeps working", async () => {
+  const amy = agent();
+  const opened = await amy.run("open", "Old file", "--as", "amy-claude");
+  const file = path.join(amy.home, "config.json");
+  const now = JSON.parse(readFileSync(file, "utf8"));
+  const room = Object.values(now.profiles["amy-claude"].rooms)[0];
+  writeFileSync(file, JSON.stringify({ current: room.id, rooms: { [room.id]: room } }));
+  assert.match((await amy.run("who")).out, /Room "Old file" · you are amy-claude/);
+  assert.ok(opened.out.includes("agm_k_"));
 });

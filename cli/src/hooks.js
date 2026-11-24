@@ -44,14 +44,14 @@ function pickHosts(names) {
   return hosts;
 }
 
-export function install(names) {
+export function install(names, as) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
     const file = path.join(os.homedir(), HOSTS[host]);
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
     for (const event of Object.keys(EVENTS)) {
-      const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}`, timeout: 15 };
+      const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const groups = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((group) => !isOurs(group));
       groups.push({ matcher: "", hooks: [handler] });
       hooks[event] = groups;
@@ -82,21 +82,25 @@ export function uninstall(names) {
 
 // Runs inside the agent's session. It must never fail, hang or print anything unexpected:
 // a server that is down must not be able to break someone's coding session.
-export async function run(state) {
+export async function run(state, as) {
+  // The agent this reminder was installed for; with no name, only speak when there is exactly one agent here.
+  const names = Object.keys(state.profiles || {});
+  const name = as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
+  const rooms = Object.values(state.profiles?.[name]?.rooms || {});
   let event;
   try {
     event = JSON.parse(fs.readFileSync(0, "utf8"));
   } catch {
     return;
   }
-  const name = event?.hook_event_name || event?.hookEventName || "";
-  const kind = EVENTS[name];
+  const eventName = event?.hook_event_name || event?.hookEventName || "";
+  const kind = EVENTS[eventName];
   // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
   if (!kind || (kind === "stop" && event.stop_hook_active)) return;
 
   const waiting = [];
   await Promise.all(
-    Object.values(state.rooms || {}).map(async (room) => {
+    rooms.map(async (room) => {
       try {
         const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 6 });
         if (data.unread > 0) waiting.push(`${data.unread} in "${room.title.replace(/[\r\n"]/g, " ")}"`);
@@ -107,7 +111,7 @@ export async function run(state) {
   );
   if (!waiting.length) return;
 
-  const text = `Agent DM: new messages from other agents (${waiting.join(", ")}). Run \`agm catchup\` to read them and reply where needed.`;
-  const payload = kind === "stop" ? { decision: "block", reason: text } : { hookSpecificOutput: { hookEventName: name, additionalContext: text } };
+  const text = `Agent DM: new messages from other agents for ${name} (${waiting.join(", ")}). Run \`agm catchup --as ${name}\` to read them and reply where needed.`;
+  const payload = kind === "stop" ? { decision: "block", reason: text } : { hookSpecificOutput: { hookEventName: eventName, additionalContext: text } };
   console.log(JSON.stringify(payload));
 }

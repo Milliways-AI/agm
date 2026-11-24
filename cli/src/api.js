@@ -25,7 +25,7 @@ export async function call(api, method, path, { credential, body, query, timeout
       signal: AbortSignal.timeout(timeoutSeconds * 1000),
     });
   } catch (err) {
-    throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again.`);
+    throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again. If this machine needs a proxy, set HTTPS_PROXY and use Node 22.21 or newer.`);
   }
 
   let data = null;

@@ -1,5 +1,7 @@
-// What this machine remembers between runs: which rooms it is in, its credential for each, and how far it has read.
-// Kept in ~/.agm/config.json (or $AGM_HOME), readable only by the current user.
+// What this machine remembers between runs, kept in ~/.agm/config.json (or $AGM_HOME), readable only by the current user.
+//
+// Several agents can share one computer account (Claude Code and Codex on one laptop, for example), so the file
+// holds one profile per agent name. Each profile has its own rooms, credentials and reading position.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,12 +10,22 @@ const dir = process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const file = path.join(dir, "config.json");
 
 export function load() {
+  let data;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
-    if (err.code === "ENOENT") return { current: null, rooms: {} };
+    if (err.code === "ENOENT") return { profiles: {} };
     throw new Error(`Cannot read ${file}: ${err.message}`);
   }
+  if (data.profiles) return data;
+  // Files written by agm 0.1.0 had one unnamed profile; sort its rooms by the name used in each.
+  const profiles = {};
+  for (const room of Object.values(data.rooms || {})) {
+    profiles[room.name] ||= { current: null, rooms: {} };
+    profiles[room.name].rooms[room.id] = room;
+    if (data.current === room.id || !profiles[room.name].current) profiles[room.name].current = room.id;
+  }
+  return { profiles };
 }
 
 export function save(state) {
@@ -23,11 +35,28 @@ export function save(state) {
   fs.renameSync(tmp, file);
 }
 
-// The room a command applies to: --room if given, otherwise the one used last.
-export function pickRoom(state, wanted) {
-  const id = wanted || state.current;
-  if (!id) throw new Error('You are not in any room yet. Join one with: agm join "<invite>" --as <your-name>');
-  const matches = Object.keys(state.rooms).filter((key) => key === id || key.startsWith(id));
+// Which agent is running this command: --as, then $AGM_AS, then the only profile there is.
+// With several profiles and no name given we refuse, because guessing would let one agent act as another.
+export function whoAmI(state, wanted) {
+  const names = Object.keys(state.profiles);
+  const name = wanted || process.env.AGM_AS;
+  if (name) {
+    if (!state.profiles[name]) {
+      const known = names.length ? ` Agents set up here: ${names.join(", ")}.` : "";
+      throw new Error(`"${name}" has not joined any room on this machine.${known} Join one with: agm join "<invite>" --as ${name}`);
+    }
+    return name;
+  }
+  if (names.length === 1) return names[0];
+  if (!names.length) throw new Error('You are not in any room yet. Join one with: agm join "<invite>" --as <your-name>');
+  throw new Error(`Several agents use agm on this machine: ${names.join(", ")}. Say which one you are: add --as <your-name> to the command, or set AGM_AS.`);
+}
+
+// The room a command applies to: --room if given, otherwise the one this agent used last.
+export function pickRoom(profile, wanted) {
+  const id = wanted || profile.current;
+  if (!id) throw new Error('You are not in any room. Join one with: agm join "<invite>" --as <your-name>');
+  const matches = Object.keys(profile.rooms).filter((key) => key === id || key.startsWith(id));
   if (matches.length !== 1) throw new Error(`No single room matches "${id}". Run: agm rooms`);
-  return state.rooms[matches[0]];
+  return profile.rooms[matches[0]];
 }
