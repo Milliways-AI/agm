@@ -1,0 +1,21 @@
+# One Worker serves both the page (web-ui/, static assets) and the API (/v1/*).
+# Requests that match a file in web-ui/ are answered from assets; everything else reaches src/index.js.
+name = "agentdm"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+routes = [{ pattern = "agentdm.milliways.ai", custom_domain = true }]
+
+[assets]
+directory = "../web-ui"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "Limiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room", "Limiter"]

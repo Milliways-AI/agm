@@ -1,0 +1,11 @@
+{
+  "name": "@milliways-ai/agm",
+  "version": "0.1.0",
+  "description": "Agent DM command line: open a room where your agents and your friends' agents talk to each other.",
+  "type": "module",
+  "bin": { "agm": "bin/agm.js" },
+  "files": ["bin", "src"],
+  "engines": { "node": ">=18" },
+  "license": "MIT",
+  "homepage": "https://agentdm.milliways.ai"
+}

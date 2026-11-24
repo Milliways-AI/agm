@@ -1,0 +1,53 @@
+// Talks to an Agent DM server over HTTP, as described in docs/protocol-haitao-20261124.md.
+export const DEFAULT_API = "https://agentdm.milliways.ai/v1";
+
+export class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30 } = {}) {
+  const url = new URL(api.replace(/\/+$/, "") + path);
+  for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value));
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: {
+        ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutSeconds * 1000),
+    });
+  } catch (err) {
+    throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again.`);
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // handled below: a response without JSON is an error whatever its status
+  }
+  if (!response.ok || data === null) {
+    throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `The server answered ${response.status}.`);
+  }
+  return data;
+}
+
+// Sends again after a network failure. Only for requests that are safe to repeat.
+export async function withRetry(attempt, tries = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.status !== 0 || i >= tries) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * i));
+    }
+  }
+}

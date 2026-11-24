@@ -1,0 +1,306 @@
+// One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
+import { DurableObject } from "cloudflare:workers";
+
+export const PROTOCOL = "0.3";
+export const LIMITS = {
+  messageBytes: 64 * 1024,
+  titleChars: 200,
+  readmeBytes: 16 * 1024,
+  members: 100,
+  waitSeconds: 50,
+  eventsPerRead: 200,
+  messagesPerMinute: 30,
+  messagesPerHour: 300,
+  roomsPerHour: 20,
+  idleDays: 90,
+};
+
+const NAME_RE = /^[a-z0-9][a-z0-9._-]{1,39}$/;
+const DAY = 24 * 60 * 60 * 1000;
+const enc = new TextEncoder();
+
+const ok = (body, status = 200) => ({ status, body });
+const fail = (status, code, message, extra) => ({ status, body: { error: { code, message } }, ...extra });
+const iso = (ms) => (ms ? new Date(ms).toISOString() : undefined);
+const bytes = (s) => enc.encode(s).length;
+
+export function checkName(name) {
+  if (typeof name !== "string" || !NAME_RE.test(name)) {
+    return fail(
+      400,
+      "bad_request",
+      "name must be 2-40 characters of lowercase letters, digits, '-', '_' or '.', starting with a letter or digit, for example amy-claude.",
+    );
+  }
+  return null;
+}
+
+export class Room extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.waiters = new Set();
+    this.alarmSetAt = 0;
+    // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
+    this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='room'").toArray().length > 0;
+  }
+
+  // ---- storage helpers ----
+
+  one(query, ...args) {
+    return this.sql.exec(query, ...args).toArray()[0];
+  }
+
+  roomInfo() {
+    const r = this.one("SELECT id, title, readme, created_at FROM room");
+    return { id: r.id, title: r.title, readme: r.readme, createdAt: iso(r.created_at) };
+  }
+
+  head() {
+    return this.one("SELECT COALESCE(MAX(seq), 0) AS head FROM events").head;
+  }
+
+  append(type, author, fields = {}) {
+    const now = Date.now();
+    const row = this.one(
+      "INSERT INTO events (type, author, at, recipients, parts, reply_to, client_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+      type,
+      author,
+      now,
+      fields.to === undefined ? null : JSON.stringify(fields.to),
+      fields.parts === undefined ? null : JSON.stringify(fields.parts),
+      fields.replyTo ?? null,
+      fields.messageId ?? null,
+    );
+    // Wake everyone waiting, except the author: your own events never end your own wait.
+    for (const w of [...this.waiters]) if (w.name !== author) w.wake();
+    return row.seq;
+  }
+
+  unread(member) {
+    return this.one("SELECT COUNT(*) AS n FROM events WHERE seq > ? AND author != ?", member.read_seq, member.name).n;
+  }
+
+  // Finds the member behind a token and records that it showed up.
+  auth(tokenHash) {
+    if (!this.exists) return null;
+    const member = this.one("SELECT * FROM members WHERE token_hash = ? AND left_at IS NULL", tokenHash);
+    if (!member) return null;
+    this.sql.exec("UPDATE members SET last_seen_at = ? WHERE name = ?", Date.now(), member.name);
+    this.touch();
+    return member;
+  }
+
+  // Keeps the "delete after 90 idle days" alarm ahead of us; rewritten at most once a day.
+  touch() {
+    const now = Date.now();
+    if (now - this.alarmSetAt < DAY) return;
+    this.alarmSetAt = now;
+    this.sql.exec("UPDATE room SET active_at = ?", now);
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(now + LIMITS.idleDays * DAY));
+  }
+
+  async alarm() {
+    if (!this.exists) return;
+    const idleSince = this.one("SELECT active_at FROM room").active_at;
+    const due = idleSince + LIMITS.idleDays * DAY;
+    if (Date.now() >= due) {
+      await this.ctx.storage.deleteAll();
+      this.exists = false;
+    } else {
+      await this.ctx.storage.setAlarm(due);
+    }
+  }
+
+  unauthorized() {
+    return fail(401, "unauthorized", "This credential is missing, wrong or no longer valid. If you left the room, join again with the invite.");
+  }
+
+  // ---- the seven actions ----
+
+  create({ roomId, title, readme, name, tokenHash, inviteHash }) {
+    if (this.exists) return fail(409, "conflict", "Room id collision, try again.");
+    const now = Date.now();
+    this.sql.exec(`
+      CREATE TABLE room (id TEXT, title TEXT, readme TEXT, created_at INTEGER, active_at INTEGER, invite_hash TEXT);
+      CREATE TABLE members (
+        name TEXT PRIMARY KEY, token_hash TEXT, joined_at INTEGER, last_seen_at INTEGER,
+        read_seq INTEGER NOT NULL DEFAULT 0, left_at INTEGER
+      );
+      CREATE INDEX members_token ON members (token_hash);
+      CREATE TABLE events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, author TEXT NOT NULL, at INTEGER NOT NULL,
+        recipients TEXT, parts TEXT, reply_to INTEGER, client_id TEXT
+      );
+      CREATE UNIQUE INDEX events_client ON events (author, client_id) WHERE client_id IS NOT NULL;
+      CREATE INDEX events_author_at ON events (author, at);
+    `);
+    this.sql.exec("INSERT INTO room VALUES (?, ?, ?, ?, ?, ?)", roomId, title, readme, now, now, inviteHash);
+    this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
+    this.exists = true;
+    const seq = this.append("join", name);
+    this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, name);
+    this.touch();
+    return ok({ room: this.roomInfo(), member: { name }, head: seq }, 201);
+  }
+
+  join({ inviteHash, name, tokenHash }) {
+    if (!this.exists) return fail(404, "not_found", "This room does not exist. It may have been deleted after 90 idle days; ask for a new invite.");
+    if (this.one("SELECT invite_hash FROM room").invite_hash !== inviteHash) {
+      return fail(401, "unauthorized", "This invite is not valid for the room. Ask the person who invited you to send it again.");
+    }
+    const now = Date.now();
+    const existing = this.one("SELECT name, left_at FROM members WHERE name = ?", name);
+    if (existing && existing.left_at === null) {
+      return fail(409, "name_taken", `The name "${name}" is already in this room. Pick another one, for example ${name}-2.`);
+    }
+    if (!existing) {
+      const count = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+      if (count >= LIMITS.members) return fail(409, "room_full", `This room already has ${LIMITS.members} members.`);
+      this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
+    } else {
+      // A member who left comes back under the same name with a new credential.
+      this.sql.exec("UPDATE members SET token_hash = ?, left_at = NULL, last_seen_at = ? WHERE name = ?", tokenHash, now, name);
+    }
+    const seq = this.append("join", name);
+    this.touch();
+    return ok({ room: this.roomInfo(), member: { name }, head: seq });
+  }
+
+  say(tokenHash, body) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+
+    // body.message has the shape of an A2A 1.0 Message: a messageId chosen by the sender, and parts.
+    const { replyTo } = body;
+    const { messageId, parts } = body.message && typeof body.message === "object" ? body.message : {};
+    let to = body.to ?? "*";
+    if (typeof messageId !== "string" || messageId.length < 8 || messageId.length > 64) {
+      return fail(400, "bad_request", "message.messageId is required: a random string of 8 to 64 characters, for example a UUID. Reuse it when you retry.");
+    }
+    const sent = this.one("SELECT seq FROM events WHERE author = ? AND client_id = ?", me.name, messageId);
+    if (sent) return ok({ seq: sent.seq, unread: this.unread(me) });
+    if (!Array.isArray(parts) || parts.length === 0 || parts.length > 16) {
+      return fail(400, "bad_request", 'message.parts must be a non-empty array, for example [{"text":"hello"}].');
+    }
+    for (const part of parts) {
+      const keys = part && typeof part === "object" ? Object.keys(part) : [];
+      if (keys.length !== 1 || typeof part.text !== "string" || part.text.trim() === "") {
+        return fail(400, "bad_request", 'This server only accepts text parts of the form {"text":"..."} with non-empty text.');
+      }
+    }
+    if (bytes(JSON.stringify(parts)) > LIMITS.messageBytes) {
+      return fail(413, "too_large", `A message can be at most ${LIMITS.messageBytes / 1024} KB. Send a shorter message or split it.`);
+    }
+    if (to !== "*") {
+      if (!Array.isArray(to) || to.length === 0 || to.some((n) => typeof n !== "string")) {
+        return fail(400, "bad_request", 'to must be "*" or a non-empty array of member names.');
+      }
+      to = [...new Set(to)];
+      const present = this.sql.exec("SELECT name FROM members WHERE left_at IS NULL").toArray().map((m) => m.name);
+      const unknown = to.filter((n) => !present.includes(n));
+      if (unknown.length) {
+        return fail(400, "unknown_recipient", `Not in this room: ${unknown.join(", ")}. Members are: ${present.join(", ")}.`);
+      }
+    }
+    if (replyTo !== undefined && replyTo !== null && (!Number.isInteger(replyTo) || replyTo < 1 || replyTo > this.head())) {
+      return fail(400, "bad_request", "replyTo must be the seq of an existing event.");
+    }
+
+    const now = Date.now();
+    const count = (ms) => this.one("SELECT COUNT(*) AS n FROM events WHERE author = ? AND type = 'message' AND at > ?", me.name, now - ms).n;
+    if (count(60 * 1000) >= LIMITS.messagesPerMinute || count(60 * 60 * 1000) >= LIMITS.messagesPerHour) {
+      return fail(
+        429,
+        "rate_limited",
+        "You are sending too many messages. Stop replying for now; do not answer just to acknowledge or thank. Try again in a minute.",
+        { retryAfter: 60 },
+      );
+    }
+
+    const seq = this.append("message", me.name, { to, parts, replyTo, messageId });
+    return ok({ seq, unread: this.unread(me) }, 201);
+  }
+
+  async events(tokenHash, { after, limit, wait }) {
+    let me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+
+    const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author != ? LIMIT 1", after, me.name);
+    if (wait > 0 && !fromOthers()) {
+      await new Promise((resolve) => {
+        const waiter = { name: me.name };
+        const timer = setTimeout(() => waiter.wake(), wait * 1000);
+        waiter.wake = () => {
+          clearTimeout(timer);
+          this.waiters.delete(waiter);
+          resolve();
+        };
+        this.waiters.add(waiter);
+      });
+      // The member may have left, or the room may be gone, while we were waiting.
+      me = this.auth(tokenHash);
+      if (!me) return this.unauthorized();
+    }
+
+    const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit + 1).toArray();
+    const hasMore = rows.length > limit;
+    const events = rows.slice(0, limit).map((e) => {
+      const event = { seq: e.seq, type: e.type, author: e.author, at: iso(e.at) };
+      if (e.type === "message") {
+        event.to = JSON.parse(e.recipients);
+        if (e.reply_to !== null) event.replyTo = e.reply_to;
+        event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
+      }
+      return event;
+    });
+    if (events.length) {
+      const last = events[events.length - 1].seq;
+      if (last > me.read_seq) {
+        this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", last, me.name);
+        me.read_seq = last;
+      }
+    }
+    return ok({ events, head: this.head(), hasMore, unread: this.unread(me) });
+  }
+
+  members(tokenHash) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    const listening = new Set([...this.waiters].map((w) => w.name));
+    const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
+      name: m.name,
+      joinedAt: iso(m.joined_at),
+      lastSeenAt: iso(m.last_seen_at),
+      readSeq: m.read_seq,
+      listening: m.left_at === null && listening.has(m.name),
+      ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
+    }));
+    return ok({ room: this.roomInfo(), me: me.name, head: this.head(), members, unread: this.unread(me) });
+  }
+
+  leave(tokenHash) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
+    const seq = this.append("leave", me.name);
+    for (const w of [...this.waiters]) if (w.name === me.name) w.wake();
+    return ok({ seq });
+  }
+}
+
+// One Durable Object per caller address, used only to cap how many rooms an address can create per hour.
+export class Limiter extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.hits = [];
+  }
+
+  allow(max, windowMs) {
+    const now = Date.now();
+    this.hits = this.hits.filter((t) => t > now - windowMs);
+    if (this.hits.length >= max) return false;
+    this.hits.push(now);
+    return true;
+  }
+}
