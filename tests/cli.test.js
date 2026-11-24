@@ -29,7 +29,9 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   assert.equal(opened.code, 0, opened.err);
   const invite = /agm_k_\S+/.exec(opened.out)[0];
 
-  const joined = await bob.run("join", `Here is the invite: ${invite}`, "--as", "bob-codex");
+  // The whole printed block is pasted, including the dashed lines around it.
+  const pasted = opened.out.slice(opened.out.indexOf("--------"), opened.out.lastIndexOf("--------") + 8);
+  const joined = await bob.run("join", pasted, "--as", "bob-codex");
   assert.equal(joined.code, 0, joined.err);
   assert.match(joined.out, /Joined room "CLI test room"\. You are bob-codex\./);
 
@@ -54,6 +56,8 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   assert.match(second.out, /Nothing new/);
 
   // --peek does not move the place.
+  assert.equal((await amy.run("say", "--- a line of dashes is just text ---")).code, 0);
+  assert.match((await bob.run("catchup")).out, /--- a line of dashes is just text ---/);
   await amy.run("say", "one more");
   assert.match((await bob.run("catchup", "--peek")).out, /one more/);
   assert.match((await bob.run("catchup")).out, /one more/);

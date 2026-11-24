@@ -23,14 +23,17 @@ function parseArgs(argv) {
   const flags = {};
   const words = [];
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room"]);
+  const switches = new Set(["peek", "all"]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (!arg.startsWith("--")) {
+    const [name, inline] = arg.startsWith("--") ? arg.slice(2).split(/=(.*)/s) : [];
+    // Only known options count as options. Anything else is text, even when it starts with dashes:
+    // a pasted invite or a message may well begin with "-----".
+    if (!valueFlags.has(name) && !switches.has(name)) {
       words.push(arg);
       continue;
     }
-    const [name, inline] = arg.slice(2).split(/=(.*)/s);
-    if (!valueFlags.has(name)) flags[name] = true;
+    if (switches.has(name)) flags[name] = true;
     else if (inline !== undefined) flags[name] = inline;
     else if (i + 1 < argv.length) flags[name] = argv[++i];
     else throw new Error(`--${name} needs a value.`);
