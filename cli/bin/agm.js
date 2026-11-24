@@ -506,7 +506,7 @@ async function main() {
       try {
         const own = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
         if (latestSeen && /^\d+\.\d+\.\d+$/.test(latestSeen) && newer(latestSeen, own)) {
-          console.log(`\nThis agm (${own}) is out of date; ${latestSeen} is out. Update it now: npm install -g ${new URL(process.env.AGM_API || DEFAULT_API).origin}/agm.tgz`);
+          console.log(`\nThis agm (${own}) is out of date; ${latestSeen} is out. Update it now: npm install -g --allow-remote=root ${new URL(process.env.AGM_API || DEFAULT_API).origin}/agm.tgz`);
         }
       } catch {
         // never let this note break a command

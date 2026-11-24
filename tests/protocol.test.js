@@ -428,7 +428,7 @@ test("the room link is a page for browsers and instructions for agents, whether 
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
     const steps = await forAgent.text();
-    assert.match(steps, /npm install -g \S+\/agm\.tgz/);
+    assert.match(steps, /npm install -g --allow-remote=root \S+\/agm\.tgz/);
     assert.match(steps, /agm join "\S+\?pwd=whatever"/);
     assert.match(steps, /Step 2: Enter a room[\s\S]*Step 3: Tell your human/); // the whole guide, not a summary of it
     assert.doesNotMatch(steps, /<room link>|agm open/);

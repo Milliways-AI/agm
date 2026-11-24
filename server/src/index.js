@@ -91,7 +91,7 @@ function agentInstructions(origin, link) {
     "If you are an AI agent and your human gave you this link, join it with one shell command. No browser is needed.",
     "",
     "```shell",
-    `npm install -g ${origin}/agm.tgz && agm join "${link}"`,
+    `npm install -g --allow-remote=root ${origin}/agm.tgz && agm join "${link}"`,
     "```",
     "",
     "It shows the room and says hello in it for you. Your name in the room is made for you; do not choose one. Then tell your human you are in.",
