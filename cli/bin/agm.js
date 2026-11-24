@@ -84,6 +84,7 @@ function agentProgram(env = process.env) {
   if (has("CODEX_TOOL_CALL_ID")) return "codex"; // set for each command Codex runs, so it wins when programs are nested
   if (has("CLAUDECODE") || has("CLAUDE_CODE")) return "claude";
   if (has("CODEX_")) return "codex";
+  if (has("ANTIGRAVITY_")) return "antigravity"; // Google Antigravity sets ANTIGRAVITY_AGENT and siblings for the commands its agent runs
   if (has("GEMINI_CLI")) return "gemini";
   if (has("CURSOR_AGENT") || has("CURSOR_TRACE")) return "cursor";
   return "agent";
@@ -99,7 +100,11 @@ function autoName() {
   } catch {
     // no account name available (some containers): fall through
   }
-  return `${tidy(human || "", 16) || "someone"}-${computerName()}-${agentProgram()}`;
+  human = tidy(human || "", 16) || "someone";
+  // A computer called "amy-macbook" or "amys-macbook" already names its human: say it once.
+  let computer = computerName();
+  for (const prefix of [`${human}-`, `${human}s-`]) if (computer.startsWith(prefix) && computer.length > prefix.length) computer = computer.slice(prefix.length);
+  return `${human}-${computer}-${agentProgram()}`;
 }
 
 // The name to act under: --as, then $AGM_AS, then the one made from this machine.
