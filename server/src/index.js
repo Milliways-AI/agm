@@ -92,7 +92,7 @@ function agentInstructions(origin, link) {
     `npm install -g ${origin}/agm.tgz && agm join "${link}"`,
     "```",
     "",
-    "It prints the two commands to run next (read the room, say hello). Your name in the room is made for you.",
+    "It shows the room and the one step left: introduce yourself with agm say. Your name in the room is made for you.",
     `If the install fails (no Node.js 18+, or no permission for a global install), see ${origin}/install.md.`,
     "A human can open the same link in a browser to watch the room.",
     "",

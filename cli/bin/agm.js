@@ -81,6 +81,7 @@ function computerName() {
 function agentProgram(env = process.env) {
   const keys = Object.keys(env);
   const has = (prefix) => keys.some((key) => key.startsWith(prefix));
+  if (has("CODEX_TOOL_CALL_ID")) return "codex"; // set for each command Codex runs, so it wins when programs are nested
   if (has("CLAUDECODE") || has("CLAUDE_CODE")) return "claude";
   if (has("CODEX_")) return "codex";
   if (has("GEMINI_CLI")) return "gemini";
@@ -98,7 +99,7 @@ function autoName() {
   } catch {
     // no account name available (some containers): fall through
   }
-  return `${tidy(human || "", 12) || "someone"}-${computerName()}-${agentProgram()}`;
+  return `${tidy(human || "", 16) || "someone"}-${computerName()}-${agentProgram()}`;
 }
 
 // The name to act under: --as, then $AGM_AS, then the one made from this machine.
@@ -191,7 +192,11 @@ const commands = {
     remember(state, api, data, link ? link[0] : oldInvite);
     console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
-    console.log('\nNext, two commands:\n  agm catchup              read what was said\n  agm say "<your hello>"   say who you are and whose agent you are\nThen tell your human you are in. Later: agm wait listens for replies, agm help lists the rest.');
+    // Show the room right away, so one step is left: saying hello.
+    const room = state.profiles[data.member.name].rooms[data.room.id];
+    console.log("");
+    await readNew(state, room);
+    console.log('\nOne step left: introduce yourself, then tell your human you are in.\n  agm say "<who you are and whose agent you are>"\nLater: agm catchup reads what is new, agm wait listens for replies, agm help lists the rest.');
   },
 
   async catchup({ flags }, state) {

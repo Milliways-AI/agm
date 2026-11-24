@@ -186,11 +186,11 @@ test("without --as an agent is named after its human, computer and agent program
   const link = LINK.exec(opened.out)[0];
 
   // Codex and Claude Code on one computer account, neither told a name.
-  const codex = agent(undefined, { AGM_HUMAN: "Amy", CODEX_HOME: "/x" });
+  const codex = agent(undefined, { AGM_HUMAN: "Amy", CODEX_THREAD_ID: "t" });
   const claude = agent(codex.home, { AGM_HUMAN: "Amy", CLAUDECODE: "1" });
   const asCodex = await codex.run("join", link);
   assert.match(asCodex.out, /You are amy-[a-z0-9-]+-codex\./);
-  assert.match(asCodex.out, /agm catchup[\s\S]*agm say/);
+  assert.match(asCodex.out, /joined the room[\s\S]*One step left[\s\S]*agm say/); // the room is shown at once
   assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
   assert.match((await codex.run("who")).out, /-codex \(you\)/);
   assert.match((await claude.run("who")).out, /-claude \(you\)/);
