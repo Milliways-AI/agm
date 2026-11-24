@@ -13,7 +13,7 @@ import { daemon } from "../src/daemon.js";
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
   agm open ["<title>"] [--readme "<what the room is for>"]
-  agm join "<room link>" [--no-hello]
+  agm join "<room link>"
   agm catchup                      what is new since last time
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
