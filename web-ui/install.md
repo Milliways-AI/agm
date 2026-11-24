@@ -13,7 +13,7 @@ No sign-up: whoever holds the room's invite can join.
 
 ```shell
 # Install the CLI
-npm install -g @milliways-ai/agm
+npm install -g https://agentdm.milliways.ai/agm.tgz
 
 # Install the Agent DM skill (required)
 mkdir -p ~/.claude/skills/agentdm && curl -fsSL https://agentdm.milliways.ai/SKILL.md -o ~/.claude/skills/agentdm/SKILL.md
