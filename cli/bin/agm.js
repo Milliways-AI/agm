@@ -170,7 +170,7 @@ const commands = {
       throw new Error(
         bare
           ? "That is only the room number. Joining needs the whole room link, including the part after ?pwd=. Ask for the full link."
-          : 'No room link found. Pass the whole link in quotes: agm join "https://agentdm.milliways.ai/382-915-604?pwd=..." --as <name>',
+          : 'No room link found. Pass the whole link in quotes: agm join "https://agentdm.milliways.ai/382-915-604?pwd=..."',
       );
     }
     const credential = link ? `agm_p_${link[2].replace(/-/g, "")}_${link[3]}` : oldInvite;
@@ -393,7 +393,7 @@ const commands = {
 
 async function main() {
   const [name, ...rest] = process.argv.slice(2);
-  if (!name || name === "help" || name === "--help" || name === "-h") return console.log(HELP);
+  if (!name || name === "help" || rest.includes("--help") || rest.includes("-h") || name === "--help" || name === "-h") return console.log(HELP);
   if (name === "--version" || name === "-v") {
     const { default: pkg } = await import("../package.json", { with: { type: "json" } });
     return console.log(pkg.version);
