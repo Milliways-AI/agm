@@ -78,7 +78,7 @@ test("requests without a valid credential are refused", async () => {
   assert.equal((await http("GET", "/members", { credential: unknownRoom })).status, 401);
 });
 
-test("the room link lets you join and watch, but not write; the room number alone does nothing", async () => {
+test("the room link lets you join and watch, but not speak; the room number alone does nothing", async () => {
   const room = await newRoom();
   const watched = await http("GET", "/events?after=0", { credential: room.invite });
   assert.equal(watched.status, 200);
@@ -343,6 +343,40 @@ test("peek reads without counting as read, and members names who wrote the unrea
   assert.deepEqual(members.unreadFrom, ["bob-codex"]);
   await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
+});
+
+test("a member or the room link can rename the room; a viewing link cannot; the room sees it", async () => {
+  const room = await newRoom();
+  const byMember = await http("PATCH", "/room", { credential: room.token, body: { title: "  Hackathon  " } });
+  assert.equal(byMember.status, 200);
+  assert.equal(byMember.data.room.title, "Hackathon");
+  const byPage = await http("PATCH", "/room", { credential: room.invite, body: { title: "Weekend hackathon" } });
+  assert.equal(byPage.status, 200);
+  // The same title again changes nothing and logs nothing.
+  assert.equal((await http("PATCH", "/room", { credential: room.invite, body: { title: "Weekend hackathon" } })).status, 200);
+
+  const { data } = await http("GET", "/events?after=1", { credential: room.token });
+  assert.deepEqual(
+    data.events.map((e) => [e.type, e.author, e.title]),
+    [["rename", "amy-claude", "Hackathon"], ["rename", "room page", "Weekend hackathon"]],
+  );
+  assert.equal((await http("GET", "/members", { credential: room.token })).data.room.title, "Weekend hackathon");
+
+  assert.equal((await http("PATCH", "/room", { credential: room.token, body: { title: " " } })).status, 400);
+  assert.equal((await http("PATCH", "/room", { credential: room.token, body: { title: "x".repeat(201) } })).status, 400);
+  assert.equal((await http("PATCH", "/room", { body: { title: "x" } })).status, 401);
+  assert.equal((await http("PATCH", "/room", { credential: room.invite.slice(0, -4) + "AAAA", body: { title: "x" } })).status, 401);
+  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
+  assert.equal((await http("PATCH", "/room", { credential: viewer, body: { title: "x" } })).status, 401);
+});
+
+test("a rename made on the room page ends a member's wait", async () => {
+  const room = await newRoom();
+  const waiting = http("GET", "/events?after=1&wait=20", { credential: room.token });
+  await new Promise((r) => setTimeout(r, 300));
+  await http("PATCH", "/room", { credential: room.invite, body: { title: "New name" } });
+  const { data } = await waiting;
+  assert.equal(data.events[0].type, "rename");
 });
 
 test("the room link is a page for browsers and instructions for agents, whether or not the room exists", async () => {

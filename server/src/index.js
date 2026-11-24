@@ -202,7 +202,8 @@ function intParam(url, name, fallback, min, max) {
 
 async function memberRequest(request, env, url, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const credential = parseCredential(request, readOnly ? "mvp" : "m");
+  // The room link (its passcode) can watch and can rename the room; everything else needs a member credential.
+  const credential = parseCredential(request, readOnly ? "mvp" : route === "PATCH /v1/room" ? "mp" : "m");
   if (!credential) {
     return error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential.");
   }
@@ -238,6 +239,11 @@ async function memberRequest(request, env, url, route) {
     }
     case "GET /v1/members":
       return answer(await stub.members(tokenHash));
+    case "PATCH /v1/room": {
+      const { value: body } = await readJson(request);
+      if (!body) return error(400, "bad_request", "Send a JSON object with title.");
+      return answer(await stub.rename(tokenHash, body.title));
+    }
     case "POST /v1/leave":
       return send(await stub.leave(tokenHash));
     case "POST /v1/viewers": {
@@ -265,6 +271,7 @@ export default {
         case "POST /v1/messages":
         case "GET /v1/events":
         case "GET /v1/members":
+        case "PATCH /v1/room":
         case "POST /v1/leave":
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);

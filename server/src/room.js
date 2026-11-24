@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.6";
+export const PROTOCOL = "0.7";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -12,6 +12,7 @@ export const LIMITS = {
   messagesPerMinute: 30,
   messagesPerHour: 300,
   roomsPerHour: 20,
+  renamesPerHour: 20,
   wrongTriesPerHour: 30,
   idleDays: 90,
 };
@@ -22,6 +23,8 @@ export const hasRoomNumber = (id) => /^(\d{9}|[a-z]{10})$/.test(id);
 export const roomNumber = (id) => (/^\d/.test(id) ? `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slice(6)}` : `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`);
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{1,39}$/;
+// Who an event is signed by when a human did it from the room page. It has a space, so it can never be a member name.
+export const PAGE_AUTHOR = "room page";
 const DAY = 24 * 60 * 60 * 1000;
 const enc = new TextEncoder();
 
@@ -99,6 +102,7 @@ export class Room extends DurableObject {
       if (e.reply_to !== null) event.replyTo = e.reply_to;
       event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
     }
+    if (e.type === "rename") event.title = JSON.parse(e.parts).title;
     return event;
   }
 
@@ -343,6 +347,25 @@ export class Room extends DurableObject {
     this.sql.exec("INSERT INTO viewers VALUES (?, ?, ?)", viewerHash, me.name, Date.now());
     const seq = this.append("viewer", me.name);
     return ok({ seq }, 201);
+  }
+
+  // Changes the room's title. A member can, and so can whoever holds the room link (a human on the room page).
+  // The room sees that it happened; a change made from the page is signed PAGE_AUTHOR, which no member can be named.
+  rename(tokenHash, title) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    if (typeof title !== "string" || !title.trim() || title.trim().length > LIMITS.titleChars) {
+      return fail(400, "bad_request", `title is required and can be at most ${LIMITS.titleChars} characters.`);
+    }
+    title = title.trim();
+    if (title === this.one("SELECT title FROM room").title) return ok({ room: this.roomInfo(), head: this.head() });
+    const recent = this.one("SELECT COUNT(*) AS n FROM events WHERE type = 'rename' AND at > ?", Date.now() - 60 * 60 * 1000).n;
+    if (recent >= LIMITS.renamesPerHour) {
+      return fail(429, "rate_limited", `This room was renamed ${LIMITS.renamesPerHour} times in the last hour. Try again later.`, { retryAfter: 3600 });
+    }
+    this.sql.exec("UPDATE room SET title = ?", title);
+    const seq = this.append("rename", me.viewer ? PAGE_AUTHOR : me.name, { parts: { title } });
+    return ok({ room: this.roomInfo(), head: seq, seq });
   }
 
   leave(tokenHash) {

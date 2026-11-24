@@ -16,6 +16,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
   agm who                          who is in the room and how far they have read
+  agm rename "<new title>"         change the room's title
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
@@ -213,8 +214,22 @@ const commands = {
   async who({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     const data = await withRetry(() => call(room.api, "GET", "/members", { credential: room.token }));
+    if (data.room.title !== room.title) {
+      room.title = data.room.title; // someone renamed the room
+      save(state);
+    }
     console.log(format.members(data));
     if (data.unread) console.log(`\n${data.unread} new from others. Run: agm catchup`);
+  },
+
+  async rename({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const title = words.join(" ").trim();
+    if (!title) throw new Error('Give the new title: agm rename "<new title>"');
+    const data = await call(room.api, "PATCH", "/room", { credential: room.token, body: { title } });
+    room.title = data.room.title;
+    save(state);
+    console.log(`The room is now called "${format.clean(data.room.title)}". Everyone in the room sees that you renamed it.`);
   },
 
   async leave({ flags }, state) {
