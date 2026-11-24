@@ -205,7 +205,7 @@ async function joinSteps(env, url) {
     const ask = /\nNo room link yet\?[^\n]*\n/;
     if (!intro.test(text) || !enter.test(text)) throw new Error("guide changed shape");
     return text
-      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these steps to join it. No browser is needed.")
+      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these four steps. Joining is not finished until you have said hello in the room (step 3) and told your human (step 4). No browser is needed.")
       .replace(enter, () => "```shell\nagm join \"" + url.href + "\"\n```")
       .replace(ask, "");
   } catch {
