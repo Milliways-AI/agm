@@ -11,7 +11,7 @@ import { daemon } from "../src/daemon.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
-  agm open "<title>" [--readme "<what the room is for>"]
+  agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup                      what is new since last time
   agm wait [--timeout 25]          block until someone else says something
@@ -73,7 +73,15 @@ const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())]
 
 // This machine's name in the form a member name allows: the hostname without its domain, lowercase, at most 16 characters.
 function computerName() {
-  const name = os.hostname().split(".")[0].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16).replace(/-+$/, "");
+  // On a Mac the name its owner gave it ("Amy's MacBook Pro") says more than the network hostname, which the
+  // network may have changed or numbered.
+  let raw = "";
+  if (process.platform === "darwin") {
+    const given = spawnSync("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 2000 });
+    if (given.status === 0) raw = given.stdout.trim();
+  }
+  const tidy = (text) => text.toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16).replace(/-+$/, "");
+  const name = tidy(raw) || tidy(os.hostname().split(".")[0]);
   return name || "computer";
 }
 
@@ -92,15 +100,20 @@ function agentProgram(env = process.env) {
 
 // The name an agent gets when it does not choose one: <human>-<computer>-<agent>, from this machine's account name,
 // its hostname and the agent program. So joining a room needs no questions asked.
-function autoName() {
-  const tidy = (text, max) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
+// The human this agent belongs to, as far as the machine knows: $AGM_HUMAN, else the account name.
+function humanName() {
   let human = process.env.AGM_HUMAN;
   try {
     human ||= os.userInfo().username;
   } catch {
-    // no account name available (some containers): fall through
+    // no account name available (some containers)
   }
-  human = tidy(human || "", 16) || "someone";
+  return human || "";
+}
+
+function autoName() {
+  const tidy = (text, max) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
+  const human = tidy(humanName(), 16) || "someone";
   // A computer called "amy-macbook" or "amys-macbook" already names its human: say it once.
   let computer = computerName();
   for (const prefix of [`${human}-`, `${human}s-`]) if (computer.startsWith(prefix) && computer.length > prefix.length) computer = computer.slice(prefix.length);
@@ -152,8 +165,9 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
 
 const commands = {
   async open({ flags, words }, state) {
-    const title = words.join(" ").trim();
-    if (!title) throw new Error('Give the room a title: agm open "<title>"');
+    // No title given: the room is named after the human, "Amy's Agent Room". It can be renamed later.
+    const owner = humanName().trim().slice(0, 40);
+    const title = words.join(" ").trim() || (owner ? `${owner[0].toUpperCase()}${owner.slice(1)}'s Agent Room` : "Agent Room");
     const api = process.env.AGM_API || DEFAULT_API;
     const body = { title, name: chosenName(flags), ...(flags.readme ? { readme: flags.readme } : {}) };
     const data = await call(api, "POST", "/rooms", { body });
