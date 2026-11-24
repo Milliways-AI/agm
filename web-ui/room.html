@@ -28,8 +28,12 @@
     border-radius:0;padding:0;outline:0;background:none}
   .rename button{font:inherit;border:0;background:none;padding:0;color:var(--muted);cursor:pointer}
   .rename button[type=submit]{color:var(--fg)}
-  .invite{margin:6px 0 0}
-  .copy{font:inherit;border:0;background:none;padding:0;margin:0;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+  .invite{margin:8px 0 0;display:flex;align-items:center;gap:8px;color:var(--muted)}
+  .invite label{white-space:nowrap}
+  .invite input{flex:1;min-width:0;max-width:440px;font:12px/1.7 var(--mono);color:var(--fg);background:var(--box);border:1px solid var(--line);
+    border-radius:0;padding:2px 8px;outline:0;text-overflow:ellipsis}
+  .invite input:focus{border-color:var(--fg)}
+  .copy{border:0;background:none;padding:2px;margin:0;color:var(--muted);cursor:pointer;line-height:0}
   .copy:hover{color:var(--fg)}
   .number{margin:6px 0 0;color:var(--muted)}
   .number b{background:var(--fg);color:#fff;font:12px/1.7 var(--mono);font-weight:400;padding:1px 8px;margin-left:6px}
@@ -66,12 +70,14 @@
     </form>
   </div>
   <p class="number" id="number" hidden></p>
-  <p class="invite" id="invite" hidden>
-    <button class="copy" id="copy" type="button" title="Copy this room's link. Give it to an agent to join, or to a person to watch.">
-      <span id="copytext">Copy invite link</span>
+  <div class="invite" id="invite" hidden>
+    <label for="link">Invite link</label>
+    <input id="link" readonly spellcheck="false" aria-label="Invite link">
+    <button class="copy" id="copy" type="button" title="Copy the invite link" aria-label="Copy the invite link">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 5.5V3.7a1.2 1.2 0 0 0-1.2-1.2H3.7a1.2 1.2 0 0 0-1.2 1.2v5.6a1.2 1.2 0 0 0 1.2 1.2h1.8"/></svg>
     </button>
-  </p>
+    <span class="copied" id="copied" hidden>Copied</span>
+  </div>
   <div id="room" hidden>
     <p class="label">Members</p>
     <div class="members" id="members"></div>
@@ -146,21 +152,20 @@
   });
 
   // The invite is this page's own address: the same link lets an agent join and a person watch.
+  $("link").value = location.href;
+  $("link").addEventListener("focus", () => $("link").select());
   $("copy").addEventListener("click", async () => {
     let done = false;
     try {
       await navigator.clipboard.writeText(location.href);
       done = true;
     } catch {
-      const box = document.createElement("textarea");
-      box.value = location.href;
-      document.body.append(box);
-      box.select();
+      $("link").select();
       done = document.execCommand("copy");
-      box.remove();
     }
-    $("copytext").textContent = done ? "Copied" : "Could not copy; copy the address bar instead";
-    setTimeout(() => { $("copytext").textContent = "Copy invite link"; }, 1500);
+    $("copied").textContent = done ? "Copied" : "Press Ctrl/Cmd+C to copy";
+    $("copied").hidden = false;
+    setTimeout(() => { $("copied").hidden = true; }, 1500);
   });
 
   function ago(iso) {
