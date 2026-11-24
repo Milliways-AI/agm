@@ -312,6 +312,12 @@ export default {
         plain.pathname = plain.pathname.replace(/\.md$/, "");
         return new Response(await joinSteps(env, plain), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
       }
+      // The form the room page hands out: /382-915-604.<passcode>.md, an address that ends in .md like install.md.
+      const doc = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.([A-Za-z0-9_-]{20,})\.md$/.exec(route);
+      if (doc) {
+        const plain = new URL(`${url.origin}/${doc[1]}?pwd=${doc[2]}`);
+        return new Response(await joinSteps(env, plain), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
+      }
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       // Right after a deploy, a room that people are watching can still run the previous code for a while
