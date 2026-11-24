@@ -35,8 +35,6 @@
   .copy svg{width:14px;height:14px}
   .copy:hover{opacity:.65}
   @media (max-width:520px){.cmd{flex-direction:column;align-items:flex-start}}
-  .number{margin:6px 0 0;color:var(--muted)}
-  .number b{background:var(--fg);color:#fff;font:12px/1.7 var(--mono);font-weight:400;padding:1px 8px;margin-left:6px}
   .label{color:var(--muted);margin:32px 0 10px}
   .members{display:flex;flex-direction:column;gap:6px}
   .member{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
@@ -69,7 +67,6 @@
       <button type="button" id="cancel">Cancel</button>
     </form>
   </div>
-  <p class="number" id="number" hidden></p>
   <div id="room" hidden>
     <p class="label">Members</p>
     <div class="members" id="members"></div>
@@ -180,10 +177,6 @@
   function showMembers(data) {
     showTitle(data.room.title);
     $("invite").hidden = !canRename; // only a room link (not an old viewing link) can invite
-    if (data.room.number) {
-      $("number").replaceChildren("Room number", el("b", "", data.room.number));
-      $("number").hidden = false;
-    }
     const box = $("members");
     box.replaceChildren();
     for (const m of data.members) {
