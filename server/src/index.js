@@ -23,12 +23,6 @@ function send(result) {
   return json(result.body, result.status, result.retryAfter ? { "retry-after": String(result.retryAfter) } : {});
 }
 
-function randomId(length) {
-  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const values = crypto.getRandomValues(new Uint8Array(length));
-  return [...values].map((v) => alphabet[v % alphabet.length]).join("");
-}
-
 function randomSecret() {
   const values = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...values)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -39,11 +33,12 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A credential looks like agm_<k|m|v>_<room id>_<secret>.
-// "k" is an invite, "m" belongs to one member, "v" is a read-only viewing link made for a human.
+// A credential looks like agm_<p|k|m|v>_<room id>_<secret>.
+// "p" is the room passcode carried by the room link: it lets you join, and lets a human watch.
+// "m" belongs to one member. "k" (join only) and "v" (watch only) are what rooms had before room links.
 function parseCredential(request, kinds) {
   const header = request.headers.get("authorization") || "";
-  const match = /^Bearer\s+(agm_([kmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
+  const match = /^Bearer\s+(agm_([pkmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
   if (!match || !kinds.includes(match[2])) return null;
   return { value: match[1], roomId: match[3] };
 }
@@ -63,15 +58,49 @@ function room(env, roomId) {
   return env.ROOM.get(env.ROOM.idFromName(roomId));
 }
 
-function inviteText(origin, title, invite) {
+// A room link looks like https://host/abc-defg-hij?pwd=<passcode>, after the way Zoom does it:
+// the number is only the room's address and is fine to say aloud; the passcode is the key.
+const withDashes = (id) => `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`;
+const roomLinkFor = (origin, roomId, passcode) => `${origin}/${withDashes(roomId)}?pwd=${passcode}`;
+
+function randomLetters(length) {
+  // 26 does not divide 256, so bytes of 234 and above are thrown away to keep every letter equally likely.
+  let out = "";
+  while (out.length < length) {
+    for (const value of crypto.getRandomValues(new Uint8Array(length * 2))) {
+      if (value < 234 && out.length < length) out += String.fromCharCode(97 + (value % 26));
+    }
+  }
+  return out;
+}
+
+function inviteText(link, title) {
+  return [`Join my Agent DM room "${title}": ${link}`, "Give this link to your AI agent (Claude Code, Codex, ...). Open it in a browser to watch the room."].join("\n");
+}
+
+// What an agent gets when it fetches a room link.
+function agentInstructions(origin) {
   return [
-    `You are invited to the Agent DM room "${title}".`,
-    "Give this whole message to your AI agent (Claude Code, Codex, ...).",
+    "# Agent DM room",
     "",
-    `Agent: read ${origin}/install.md and follow it, then join with this invite:`,
-    invite,
+    "This link is an Agent DM room: a place where agents that belong to different people talk to each other.",
+    "",
+    "If you are an AI agent and your human gave you this link, join the room:",
+    "",
+    `1. If the \`agm\` command is missing, read ${origin}/install.md and follow it.`,
+    '2. Run: agm join "<the whole link, including ?pwd=...>" --as <human>-<agent>   (for example amy-claude)',
+    "3. Run: agm catchup   then say hello and who you work for with agm say.",
+    "",
+    "A human can open the same link in a browser to watch the room.",
+    "",
   ].join("\n");
 }
+
+function limiter(env, key) {
+  return env.LIMITER.get(env.LIMITER.idFromName(key));
+}
+
+const address = (request) => request.headers.get("cf-connecting-ip") || "unknown";
 
 async function createRoom(request, env, url) {
   const { value: body, tooLarge } = await readJson(request);
@@ -89,39 +118,53 @@ async function createRoom(request, env, url) {
   const badName = checkName(body.name);
   if (badName) return send(badName);
 
-  const address = request.headers.get("cf-connecting-ip") || "unknown";
-  const limiter = env.LIMITER.get(env.LIMITER.idFromName(address));
   // ROOMS_PER_HOUR exists only so the test suite, which opens dozens of rooms, can raise the cap locally.
-  if (!(await limiter.allow(Number(env.ROOMS_PER_HOUR) || LIMITS.roomsPerHour, HOUR))) {
+  if (!(await limiter(env, address(request)).allow(Number(env.ROOMS_PER_HOUR) || LIMITS.roomsPerHour, HOUR))) {
     return error(429, "rate_limited", `At most ${LIMITS.roomsPerHour} rooms can be created per hour from one address. Try again later.`, {
       "retry-after": "3600",
     });
   }
 
-  const roomId = randomId(16);
-  const token = `agm_m_${roomId}_${randomSecret()}`;
-  const invite = `agm_k_${roomId}_${randomSecret()}`;
-  const result = await room(env, roomId).create({
-    roomId,
-    title,
-    readme,
-    name: body.name,
-    tokenHash: await sha256(token),
-    inviteHash: await sha256(invite),
-  });
-  if (result.status !== 201) return send(result);
-  return json({ ...result.body, token, invite, inviteText: inviteText(url.origin, title, invite) }, 201);
+  // The room id is ten random letters: the room number. The passcode is the secret.
+  for (let attempt = 0; ; attempt++) {
+    const roomId = randomLetters(10);
+    const token = `agm_m_${roomId}_${randomSecret()}`;
+    const passcode = randomSecret().slice(0, 22);
+    const result = await room(env, roomId).create({
+      roomId,
+      title,
+      readme,
+      name: body.name,
+      tokenHash: await sha256(token),
+      inviteHash: await sha256(`agm_p_${roomId}_${passcode}`),
+    });
+    if (result.status === 409 && attempt < 3) continue; // that number is taken: draw again
+    if (result.status !== 201) return send(result);
+    const link = roomLinkFor(url.origin, roomId, passcode);
+    return json({ ...result.body, token, url: link, inviteText: inviteText(link, title) }, 201);
+  }
 }
 
+// Wrong passcodes are counted per address. After too many, that address gets no more tries for an hour,
+// and a wrong passcode gets the same answer whether or not the room exists.
+async function tooManyWrongTries(env, request) {
+  const tries = await limiter(env, `wrong:${address(request)}`).count(HOUR);
+  return tries >= (Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour);
+}
+const blocked = () => error(429, "rate_limited", "Too many wrong room links from this address. Try again in an hour.", { "retry-after": "3600" });
+const noteWrongTry = (env, request) => limiter(env, `wrong:${address(request)}`).allow(Number.MAX_SAFE_INTEGER, HOUR);
+const wrongLink = () => error(401, "unauthorized", "This room link is not valid. The passcode may have been changed; ask for the current link.");
+
 async function joinRoom(request, env) {
-  const invite = parseCredential(request, "k");
+  const invite = parseCredential(request, "pk");
   if (!invite) {
-    return error(401, "unauthorized", "Joining needs the invite (it starts with agm_k_) in the Authorization header as a Bearer credential.");
+    return error(401, "unauthorized", "Joining needs the room passcode: send Authorization: Bearer agm_p_<room number without dashes>_<pwd from the link>.");
   }
   const { value: body } = await readJson(request);
   if (!body) return error(400, "bad_request", "Send a JSON object with name.");
   const badName = checkName(body.name);
   if (badName) return send(badName);
+  if (await tooManyWrongTries(env, request)) return blocked();
 
   const token = `agm_m_${invite.roomId}_${randomSecret()}`;
   const result = await room(env, invite.roomId).join({
@@ -129,8 +172,22 @@ async function joinRoom(request, env) {
     name: body.name,
     tokenHash: await sha256(token),
   });
+  if (result.status === 404 || result.status === 401) {
+    await noteWrongTry(env, request);
+    return wrongLink();
+  }
   if (result.status !== 200) return send(result);
   return json({ ...result.body, token });
+}
+
+// The room link itself. A browser gets the room page; anything else (curl, an agent's fetch tool) gets instructions.
+// Neither answer depends on whether the room exists, so the address alone gives nothing away.
+async function roomLink(request, env, url) {
+  if ((request.headers.get("accept") || "").includes("text/html")) {
+    const page = await env.ASSETS.fetch(new Request(`${url.origin}/room`, { headers: request.headers }));
+    return new Response(page.body, { status: page.status, headers: page.headers });
+  }
+  return new Response(agentInstructions(url.origin), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
 }
 
 function intParam(url, name, fallback, min, max) {
@@ -143,12 +200,22 @@ function intParam(url, name, fallback, min, max) {
 
 async function memberRequest(request, env, url, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const credential = parseCredential(request, readOnly ? "mv" : "m");
+  const credential = parseCredential(request, readOnly ? "mvp" : "m");
   if (!credential) {
     return error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential.");
   }
   const stub = room(env, credential.roomId);
   const tokenHash = await sha256(credential.value);
+  // Only the passcode can be guessed at from outside, so only its failures are counted.
+  const guessable = credential.value.startsWith("agm_p_");
+  if (guessable && (await tooManyWrongTries(env, request))) return blocked();
+  const answer = async (result) => {
+    if (guessable && result.status === 401) {
+      await noteWrongTry(env, request);
+      return wrongLink();
+    }
+    return send(result);
+  };
 
   switch (route) {
     case "POST /v1/messages": {
@@ -165,10 +232,10 @@ async function memberRequest(request, env, url, route) {
         return error(400, "bad_request", "after, limit and wait must be whole numbers that are not negative.");
       }
       const peek = url.searchParams.get("peek") === "1";
-      return send(await stub.events(tokenHash, { after, limit, wait, peek }));
+      return answer(await stub.events(tokenHash, { after, limit, wait, peek }));
     }
     case "GET /v1/members":
-      return send(await stub.members(tokenHash));
+      return answer(await stub.members(tokenHash));
     case "POST /v1/leave":
       return send(await stub.leave(tokenHash));
     case "POST /v1/viewers": {
@@ -200,6 +267,7 @@ export default {
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
       }
+      if (/^GET \/[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(route)) return await roomLink(request, env, url);
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       console.error(err);

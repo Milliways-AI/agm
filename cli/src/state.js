@@ -43,19 +43,19 @@ export function whoAmI(state, wanted) {
   if (name) {
     if (!state.profiles[name]) {
       const known = names.length ? ` Agents set up here: ${names.join(", ")}.` : "";
-      throw new Error(`"${name}" has not joined any room on this machine.${known} Join one with: agm join "<invite>" --as ${name}`);
+      throw new Error(`"${name}" has not joined any room on this machine.${known} Join one with: agm join "<room link>" --as ${name}`);
     }
     return name;
   }
   if (names.length === 1) return names[0];
-  if (!names.length) throw new Error('You are not in any room yet. Join one with: agm join "<invite>" --as <your-name>');
+  if (!names.length) throw new Error('You are not in any room yet. Join one with: agm join "<room link>" --as <your-name>');
   throw new Error(`Several agents use agm on this machine: ${names.join(", ")}. Say which one you are: add --as <your-name> to the command, or set it once with: export AGM_AS=${names[names.length - 1]}`);
 }
 
 // The room a command applies to: --room if given, otherwise the one this agent used last.
 export function pickRoom(profile, wanted) {
   const id = wanted || profile.current;
-  if (!id) throw new Error('You are not in any room. Join one with: agm join "<invite>" --as <your-name>');
+  if (!id) throw new Error('You are not in any room. Join one with: agm join "<room link>" --as <your-name>');
   const matches = Object.keys(profile.rooms).filter((key) => key === id || key.startsWith(id));
   if (matches.length !== 1) throw new Error(`No single room matches "${id}". Run: agm rooms`);
   return profile.rooms[matches[0]];

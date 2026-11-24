@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.5";
+export const PROTOCOL = "0.6";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -12,6 +12,7 @@ export const LIMITS = {
   messagesPerMinute: 30,
   messagesPerHour: 300,
   roomsPerHour: 20,
+  wrongTriesPerHour: 30,
   idleDays: 90,
 };
 
@@ -58,8 +59,11 @@ export class Room extends DurableObject {
   }
 
   roomInfo() {
-    const r = this.one("SELECT id, title, readme, created_at FROM room");
-    return { id: r.id, title: r.title, readme: r.readme, createdAt: iso(r.created_at) };
+    const r = this.one("SELECT id, title, readme, created_at, invite_hash FROM room");
+    const info = { id: r.id, title: r.title, readme: r.readme, createdAt: iso(r.created_at) };
+    // Rooms opened since protocol 0.6 have a room number: their id, written abc-defg-hij.
+    if (/^[a-z]{10}$/.test(r.id)) info.number = `${r.id.slice(0, 3)}-${r.id.slice(3, 7)}-${r.id.slice(7)}`;
+    return info;
   }
 
   head() {
@@ -103,7 +107,12 @@ export class Room extends DurableObject {
     if (!this.exists) return null;
     const member = this.one("SELECT * FROM members WHERE token_hash = ? AND left_at IS NULL", tokenHash);
     if (!member) {
-      if (!allowViewer || !this.one("SELECT 1 AS x FROM viewers WHERE token_hash = ?", tokenHash)) return null;
+      if (!allowViewer) return null;
+      // Two things can watch without being a member: the passcode of a room that has a room number
+      // (whoever holds the room link, as with a meeting link), and a viewing link made by a member.
+      const room = this.one("SELECT id, invite_hash FROM room");
+      const byPasscode = /^[a-z]{10}$/.test(room.id) && room.invite_hash === tokenHash;
+      if (!byPasscode && !this.one("SELECT 1 AS x FROM viewers WHERE token_hash = ?", tokenHash)) return null;
       this.touch();
       return { viewer: true, name: null };
     }
@@ -346,6 +355,12 @@ export class Limiter extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.hits = [];
+  }
+
+  count(windowMs) {
+    const now = Date.now();
+    this.hits = this.hits.filter((t) => t > now - windowMs);
+    return this.hits.length;
   }
 
   allow(max, windowMs) {

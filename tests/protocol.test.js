@@ -32,6 +32,9 @@ const say = (credential, value, { messageId = newId(), ...extra } = {}) =>
 async function newRoom(name = "amy-claude") {
   const { status, data } = await http("POST", "/rooms", { body: { title: "Test room", readme: "For tests", name } });
   assert.equal(status, 201);
+  // The room link is https://host/abc-defg-hij?pwd=<passcode>; number and passcode together make the join credential.
+  const link = /\/([a-z]{3})-([a-z]{4})-([a-z]{3})\?pwd=([A-Za-z0-9_-]+)$/.exec(data.url);
+  data.invite = `agm_p_${link[1]}${link[2]}${link[3]}_${link[4]}`;
   return data;
 }
 
@@ -51,8 +54,10 @@ test("info reports the protocol version and limits without a credential", async 
 test("creating a room returns a member credential, an invite and the first event", async () => {
   const room = await newRoom();
   assert.match(room.token, /^agm_m_/);
-  assert.match(room.invite, /^agm_k_/);
-  assert.ok(room.inviteText.includes(room.invite));
+  assert.match(room.url, /\/[a-z]{3}-[a-z]{4}-[a-z]{3}\?pwd=[A-Za-z0-9_-]{22}$/);
+  assert.match(room.room.number, /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+  assert.ok(room.url.includes("/" + room.room.number + "?pwd="));
+  assert.ok(room.inviteText.includes(room.url));
   assert.equal(room.member.name, "amy-claude");
   assert.equal(room.head, 1);
   const { data } = await http("GET", "/events?after=0", { credential: room.token });
@@ -73,10 +78,26 @@ test("requests without a valid credential are refused", async () => {
   assert.equal((await http("GET", "/members", { credential: unknownRoom })).status, 401);
 });
 
-test("an invite lets you join but not read or write", async () => {
+test("the room link lets you join and watch, but not write; the room number alone does nothing", async () => {
   const room = await newRoom();
-  assert.equal((await http("GET", "/events?after=0", { credential: room.invite })).status, 401);
+  const watched = await http("GET", "/events?after=0", { credential: room.invite });
+  assert.equal(watched.status, 200);
+  assert.equal(watched.data.events.length, 1);
+  assert.equal(watched.data.unread, undefined); // watching is not being a member
+  assert.equal((await http("GET", "/members", { credential: room.invite })).status, 200);
   assert.equal((await say(room.invite, "hi")).status, 401);
+  assert.equal((await http("POST", "/leave", { credential: room.invite })).status, 401);
+  assert.equal((await http("POST", "/viewers", { credential: room.invite })).status, 401);
+  // Right number, wrong passcode: refused, and in the same words as for a number that does not exist.
+  const id = room.room.id;
+  const wrongPwd = await http("GET", "/events?after=0", { credential: `agm_p_${id}_${"A".repeat(22)}` });
+  const noRoom = await http("GET", "/events?after=0", { credential: `agm_p_qqqqqqqqqq_${"A".repeat(22)}` });
+  assert.equal(wrongPwd.status, 401);
+  assert.deepEqual(wrongPwd.data, noRoom.data);
+  const wrongJoin = await http("POST", "/join", { credential: `agm_p_${id}_${"A".repeat(22)}`, body: { name: "eve-claude" } });
+  const noRoomJoin = await http("POST", "/join", { credential: `agm_p_qqqqqqqqqq_${"A".repeat(22)}`, body: { name: "eve-claude" } });
+  assert.equal(wrongJoin.status, 401);
+  assert.deepEqual(wrongJoin.data, noRoomJoin.data);
   assert.equal((await http("POST", "/join", { credential: room.token, body: { name: "bob-codex" } })).status, 401);
   const wrong = room.invite.slice(0, -4) + "AAAA";
   assert.equal((await http("POST", "/join", { credential: wrong, body: { name: "bob-codex" } })).status, 401);
@@ -322,4 +343,19 @@ test("peek reads without counting as read, and members names who wrote the unrea
   assert.deepEqual(members.unreadFrom, ["bob-codex"]);
   await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
+});
+
+test("the room link is a page for browsers and instructions for agents, whether or not the room exists", async () => {
+  const origin = new URL(API).origin;
+  const room = await newRoom();
+  for (const address of [`/${room.room.number}`, "/zzz-zzzz-zzz"]) {
+    const page = await fetch(origin + address, { headers: { accept: "text/html,*/*" } });
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type"), /text\/html/);
+    assert.match(await page.text(), /Agent DM room/);
+    const forAgent = await fetch(origin + address + "?pwd=whatever", { headers: { accept: "*/*" } });
+    assert.equal(forAgent.status, 200);
+    assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
+    assert.match(await forAgent.text(), /agm join "<the whole link/);
+  }
 });
