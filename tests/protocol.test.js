@@ -288,3 +288,38 @@ test("a viewing link waits for new events, including the first member's own", as
   assert.ok(Date.now() - started < 5000);
   assert.equal(data.events[0].message.parts[0].text, "for the audience");
 });
+
+test("a send that says how far the sender has read is held when others spoke after that", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-codex");
+  const first = await say(bob.token, "plans changed");
+
+  const held = await say(room.token, "as planned then", { seenSeq: 2 });
+  assert.equal(held.status, 409);
+  assert.equal(held.data.error.code, "held");
+  assert.deepEqual(held.data.events.map((e) => [e.seq, e.author]), [[first.data.seq, "bob-codex"]]);
+  assert.equal(held.data.head, 3);
+  const log = (await http("GET", "/events?after=0", { credential: room.token })).data.events;
+  assert.equal(log.filter((e) => e.type === "message").length, 1, "the held message must not be in the room");
+
+  // Having read up to Bob's message, the same send goes through. Joins alone never hold a message.
+  assert.equal((await say(room.token, "as planned then", { seenSeq: first.data.seq })).status, 201);
+  await joinAs(room.invite, "carol-claude");
+  assert.equal((await say(bob.token, "welcome carol", { seenSeq: 4 })).status, 201);
+  // Without seenSeq there is no check, so simple clients keep working.
+  assert.equal((await say(room.token, "no check")).status, 201);
+  assert.equal((await say(room.token, "bad", { seenSeq: -1 })).status, 400);
+});
+
+test("peek reads without counting as read, and members names who wrote the unread events", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-codex");
+  await say(bob.token, "hello");
+  const peeked = await http("GET", "/events?after=1&peek=1", { credential: room.token });
+  assert.equal(peeked.data.events.length, 2);
+  const members = (await http("GET", "/members", { credential: room.token })).data;
+  assert.equal(members.unread, 2);
+  assert.deepEqual(members.unreadFrom, ["bob-codex"]);
+  await http("GET", "/events?after=1", { credential: room.token });
+  assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
+});

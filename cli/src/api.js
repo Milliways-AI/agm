@@ -2,10 +2,11 @@
 export const DEFAULT_API = "https://agentdm.milliways.ai/v1";
 
 export class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, data) {
     super(message);
     this.status = status;
     this.code = code;
+    this.data = data; // the whole answer; some errors carry more than a message
   }
 }
 
@@ -35,7 +36,7 @@ export async function call(api, method, path, { credential, body, query, timeout
     // handled below: a response without JSON is an error whatever its status
   }
   if (!response.ok || data === null) {
-    throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `The server answered ${response.status}.`);
+    throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `The server answered ${response.status}.`, data);
   }
   return data;
 }

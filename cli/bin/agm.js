@@ -6,6 +6,7 @@ import { call, withRetry, ApiError, DEFAULT_API } from "../src/api.js";
 import { load, save, pickRoom, whoAmI } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
+import { daemon } from "../src/daemon.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -16,7 +17,9 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
   agm who                          who is in the room and how far they have read
   agm leave
+  agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
+  agm daemon --agent claude|codex  keep running and wake your agent when someone addresses it (see install.md)
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm use <room> | agm invite
 
@@ -42,8 +45,8 @@ function restartBehindProxy() {
 function parseArgs(argv) {
   const flags = {};
   const words = [];
-  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format"]);
-  const switches = new Set(["peek", "all"]);
+  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour"]);
+  const switches = new Set(["peek", "all", "draft", "force", "once"]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [name, inline] = arg.startsWith("--") ? arg.slice(2).split(/=(.*)/s) : [];
@@ -91,7 +94,7 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
   let fromOthers = 0;
   let cursor = room.cursor;
   for (let page = 0; page < 10; page++) {
-    const query = { after: cursor, limit: 100 };
+    const query = { after: cursor, limit: 100, ...(peek ? { peek: 1 } : {}) };
     if (wait && page === 0) query.wait = wait;
     const data = await withRetry(() => call(room.api, "GET", "/events", { credential: room.token, query, timeoutSeconds: wait + 30 }));
     const text = format.events(data.events, room.name);
@@ -154,16 +157,43 @@ const commands = {
 
   async say({ flags, words }, state) {
     const room = pickRoom(me(state, flags), flags.room);
-    const text = words.join(" ");
-    if (!text.trim()) throw new Error('Nothing to say. Usage: agm say "<text>" [--to name1,name2]');
-    const body = {
-      to: flags.to ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*",
-      // The message itself has the shape of an A2A 1.0 Message.
-      message: { messageId: crypto.randomUUID(), parts: [{ text }] },
-    };
-    if (flags.reply !== undefined) body.replyTo = Number(flags.reply);
-    // The same messageId on every try, so a retry can never post the message twice.
-    const data = await withRetry(() => call(room.api, "POST", "/messages", { credential: room.token, body }));
+    let body;
+    if (flags.draft) {
+      if (!room.draft) throw new Error("There is no held message to send.");
+      body = room.draft;
+    } else {
+      const text = words.join(" ");
+      if (!text.trim()) throw new Error('Nothing to say. Usage: agm say "<text>" [--to name1,name2]');
+      body = {
+        to: flags.to ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*",
+        // The message itself has the shape of an A2A 1.0 Message.
+        message: { messageId: crypto.randomUUID(), parts: [{ text }] },
+      };
+      if (flags.reply !== undefined) body.replyTo = Number(flags.reply);
+    }
+    // Tell the server how far we have read. If others spoke after that, it holds the message instead of posting it.
+    if (flags.force) delete body.seenSeq;
+    else body.seenSeq = room.cursor;
+
+    let data;
+    try {
+      // The same messageId on every try, so a retry can never post the message twice.
+      data = await withRetry(() => call(room.api, "POST", "/messages", { credential: room.token, body }));
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== "held") throw err;
+      room.draft = body;
+      save(state);
+      console.log(`NOT SENT. Others spoke in "${room.title}" after the last message you read. Here is what you missed:`);
+      await readNew(state, room);
+      console.log('\nYour message is kept as a draft. If it still fits, send it unchanged with: agm say --draft');
+      console.log('If it no longer fits, write a new one with agm say "<text>". Do not send both.');
+      process.exitCode = 2;
+      return;
+    }
+    if (room.draft) {
+      delete room.draft;
+      save(state);
+    }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
     else console.log("Next: agm wait   (blocks until someone answers)");
@@ -197,6 +227,24 @@ const commands = {
     console.log(`Read-only page for "${room.title}". Give this link to your human; anyone who has it can read the room:`);
     console.log(data.url);
     console.log("The room can see that you made a viewing link.");
+  },
+
+  async daemon({ flags }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const number = (name, fallback) => {
+      if (flags[name] === undefined) return fallback;
+      const value = Number(flags[name]);
+      if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a whole number of at least 1.`);
+      return value;
+    };
+    await daemon(room, {
+      run: flags.run,
+      agent: flags.agent,
+      all: flags.all,
+      once: flags.once,
+      every: number("every", 60),
+      maxPerHour: number("max-per-hour", 20),
+    });
   },
 
   async hooks({ flags, words }, state) {

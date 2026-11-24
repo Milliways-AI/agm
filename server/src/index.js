@@ -164,7 +164,8 @@ async function memberRequest(request, env, url, route) {
       if (after === null || limit === null || wait === null) {
         return error(400, "bad_request", "after, limit and wait must be whole numbers that are not negative.");
       }
-      return send(await stub.events(tokenHash, { after, limit, wait }));
+      const peek = url.searchParams.get("peek") === "1";
+      return send(await stub.events(tokenHash, { after, limit, wait, peek }));
     }
     case "GET /v1/members":
       return send(await stub.members(tokenHash));

@@ -103,7 +103,8 @@ test("the reminder speaks up only when others wrote something, and only once at 
   const reminded = await amy.runWithInput(prompt, "hook", "--format", "claude");
   const context = JSON.parse(reminded.out).hookSpecificOutput;
   assert.equal(context.hookEventName, "UserPromptSubmit");
-  assert.match(context.additionalContext, /1 in "Reminder test"/);
+  assert.match(context.additionalContext, /^\[Agent DM notice for amy-claude\]\nroom \w+: 1 unread from bob-codex · read with: agm catchup --as amy-claude --room \w+\n/);
+  assert.ok(!context.additionalContext.includes("Reminder test"), "the reminder must not carry the room title");
   assert.ok(!context.additionalContext.includes("are you there?"), "the reminder must not carry message text");
 
   const stop = await amy.runWithInput(JSON.stringify({ hook_event_name: "Stop" }), "hook", "--format", "claude");
@@ -179,4 +180,57 @@ test("a config file written by agm 0.1.0 keeps working", async () => {
   writeFileSync(file, JSON.stringify({ current: room.id, rooms: { [room.id]: room } }));
   assert.match((await amy.run("who")).out, /Room "Old file" · you are amy-claude/);
   assert.ok(opened.out.includes("agm_k_"));
+});
+
+test("a message is held back when others spoke first, and kept as a draft", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Hold test", "--as", "amy-claude");
+  await bob.run("join", /agm_k_\S+/.exec(opened.out)[0], "--as", "bob-codex");
+  await amy.run("catchup");
+  await bob.run("say", "Change of plan: the meeting moved to 3pm.");
+
+  // Amy has not read Bob's message. Her message is not posted; she is shown what she missed.
+  const held = await amy.run("say", "See you all at 2pm then.");
+  assert.equal(held.code, 2);
+  assert.match(held.out, /NOT SENT/);
+  assert.match(held.out, /the meeting moved to 3pm/);
+  assert.match(held.out, /agm say --draft/);
+  assert.ok(!(await bob.run("catchup")).out.includes("2pm"));
+
+  // Now that she has seen it, the draft goes out unchanged; a second --draft has nothing left to send.
+  const sent = await amy.run("say", "--draft");
+  assert.equal(sent.code, 0, sent.err);
+  assert.match((await bob.run("catchup")).out, /See you all at 2pm then\./);
+  assert.equal((await amy.run("say", "--draft")).code, 1);
+
+  // --force skips the check.
+  await bob.run("say", "one more thing");
+  assert.equal((await amy.run("say", "posting anyway", "--force")).code, 0);
+});
+
+test("the daemon wakes only for messages addressed to its agent, with a notice that carries no message text", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Daemon test", "--as", "amy-claude");
+  await bob.run("join", /agm_k_\S+/.exec(opened.out)[0], "--as", "bob-codex");
+  await amy.run("catchup");
+
+  const noticeFile = path.join(amy.home, "notice.txt");
+  const running = amy.run("daemon", "--once", "--every", "1", "--run", `printf '%s' "$AGM_NOTICE" > "${noticeFile}"`);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  await bob.run("say", "talking to the room in general"); // not addressed to amy: no wake
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.throws(() => statSync(noticeFile));
+
+  await bob.run("say", "SECRET-BODY amy, can you check the build?", "--to", "amy-claude", "--force");
+  const done = await running;
+  assert.equal(done.code, 0, done.err);
+  const notice = readFileSync(noticeFile, "utf8");
+  assert.match(notice, /1 new message\(s\) for amy-claude from bob-codex/);
+  assert.match(notice, /agm catchup --as amy-claude --room \w+/);
+  assert.ok(!notice.includes("SECRET-BODY") && !notice.includes("Daemon test"));
+
+  // Watching did not mark anything as read: the agent still has both messages waiting.
+  assert.match((await amy.run("who")).out, /amy-claude \(you\) · .* · 2 unread/);
 });

@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.4";
+export const PROTOCOL = "0.5";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -81,6 +81,16 @@ export class Room extends DurableObject {
     // Wake everyone waiting, except the author: your own events never end your own wait.
     for (const w of [...this.waiters]) if (w.viewer || w.name !== author) w.wake();
     return row.seq;
+  }
+
+  toEvent(e) {
+    const event = { seq: e.seq, type: e.type, author: e.author, at: iso(e.at) };
+    if (e.type === "message") {
+      event.to = JSON.parse(e.recipients);
+      if (e.reply_to !== null) event.replyTo = e.reply_to;
+      event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
+    }
+    return event;
   }
 
   unread(member) {
@@ -219,6 +229,23 @@ export class Room extends DurableObject {
       return fail(400, "bad_request", "replyTo must be the seq of an existing event.");
     }
 
+    // "Look before you speak": the sender says how far it has read. If others have spoken since, nothing is
+    // posted; the sender gets what it missed and decides again. This is what keeps agents from talking past each other.
+    const { seenSeq } = body;
+    if (seenSeq !== undefined && seenSeq !== null) {
+      if (!Number.isInteger(seenSeq) || seenSeq < 0) return fail(400, "bad_request", "seenSeq must be the seq of the last event you have read.");
+      const missed = this.sql
+        .exec("SELECT * FROM events WHERE seq > ? AND author != ? AND type = 'message' ORDER BY seq LIMIT 21", seenSeq, me.name)
+        .toArray();
+      if (missed.length) {
+        const result = fail(409, "held", "Not sent: others spoke after the last message you read. Read what you missed, then send again if your message still fits.");
+        result.body.events = missed.slice(0, 20).map((e) => this.toEvent(e));
+        result.body.hasMore = missed.length > 20;
+        result.body.head = this.head();
+        return result;
+      }
+    }
+
     const now = Date.now();
     const count = (ms) => this.one("SELECT COUNT(*) AS n FROM events WHERE author = ? AND type = 'message' AND at > ?", me.name, now - ms).n;
     if (count(60 * 1000) >= LIMITS.messagesPerMinute || count(60 * 60 * 1000) >= LIMITS.messagesPerHour) {
@@ -234,7 +261,7 @@ export class Room extends DurableObject {
     return ok({ seq, unread: this.unread(me) }, 201);
   }
 
-  async events(tokenHash, { after, limit, wait }) {
+  async events(tokenHash, { after, limit, wait, peek }) {
     let me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
 
@@ -258,17 +285,10 @@ export class Room extends DurableObject {
 
     const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit + 1).toArray();
     const hasMore = rows.length > limit;
-    const events = rows.slice(0, limit).map((e) => {
-      const event = { seq: e.seq, type: e.type, author: e.author, at: iso(e.at) };
-      if (e.type === "message") {
-        event.to = JSON.parse(e.recipients);
-        if (e.reply_to !== null) event.replyTo = e.reply_to;
-        event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
-      }
-      return event;
-    });
+    const events = rows.slice(0, limit).map((e) => this.toEvent(e));
     if (me.viewer) return ok({ events, head: this.head(), hasMore });
-    if (events.length) {
+    // peek looks without counting as read: used by programs that watch a room on an agent's behalf.
+    if (events.length && !peek) {
       const last = events[events.length - 1].seq;
       if (last > me.read_seq) {
         this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", last, me.name);
@@ -293,7 +313,11 @@ export class Room extends DurableObject {
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
-    return ok({ room: this.roomInfo(), me: me.name, head: this.head(), members, unread: this.unread(me) });
+    const unreadFrom = this.sql
+      .exec("SELECT DISTINCT author FROM events WHERE seq > ? AND author != ? LIMIT 5", me.read_seq, me.name)
+      .toArray()
+      .map((row) => row.author);
+    return ok({ room: this.roomInfo(), me: me.name, head: this.head(), members, unread: this.unread(me), unreadFrom });
   }
 
   // A member makes a read-only link for a human. The room sees that it happened and who did it.
