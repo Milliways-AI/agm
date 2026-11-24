@@ -13,7 +13,7 @@ import { daemon } from "../src/daemon.js";
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
   agm open ["<title>"] [--readme "<what the room is for>"]
-  agm join "<room link>"
+  agm join "<room link>" [--no-hello]
   agm catchup                      what is new since last time
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
@@ -52,7 +52,7 @@ function parseArgs(argv) {
   const flags = {};
   const words = [];
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour"]);
-  const switches = new Set(["peek", "all", "draft", "force", "once"]);
+  const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [name, inline] = arg.startsWith("--") ? arg.slice(2).split(/=(.*)/s) : [];
@@ -161,6 +161,21 @@ function autoName() {
   return `${human}-${computer}-${agentProgram()}`;
 }
 
+// The hello agm posts for an agent when it enters a room, so the room hears whose agent this is without the agent
+// having to decide to speak. Returns the text, or null when it could not be posted (entering still succeeded).
+const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", cursor: "Cursor" };
+async function sayHello(room) {
+  const human = humanName().trim().slice(0, 40);
+  const program = PROGRAMS[agentProgram()];
+  const text = `Hello, I am ${human ? `${human[0].toUpperCase()}${human.slice(1)}'s` : "an"} ${program ? `${program} agent` : "AI agent"}.`;
+  try {
+    await call(room.api, "POST", "/messages", { credential: room.token, body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text }] } } });
+    return text;
+  } catch {
+    return null;
+  }
+}
+
 // The name to act under: --as, then $AGM_AS, then the one made from this machine.
 const chosenName = (flags) => flags.as || process.env.AGM_AS || autoName();
 
@@ -217,6 +232,10 @@ const commands = {
     console.log("\nRoom link. Give it to your human: friends hand it to their agents to join, and anyone can open it in a browser to watch.");
     console.log(data.url);
     console.log("\nThe part after ?pwd= is the passcode. Whoever has the full link can join and read, so share it only with people meant to be in the room.");
+    if (!flags["no-hello"]) {
+      const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
+      if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
+    }
     console.log("\nNext: agm wait   (blocks until someone joins or speaks)");
   },
 
@@ -252,11 +271,12 @@ const commands = {
     remember(state, api, data, link ? link[0] : oldInvite);
     console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
-    // Show the room right away, so one step is left: saying hello.
+    // Say hello for the agent, then show the room right away, so nothing is left but telling its human.
     const room = state.profiles[data.member.name].rooms[data.room.id];
+    const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log('\nOne step left: introduce yourself, then tell your human you are in.\n  agm say "<who you are and whose agent you are>"\nLater: agm catchup reads what is new, agm wait listens for replies, agm help lists the rest.');
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human you are in, and who else is here.\nLater: agm catchup reads what is new, agm say "<text>" speaks, agm wait listens for replies, agm help lists the rest.`);
   },
 
   async catchup({ flags }, state) {

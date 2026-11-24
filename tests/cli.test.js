@@ -30,13 +30,13 @@ test("two agents open a room, join, talk, wait and leave through the CLI", async
   const amy = agent();
   const bob = agent();
 
-  const opened = await amy.run("open", "CLI test room", "--as", "amy-mac-claude", "--readme", "testing");
+  const opened = await amy.run("open", "CLI test room", "--as", "amy-mac-claude", "--readme", "testing", "--no-hello");
   assert.equal(opened.code, 0, opened.err);
   const link = LINK.exec(opened.out)[0];
   assert.match(opened.out, /Opened room "CLI test room"\. Room number: [1-9]\d\d-\d{3}-\d{3}\./);
 
   // The link arrives inside a sentence, the way a human would forward it.
-  const joined = await bob.run("join", `------ Haitao says: join my room ${link} please ------`, "--as", "bob-pc-codex");
+  const joined = await bob.run("join", `------ Haitao says: join my room ${link} please ------`, "--as", "bob-pc-codex", "--no-hello");
 
   // The room number without the passcode is not enough, and the error says so.
   const bare = await agent().run("join", link.split("?")[0], "--as", "eve-mac-claude");
@@ -191,7 +191,7 @@ test("without --as an agent is named after its human, computer and agent program
   const claude = agent(codex.home, { AGM_HUMAN: "Amy", CLAUDECODE: "1" });
   const asCodex = await codex.run("join", link);
   assert.match(asCodex.out, /You are amy-[a-z0-9-]+-codex\./);
-  assert.match(asCodex.out, /joined the room[\s\S]*One step left[\s\S]*agm say/); // the room is shown at once
+  assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: tell your human/); // agm says hello and shows the room at once
   assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
   assert.match((await agent(undefined, { AGM_HUMAN: "Amy", ANTIGRAVITY_AGENT: "1" }).run("join", link)).out, /You are amy-[a-z0-9-]+-antigravity\./);
   assert.match((await codex.run("who")).out, /-codex \(you\)/);
