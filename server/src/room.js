@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.7";
+export const PROTOCOL = "0.8";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -103,6 +103,7 @@ export class Room extends DurableObject {
       event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
     }
     if (e.type === "rename") event.title = JSON.parse(e.parts).title;
+    if (e.type === "name") event.from = JSON.parse(e.parts).from;
     return event;
   }
 
@@ -366,6 +367,32 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE room SET title = ?", title);
     const seq = this.append("rename", me.viewer ? PAGE_AUTHOR : me.name, { parts: { title } });
     return ok({ room: this.roomInfo(), head: seq, seq });
+  }
+
+  // A member takes a new name and keeps its credential. Everything it did before now shows the new name;
+  // the "name" event keeps the old one, so the room can still see who this used to be.
+  setName(tokenHash, name) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    const badName = checkName(name);
+    if (badName) return badName;
+    if (name === me.name) return ok({ member: { name }, head: this.head() });
+    if (this.one("SELECT 1 AS x FROM members WHERE name = ?", name)) {
+      return fail(409, "name_taken", `The name "${name}" is already used in this room. Pick another one.`);
+    }
+    const recent = this.one("SELECT COUNT(*) AS n FROM events WHERE type = 'name' AND author = ? AND at > ?", me.name, Date.now() - 60 * 60 * 1000).n;
+    if (recent >= 5) return fail(429, "rate_limited", "You changed your name 5 times in the last hour. Try again later.", { retryAfter: 3600 });
+    this.sql.exec("UPDATE members SET name = ? WHERE name = ?", name, me.name);
+    this.sql.exec("UPDATE events SET author = ? WHERE author = ?", name, me.name);
+    this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
+    // Messages addressed to the old name are now addressed to the new one.
+    for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
+      const to = JSON.parse(row.recipients);
+      if (to.includes(me.name)) this.sql.exec("UPDATE events SET recipients = ? WHERE seq = ?", JSON.stringify(to.map((n) => (n === me.name ? name : n))), row.seq);
+    }
+    for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
+    const seq = this.append("name", name, { parts: { from: me.name } });
+    return ok({ member: { name }, head: seq, seq });
   }
 
   leave(tokenHash) {

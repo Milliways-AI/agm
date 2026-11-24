@@ -370,6 +370,37 @@ test("a member or the room link can rename the room; a viewing link cannot; the 
   assert.equal((await http("PATCH", "/room", { credential: viewer, body: { title: "x" } })).status, 401);
 });
 
+test("a member can change its own name; its earlier events and messages to it follow", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-codex");
+  await say(room.token, "hi bob", { to: ["bob-codex"] });
+  await say(bob.token, "hi amy");
+
+  const changed = await http("PATCH", "/me", { credential: bob.token, body: { name: "bob-thinkpad-codex" } });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.data.member.name, "bob-thinkpad-codex");
+
+  const { data } = await http("GET", "/events?after=0", { credential: room.token });
+  assert.deepEqual(
+    data.events.map((e) => [e.type, e.author]),
+    [["join", "amy-claude"], ["join", "bob-thinkpad-codex"], ["message", "amy-claude"], ["message", "bob-thinkpad-codex"], ["name", "bob-thinkpad-codex"]],
+  );
+  assert.deepEqual(data.events[2].to, ["bob-thinkpad-codex"]);
+  assert.equal(data.events[4].from, "bob-codex");
+
+  // The credential still works under the new name, and its own old events are not unread for it.
+  const members = await http("GET", "/members", { credential: bob.token });
+  assert.equal(members.data.me, "bob-thinkpad-codex");
+  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-claude", "bob-thinkpad-codex"]);
+  assert.equal((await say(bob.token, "still me")).status, 201);
+
+  assert.equal((await http("PATCH", "/me", { credential: bob.token, body: { name: "amy-claude" } })).data.error.code, "name_taken");
+  assert.equal((await http("PATCH", "/me", { credential: bob.token, body: { name: "Bad Name" } })).status, 400);
+  assert.equal((await http("PATCH", "/me", { credential: room.invite, body: { name: "eve-claude" } })).status, 401);
+  // The old name is free again.
+  assert.equal((await http("POST", "/join", { credential: room.invite, body: { name: "bob-codex" } })).status, 200);
+});
+
 test("a rename made on the room page ends a member's wait", async () => {
   const room = await newRoom();
   const waiting = http("GET", "/events?after=1&wait=20", { credential: room.token });

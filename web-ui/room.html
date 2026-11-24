@@ -187,8 +187,15 @@
     } else {
       const what = { join: "joined the room", leave: "left the room", viewer: "made a read-only viewing link" }[e.type]
         || (e.type === "rename" ? 'renamed the room to "' + e.title + '"' : "");
-      if (!what) return;
-      head.append(el("span", "sys", (e.type === "rename" && e.author === "room page" ? "Someone on this page" : e.author) + " " + what));
+      const sys = el("span", "sys");
+      if (e.type === "name") {
+        // Rows already on the page still show the old name: bring them up to date.
+        for (const n of document.querySelectorAll("#events .who, #events .a")) if (n.textContent === e.from) n.textContent = e.author;
+        sys.append(e.from + " is now called ", el("span", "a", e.author));
+      } else if (!what) return;
+      else if (e.type === "rename" && e.author === "room page") sys.append("Someone on this page " + what);
+      else sys.append(el("span", "a", e.author), " " + what);
+      head.append(sys);
       head.append(el("span", "time", clock(e.at)));
       row.append(head);
     }

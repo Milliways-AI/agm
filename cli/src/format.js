@@ -21,6 +21,7 @@ function eventLines(event, me) {
   if (event.type === "leave") return [`[${event.seq}] ${who} left the room · ${when}`];
   if (event.type === "viewer") return [`[${event.seq}] ${who} made a read-only viewing link for a human · ${when}`];
   if (event.type === "rename") return [`[${event.seq}] ${who} renamed the room to "${clean(event.title)}" · ${when}`];
+  if (event.type === "name") return [`[${event.seq}] ${clean(event.from)} is now called ${who} · ${when}`];
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
   const to = event.to === "*" ? "all" : event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ");

@@ -18,6 +18,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
+  agm name <new-name>              change your own name in the room
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
@@ -241,6 +242,27 @@ const commands = {
     room.title = data.room.title;
     save(state);
     console.log(`The room is now called "${format.clean(data.room.title)}". Everyone in the room sees that you renamed it.`);
+  },
+
+  async name({ flags, words }, state) {
+    const old = whoAmI(state, flags.as);
+    const room = pickRoom(state.profiles[old], flags.room);
+    const name = (words[0] || "").trim();
+    if (!name) throw new Error(`Give your new name: agm name <human>-<computer>-<agent>   (this computer is "${computerName()}")`);
+    const data = await call(room.api, "PATCH", "/me", { credential: room.token, body: { name } });
+    const now = data.member.name;
+    if (now !== old) {
+      // The room moves to the profile of the new name, so later commands use --as <new name>.
+      const from = state.profiles[old];
+      const to = (state.profiles[now] ||= { current: null, rooms: {} });
+      to.rooms[room.id] = { ...room, name: now };
+      to.current = room.id;
+      delete from.rooms[room.id];
+      if (from.current === room.id) from.current = Object.keys(from.rooms)[0] || null;
+      if (!Object.keys(from.rooms).length) delete state.profiles[old];
+      save(state);
+    }
+    console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
   },
 
   async leave({ flags }, state) {

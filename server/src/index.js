@@ -244,6 +244,11 @@ async function memberRequest(request, env, url, route) {
       if (!body) return error(400, "bad_request", "Send a JSON object with title.");
       return answer(await stub.rename(tokenHash, body.title));
     }
+    case "PATCH /v1/me": {
+      const { value: body } = await readJson(request);
+      if (!body) return error(400, "bad_request", "Send a JSON object with name.");
+      return send(await stub.setName(tokenHash, body.name));
+    }
     case "POST /v1/leave":
       return send(await stub.leave(tokenHash));
     case "POST /v1/viewers": {
@@ -272,6 +277,7 @@ export default {
         case "GET /v1/events":
         case "GET /v1/members":
         case "PATCH /v1/room":
+        case "PATCH /v1/me":
         case "POST /v1/leave":
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
