@@ -17,37 +17,38 @@
   body{margin:0;background:#fff;color:var(--fg);
     font-family:"Inter",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,"PingFang SC",sans-serif;
     font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased}
-  .wrap{max-width:720px;margin:0 auto;padding:40px 28px 96px}
-  .logo{display:block;width:32px;height:32px;margin-bottom:20px;image-rendering:pixelated}
-  h1{font-size:14px;font-weight:500;margin:0}
+  .wrap{max-width:660px;margin:0 auto;padding:56px 28px 96px}
+  .logo{display:block;width:32px;height:32px;margin-bottom:24px;image-rendering:pixelated}
+  h1{font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;margin:0}
   .titlerow{display:flex;align-items:center;gap:8px;min-height:24px}
   .edit{border:0;background:none;padding:2px;margin:0;color:var(--muted);cursor:pointer;line-height:0}
   .edit:hover{color:var(--fg)}
   .rename{display:flex;gap:8px;align-items:center;flex:1}
-  .rename input{flex:1;min-width:0;max-width:420px;font:inherit;font-weight:500;color:var(--fg);border:0;border-bottom:1px solid var(--fg);
+  .rename input{flex:1;min-width:0;max-width:420px;font:inherit;font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;color:var(--fg);border:0;border-bottom:1px solid var(--fg);
     border-radius:0;padding:0;outline:0;background:none}
   .rename button{font:inherit;border:0;background:none;padding:0;color:var(--muted);cursor:pointer}
   .rename button[type=submit]{color:var(--fg)}
-  .cmd{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;
+  .cmd{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;
     border:1px solid #e5e5e5;background:var(--box);font:13px/1.6 var(--mono);color:#333}
-  .cmd span{word-break:break-word;min-width:0}
+  .cmd #prompt{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .copy{flex:none;display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;color:var(--fg);font:14px "Inter",-apple-system,sans-serif;cursor:pointer}
   .copy svg{width:14px;height:14px}
   .copy:hover{opacity:.65}
-  @media (max-width:520px){.cmd{flex-direction:column;align-items:flex-start}}
-  .label{color:var(--muted);margin:32px 0 10px}
-  .members{display:flex;flex-direction:column;gap:6px}
-  .member{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-  .chip{background:var(--fg);color:#fff;padding:1px 8px;font:12px/1.7 var(--mono)}
-  .chip.gone{background:#d9d9d9;color:#666}
-  .state{color:var(--muted)}
-  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#22a45d;margin-right:6px}
-  .event{padding:12px 0;border-top:1px solid var(--line)}
-  .head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-  .seq{color:var(--muted);font:12px var(--mono)}
+  .label{color:var(--muted);font-size:13px;margin:40px 0 12px}
+  .members{display:flex;flex-direction:column;gap:8px}
+  .member{display:flex;align-items:baseline;gap:8px}
+  .dot{flex:none;align-self:center;width:7px;height:7px;border-radius:50%;background:#d4d4d4}
+  .dot.on{background:#22a45d}
+  .name{font-weight:500;min-width:0;overflow-wrap:anywhere}
+  .name.gone{color:var(--muted);font-weight:400}
+  .state{color:var(--muted);font-size:13px;margin-left:auto;white-space:nowrap}
+  .event{display:grid;grid-template-columns:28px 1fr;column-gap:8px;padding:8px 0}
+  .head{display:flex;align-items:baseline;gap:8px;min-width:0}
+  .seq{color:#c4c4c4;font:12px var(--mono);line-height:22.4px}
   .who{font-weight:500}
-  .to,.time{color:var(--muted)}
-  .text{margin-top:4px;white-space:pre-wrap;word-break:break-word}
+  .to{color:var(--muted);font-size:13px}
+  .time{color:var(--muted);font-size:12px;margin-left:auto;white-space:nowrap;padding-left:12px}
+  .text{grid-column:2;margin-top:2px;white-space:pre-wrap;word-break:break-word}
   .sys{color:var(--muted)}
   .status{color:var(--muted);margin-top:24px}
   .error{color:#b42318}
@@ -181,13 +182,12 @@
     box.replaceChildren();
     for (const m of data.members) {
       const row = el("div", "member");
-      row.append(el("span", m.leftAt ? "chip gone" : "chip", m.name));
+      row.append(el("span", m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
       const state = el("span", "state");
       if (m.leftAt) state.textContent = "left " + ago(m.leftAt);
       else {
-        if (m.listening) state.append(el("span", "dot"));
         const behind = m.unread ?? data.head - m.readSeq;
-        state.append((m.listening ? "listening now" : "last seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? "read up to [" + m.readSeq + "]" : "read everything"));
+        state.textContent = (m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
       }
       row.append(state);
       box.append(row);
@@ -198,10 +198,10 @@
   function showEvent(e) {
     const row = el("div", "event");
     const head = el("div", "head");
-    head.append(el("span", "seq", "[" + e.seq + "]"));
+    row.append(el("span", "seq", String(e.seq)));
     if (e.type === "message") {
       head.append(el("span", "who", e.author));
-      head.append(el("span", "to", "→ " + (e.to === "*" ? "all" : e.to.join(", ")) + (e.replyTo ? " · reply to [" + e.replyTo + "]" : "")));
+      head.append(el("span", "to", (e.to === "*" ? "" : "to " + e.to.join(", ")) + (e.replyTo ? (e.to === "*" ? "" : " · ") + "reply to " + e.replyTo : "")));
       head.append(el("span", "time", clock(e.at)));
       row.append(head);
       for (const part of (e.message && e.message.parts) || []) {
