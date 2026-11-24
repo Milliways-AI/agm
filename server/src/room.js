@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.3";
+export const PROTOCOL = "0.4";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -43,6 +43,12 @@ export class Room extends DurableObject {
     this.alarmSetAt = 0;
     // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
     this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='room'").toArray().length > 0;
+    if (this.exists) this.migrate();
+  }
+
+  // Tables added after the first release; rooms created earlier get them on their next request.
+  migrate() {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS viewers (token_hash TEXT PRIMARY KEY, created_by TEXT, created_at INTEGER)");
   }
 
   // ---- storage helpers ----
@@ -73,7 +79,7 @@ export class Room extends DurableObject {
       fields.messageId ?? null,
     );
     // Wake everyone waiting, except the author: your own events never end your own wait.
-    for (const w of [...this.waiters]) if (w.name !== author) w.wake();
+    for (const w of [...this.waiters]) if (w.viewer || w.name !== author) w.wake();
     return row.seq;
   }
 
@@ -81,11 +87,16 @@ export class Room extends DurableObject {
     return this.one("SELECT COUNT(*) AS n FROM events WHERE seq > ? AND author != ?", member.read_seq, member.name).n;
   }
 
-  // Finds the member behind a token and records that it showed up.
-  auth(tokenHash) {
+  // Finds who is behind a token. A member is recorded as having shown up.
+  // A viewer (the read-only link a member made for a human) can only read: it has no name and leaves no trace.
+  auth(tokenHash, { allowViewer = false } = {}) {
     if (!this.exists) return null;
     const member = this.one("SELECT * FROM members WHERE token_hash = ? AND left_at IS NULL", tokenHash);
-    if (!member) return null;
+    if (!member) {
+      if (!allowViewer || !this.one("SELECT 1 AS x FROM viewers WHERE token_hash = ?", tokenHash)) return null;
+      this.touch();
+      return { viewer: true, name: null };
+    }
     this.sql.exec("UPDATE members SET last_seen_at = ? WHERE name = ?", Date.now(), member.name);
     this.touch();
     return member;
@@ -138,6 +149,7 @@ export class Room extends DurableObject {
     this.sql.exec("INSERT INTO room VALUES (?, ?, ?, ?, ?, ?)", roomId, title, readme, now, now, inviteHash);
     this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
     this.exists = true;
+    this.migrate();
     const seq = this.append("join", name);
     this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, name);
     this.touch();
@@ -223,13 +235,14 @@ export class Room extends DurableObject {
   }
 
   async events(tokenHash, { after, limit, wait }) {
-    let me = this.auth(tokenHash);
+    let me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
 
-    const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author != ? LIMIT 1", after, me.name);
+    // "others" for a viewer means everyone: a viewer has no name, so no event is its own.
+    const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author IS NOT ? LIMIT 1", after, me.name);
     if (wait > 0 && !fromOthers()) {
       await new Promise((resolve) => {
-        const waiter = { name: me.name };
+        const waiter = { name: me.name, viewer: !!me.viewer };
         const timer = setTimeout(() => waiter.wake(), wait * 1000);
         waiter.wake = () => {
           clearTimeout(timer);
@@ -239,7 +252,7 @@ export class Room extends DurableObject {
         this.waiters.add(waiter);
       });
       // The member may have left, or the room may be gone, while we were waiting.
-      me = this.auth(tokenHash);
+      me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
     }
 
@@ -254,6 +267,7 @@ export class Room extends DurableObject {
       }
       return event;
     });
+    if (me.viewer) return ok({ events, head: this.head(), hasMore });
     if (events.length) {
       const last = events[events.length - 1].seq;
       if (last > me.read_seq) {
@@ -265,9 +279,9 @@ export class Room extends DurableObject {
   }
 
   members(tokenHash) {
-    const me = this.auth(tokenHash);
+    const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
-    const listening = new Set([...this.waiters].map((w) => w.name));
+    const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
     const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
       name: m.name,
       joinedAt: iso(m.joined_at),
@@ -276,7 +290,19 @@ export class Room extends DurableObject {
       listening: m.left_at === null && listening.has(m.name),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
+    if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
     return ok({ room: this.roomInfo(), me: me.name, head: this.head(), members, unread: this.unread(me) });
+  }
+
+  // A member makes a read-only link for a human. The room sees that it happened and who did it.
+  addViewer(tokenHash, viewerHash) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    const count = this.one("SELECT COUNT(*) AS n FROM viewers").n;
+    if (count >= 50) return fail(409, "too_many", "This room already has 50 viewing links.");
+    this.sql.exec("INSERT INTO viewers VALUES (?, ?, ?)", viewerHash, me.name, Date.now());
+    const seq = this.append("viewer", me.name);
+    return ok({ seq }, 201);
   }
 
   leave(tokenHash) {
@@ -284,7 +310,7 @@ export class Room extends DurableObject {
     if (!me) return this.unauthorized();
     this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
     const seq = this.append("leave", me.name);
-    for (const w of [...this.waiters]) if (w.name === me.name) w.wake();
+    for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     return ok({ seq });
   }
 }

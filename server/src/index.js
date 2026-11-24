@@ -39,11 +39,12 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A credential looks like agm_<k|m>_<room id>_<secret>. "k" is an invite, "m" belongs to one member.
-function parseCredential(request, kind) {
+// A credential looks like agm_<k|m|v>_<room id>_<secret>.
+// "k" is an invite, "m" belongs to one member, "v" is a read-only viewing link made for a human.
+function parseCredential(request, kinds) {
   const header = request.headers.get("authorization") || "";
-  const match = /^Bearer\s+(agm_([km])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
-  if (!match || match[2] !== kind) return null;
+  const match = /^Bearer\s+(agm_([kmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
+  if (!match || !kinds.includes(match[2])) return null;
   return { value: match[1], roomId: match[3] };
 }
 
@@ -90,7 +91,8 @@ async function createRoom(request, env, url) {
 
   const address = request.headers.get("cf-connecting-ip") || "unknown";
   const limiter = env.LIMITER.get(env.LIMITER.idFromName(address));
-  if (!(await limiter.allow(LIMITS.roomsPerHour, HOUR))) {
+  // ROOMS_PER_HOUR exists only so the test suite, which opens dozens of rooms, can raise the cap locally.
+  if (!(await limiter.allow(Number(env.ROOMS_PER_HOUR) || LIMITS.roomsPerHour, HOUR))) {
     return error(429, "rate_limited", `At most ${LIMITS.roomsPerHour} rooms can be created per hour from one address. Try again later.`, {
       "retry-after": "3600",
     });
@@ -140,7 +142,8 @@ function intParam(url, name, fallback, min, max) {
 }
 
 async function memberRequest(request, env, url, route) {
-  const credential = parseCredential(request, "m");
+  const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
+  const credential = parseCredential(request, readOnly ? "mv" : "m");
   if (!credential) {
     return error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential.");
   }
@@ -167,6 +170,13 @@ async function memberRequest(request, env, url, route) {
       return send(await stub.members(tokenHash));
     case "POST /v1/leave":
       return send(await stub.leave(tokenHash));
+    case "POST /v1/viewers": {
+      const viewer = `agm_v_${credential.roomId}_${randomSecret()}`;
+      const result = await stub.addViewer(tokenHash, await sha256(viewer));
+      if (result.status !== 201) return send(result);
+      // The credential goes after "#", which browsers never send to any server.
+      return json({ ...result.body, viewer, url: `${url.origin}/room#${viewer}` }, 201);
+    }
   }
 }
 
@@ -186,6 +196,7 @@ export default {
         case "GET /v1/events":
         case "GET /v1/members":
         case "POST /v1/leave":
+        case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
       }
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");

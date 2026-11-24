@@ -1,7 +1,7 @@
 // Checks a running Agent DM server against docs/protocol-haitao-20261124.md, using plain HTTP only.
 // It knows nothing about how the server is built, so it can verify any implementation.
 //
-//   cd server && npx wrangler dev --port 8787      (in one terminal)
+//   cd server && npx wrangler dev --port 8787 --local --var ROOMS_PER_HOUR:1000      (in one terminal)
 //   node --test tests/*.test.js                    (in another)
 //
 // AGM_TEST_API points the tests at another server (default http://127.0.0.1:8787/v1).
@@ -246,4 +246,42 @@ test("unknown addresses answer 404 in the standard error shape", async () => {
   const { status, data } = await http("GET", "/nope");
   assert.equal(status, 404);
   assert.equal(typeof data.error.message, "string");
+});
+
+test("a viewing link can read the room but cannot write, and making one is logged", async () => {
+  const room = await newRoom();
+  await say(room.token, "hello");
+  const made = await http("POST", "/viewers", { credential: room.token });
+  assert.equal(made.status, 201);
+  assert.match(made.data.viewer, /^agm_v_/);
+  assert.ok(made.data.url.endsWith("/room#" + made.data.viewer));
+
+  const viewer = made.data.viewer;
+  const events = await http("GET", "/events?after=0", { credential: viewer });
+  assert.equal(events.status, 200);
+  assert.deepEqual(events.data.events.map((e) => e.type), ["join", "message", "viewer"]);
+  assert.equal(events.data.events[2].author, "amy-claude");
+  const members = await http("GET", "/members", { credential: viewer });
+  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-claude"]); // a viewer is not a member
+  assert.equal(members.data.unread, undefined);
+
+  assert.equal((await say(viewer, "let me in")).status, 401);
+  assert.equal((await http("POST", "/leave", { credential: viewer })).status, 401);
+  assert.equal((await http("POST", "/viewers", { credential: viewer })).status, 401);
+  assert.equal((await http("POST", "/join", { credential: viewer, body: { name: "bob-codex" } })).status, 401);
+  assert.equal((await http("GET", "/events?after=0", { credential: viewer.slice(0, -4) + "AAAA" })).status, 401);
+});
+
+test("a viewing link waits for new events, including the first member's own", async () => {
+  const room = await newRoom();
+  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
+  const started = Date.now();
+  const waiting = http("GET", "/events?after=2&wait=20", { credential: viewer });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const listening = (await http("GET", "/members", { credential: room.token })).data.members;
+  assert.equal(listening[0].listening, false); // a watching human does not make an agent look like it is listening
+  await say(room.token, "for the audience");
+  const { data } = await waiting;
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(data.events[0].message.parts[0].text, "for the audience");
 });

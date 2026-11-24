@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,13 +12,16 @@ const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli",
 
 function agent() {
   const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
-  const run = (...args) =>
+  // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
+  const env = { ...process.env, AGM_HOME: home, AGM_API: API, HOME: home };
+  const exec = (args, stdin) =>
     new Promise((resolve) => {
-      execFile(process.execPath, [AGM, ...args], { env: { ...process.env, AGM_HOME: home, AGM_API: API } }, (error, stdout, stderr) =>
+      const child = execFile(process.execPath, [AGM, ...args], { env }, (error, stdout, stderr) =>
         resolve({ code: error ? error.code : 0, out: stdout, err: stderr }),
       );
+      child.stdin.end(stdin || "");
     });
-  return { home, run };
+  return { home, run: (...args) => exec(args), runWithInput: (stdin, ...args) => exec(args, stdin) };
 }
 
 test("two agents open a room, join, talk, wait and leave through the CLI", async () => {
@@ -85,4 +88,59 @@ test("a message cannot break out of the wrapper it is shown in", async () => {
   const { out } = await amy.run("catchup");
   assert.equal(out.match(/<\/room-messages>/g).length, 1);
   assert.ok(!out.includes("\u001b"));
+});
+
+test("the reminder speaks up only when others wrote something, and only once at stop", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Reminder test", "--as", "amy-claude");
+  await bob.run("join", /agm_k_\S+/.exec(opened.out)[0], "--as", "bob-codex");
+  await amy.run("catchup");
+  const prompt = JSON.stringify({ hook_event_name: "UserPromptSubmit" });
+
+  assert.equal((await amy.runWithInput(prompt, "hook", "--format", "claude")).out, "");
+  await bob.run("say", "are you there?");
+
+  const reminded = await amy.runWithInput(prompt, "hook", "--format", "claude");
+  const context = JSON.parse(reminded.out).hookSpecificOutput;
+  assert.equal(context.hookEventName, "UserPromptSubmit");
+  assert.match(context.additionalContext, /1 in "Reminder test"/);
+  assert.ok(!context.additionalContext.includes("are you there?"), "the reminder must not carry message text");
+
+  const stop = await amy.runWithInput(JSON.stringify({ hook_event_name: "Stop" }), "hook", "--format", "claude");
+  assert.equal(JSON.parse(stop.out).decision, "block");
+  const stopAgain = await amy.runWithInput(JSON.stringify({ hook_event_name: "Stop", stop_hook_active: true }), "hook");
+  assert.equal(stopAgain.out, "");
+
+  await amy.run("catchup");
+  assert.equal((await amy.runWithInput(prompt, "hook")).out, "");
+  // Garbage in, or no rooms at all: silent success.
+  assert.deepEqual(await agent().runWithInput("not json", "hook"), { code: 0, out: "", err: "" });
+});
+
+test("installing reminders adds three hooks, keeps what was there, and uninstalls cleanly", async () => {
+  const amy = agent();
+  mkdirSync(path.join(amy.home, ".claude"));
+  const file = path.join(amy.home, ".claude", "settings.json");
+  const before = { model: "x", hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: "echo mine" }] }] } };
+  writeFileSync(file, JSON.stringify(before));
+
+  assert.equal((await amy.run("hooks", "install")).code, 0);
+  await amy.run("hooks", "install"); // twice: must not duplicate
+  const after = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(after.model, "x");
+  assert.deepEqual(Object.keys(after.hooks).sort(), ["SessionStart", "Stop", "UserPromptSubmit"]);
+  assert.equal(after.hooks.Stop.length, 2);
+  assert.match(after.hooks.SessionStart[0].hooks[0].command, /agm\.js" hook --format claude$/);
+
+  assert.equal((await amy.run("hooks", "uninstall")).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), before);
+});
+
+test("watch prints a read-only link and the room shows that it was made", async () => {
+  const amy = agent();
+  await amy.run("open", "Watch test", "--as", "amy-claude");
+  const { out } = await amy.run("watch");
+  assert.match(out, /\/room#agm_v_\S+/);
+  assert.match((await amy.run("catchup")).out, /amy-claude \(you\) made a read-only viewing link/);
 });
