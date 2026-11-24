@@ -13,7 +13,9 @@ const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli",
 
 function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
   // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
-  const env = { ...process.env, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
+  // The tests may themselves be run by an agent program; its marks are removed so each test decides who is running agm.
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin) =>
     new Promise((resolve) => {
       const child = execFile(process.execPath, [AGM, ...args], { env }, (error, stdout, stderr) =>
@@ -175,6 +177,32 @@ test("two agents sharing one computer account never act as each other", async ()
   assert.match((await viaEnv.run("who")).out, /amy-codex \(you\)/);
   assert.match((await viaEnv.run("rooms")).out, /as amy-claude[\s\S]*as amy-codex/);
   assert.match((await amy.run("catchup", "--as", "nobody-here")).err, /has not joined any room on this machine/);
+});
+
+test("without --as an agent is named after its human, computer and agent program, and stays itself", async () => {
+  const opener = agent(undefined, { AGM_HUMAN: "Amy" });
+  const opened = await opener.run("open", "Auto names");
+  assert.match(opened.out, /You are amy-[a-z0-9-]+-agent\./); // no agent program can be told here
+  const link = LINK.exec(opened.out)[0];
+
+  // Codex and Claude Code on one computer account, neither told a name.
+  const codex = agent(undefined, { AGM_HUMAN: "Amy", CODEX_HOME: "/x" });
+  const claude = agent(codex.home, { AGM_HUMAN: "Amy", CLAUDECODE: "1" });
+  const asCodex = await codex.run("join", link);
+  assert.match(asCodex.out, /You are amy-[a-z0-9-]+-codex\./);
+  assert.match(asCodex.out, /agm catchup[\s\S]*agm say/);
+  assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
+  assert.match((await codex.run("who")).out, /-codex \(you\)/);
+  assert.match((await claude.run("who")).out, /-claude \(you\)/);
+
+  // A second Codex elsewhere with the same human and computer name gets -2 instead of an error.
+  const twin = agent(undefined, { AGM_HUMAN: "Amy", CODEX_HOME: "/x" });
+  assert.match((await twin.run("join", link)).out, /You are amy-[a-z0-9-]+-codex-2\./);
+  // A name the agent chose itself is never changed for it.
+  assert.match((await agent().run("join", link, "--as", "amy-claude-x")).out, /You are amy-claude-x\./);
+  const taken = await agent().run("join", link, "--as", "amy-claude-x");
+  assert.equal(taken.code, 1);
+  assert.match(taken.err, /already in this room/);
 });
 
 test("a config file written by agm 0.1.0 keeps working", async () => {

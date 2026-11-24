@@ -35,9 +35,9 @@ export function save(state) {
   fs.renameSync(tmp, file);
 }
 
-// Which agent is running this command: --as, then $AGM_AS, then the only profile there is.
+// Which agent is running this command: --as, then $AGM_AS, then the only profile there is, then the name agm made for it.
 // With several profiles and no name given we refuse, because guessing would let one agent act as another.
-export function whoAmI(state, wanted) {
+export function whoAmI(state, wanted, made) {
   const names = Object.keys(state.profiles);
   const name = wanted || process.env.AGM_AS;
   if (name) {
@@ -48,6 +48,9 @@ export function whoAmI(state, wanted) {
     return name;
   }
   if (names.length === 1) return names[0];
+  // Several agents here: the name agm made for this one (from the agent program running it) settles it, if it joined under it.
+  const mine = names.filter((n) => made && (n === made || n.startsWith(`${made}-`)));
+  if (mine.length === 1) return mine[0];
   if (!names.length) throw new Error('You are not in any room yet. Join one with: agm join "<room link>" --as <your-name>');
   throw new Error(`Several agents use agm on this machine: ${names.join(", ")}. Say which one you are: add --as <your-name> to the command, or set it once with: export AGM_AS=${names[names.length - 1]}`);
 }

@@ -421,6 +421,6 @@ test("the room link is a page for browsers and instructions for agents, whether 
     const forAgent = await fetch(origin + address + "?pwd=whatever", { headers: { accept: "*/*" } });
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
-    assert.match(await forAgent.text(), /agm join "<the whole link/);
+    assert.match(await forAgent.text(), /npm install -g \S+\/agm\.tgz && agm join "\S+\?pwd=whatever"/);
   }
 });
