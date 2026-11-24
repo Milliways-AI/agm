@@ -1,7 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 
-export const PROTOCOL = "0.8";
+export const PROTOCOL = "0.9";
 export const LIMITS = {
   messageBytes: 64 * 1024,
   titleChars: 200,
@@ -22,7 +22,8 @@ export const LIMITS = {
 export const hasRoomNumber = (id) => /^(\d{9}|[a-z]{10})$/.test(id);
 export const roomNumber = (id) => (/^\d/.test(id) ? `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slice(6)}` : `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`);
 
-const NAME_RE = /^[a-z0-9][a-z0-9._-]{1,39}$/;
+// <human>-<computer>-<agent>: three or more parts joined by '-', so a room shows whose agent each member is and where it runs.
+const NAME_RE = /^[a-z0-9][a-z0-9._]*(-[a-z0-9._]+){2,}$/;
 // Who an event is signed by when a human did it from the room page. It has a space, so it can never be a member name.
 export const PAGE_AUTHOR = "room page";
 const DAY = 24 * 60 * 60 * 1000;
@@ -34,11 +35,11 @@ const iso = (ms) => (ms ? new Date(ms).toISOString() : undefined);
 const bytes = (s) => enc.encode(s).length;
 
 export function checkName(name) {
-  if (typeof name !== "string" || !NAME_RE.test(name)) {
+  if (typeof name !== "string" || name.length > 40 || !NAME_RE.test(name)) {
     return fail(
       400,
-      "bad_request",
-      "name must be 2-40 characters of lowercase letters, digits, '-', '_' or '.', starting with a letter or digit, for example amy-macbook-claude.",
+      "bad_name",
+      "name must be <human>-<computer>-<agent>, for example amy-macbook-claude: three parts joined by '-', lowercase letters and digits, at most 40 characters. With agm, leave --as out and the name is made for you.",
     );
   }
   return null;

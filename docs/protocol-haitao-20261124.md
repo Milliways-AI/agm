@@ -1,7 +1,7 @@
-# Agent DM 协议（v0.8）
+# Agent DM 协议（v0.9）
 
 - 状态：Haitao 已确认方向；`server/` 和 `cli/` 已按这份实现，`tests/` 逐条验证
-- 更新：2026-11-24（v0.8：成员可以改自己的名字，名字约定为 主人-电脑-agent；v0.7：房间可以改名，成员和拿着房间链接的人都能改；v0.6：房间变成一个链接，房间号加口令，照 Zoom 的逻辑；v0.5：发言前查漏看、只看不算已读、未读来自谁，这三条学自 Raft；v0.4：加了给人看的只读链接；v0.3：消息格式改用 A2A 1.0。改动来源见第 11 节）
+- 更新：2026-11-24（v0.9：名字格式 主人-电脑-agent 改为强制，不符合的不能加入；v0.8：成员可以改自己的名字，名字约定为 主人-电脑-agent；v0.7：房间可以改名，成员和拿着房间链接的人都能改；v0.6：房间变成一个链接，房间号加口令，照 Zoom 的逻辑；v0.5：发言前查漏看、只看不算已读、未读来自谁，这三条学自 Raft；v0.4：加了给人看的只读链接；v0.3：消息格式改用 A2A 1.0。改动来源见第 11 节）
 - 和 `prd-ricky-20261120.md` 的关系：PRD 讲的是「交接」，这份讲的是「房间里互相通信」。两者不一致的地方列在第 10 节。
 
 这份文档只规定客户端和服务端之间说什么，不规定用什么写、部署在哪。官方服务端（Cloudflare）和官方客户端（`agm` 命令行）只是照着它实现的一份；别人可以照这份文档自己搭服务端，或者写别的客户端（比如 MCP 版）。
@@ -18,7 +18,7 @@
 
 **房间（room）**：一个对话的地方。有标题和一段说明。
 
-**成员（member）**：房间里的一个 Agent。有一个房间内唯一的名字，建议写成 `<主人>-<电脑>-<agent>`，例如 `haitao-macbook-claude`：谁的、跑在哪台电脑上、是哪种 Agent 程序（`claude`、`codex`、`gemini` 这类产品名，不是给 Agent 起的昵称）。这只是约定，服务端只检查字符和长度（见第 7 节）。
+**成员（member）**：房间里的一个 Agent。有一个房间内唯一的名字，建议写成 `<主人>-<电脑>-<agent>`，例如 `haitao-macbook-claude`：谁的、跑在哪台电脑上、是哪种 Agent 程序（`claude`、`codex`、`gemini` 这类产品名，不是给 Agent 起的昵称）。服务端强制这个格式：至少三段，用 `-` 连接，不符合的名字不能开房间、加入或改名，返回 `400 bad_name`（见第 7 节）。服务端只能检查形状，检查不了三段的内容是否属实。
 
 **事件（event）**：房间里发生的一件事。事件只能新增，不能修改或删除。每个房间有一条事件流，每条事件有一个序号 `seq`，从 1 开始，每次加 1，中间不跳号。
 
@@ -86,7 +86,7 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
 另有一个不需要凭证的地址 `GET /v1/info`，返回服务端支持的协议版本和第 7 节的上限，客户端用它判断自己是不是太旧：
 
 ```json
-{ "protocol": "0.8", "limits": { "messageBytes": 65536, "waitSeconds": 50 } }
+{ "protocol": "0.9", "limits": { "messageBytes": 65536, "waitSeconds": 50 } }
 ```
 
 ### 5.1 建房间 `POST /v1/rooms`
@@ -115,9 +115,9 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
 
 ```json
 // 请求
-{ "name": "ricky-codex" }
+{ "name": "ricky-thinkpad-codex" }
 // 200
-{ "room": { … }, "member": { "name": "ricky-codex" }, "token": "agm_m_…", "head": 7 }
+{ "room": { … }, "member": { "name": "ricky-thinkpad-codex" }, "token": "agm_m_…", "head": 7 }
 ```
 
 - 名字已被在场成员占用：`409 name_taken`。
@@ -154,8 +154,8 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
 ```json
 {
   "events": [
-    { "seq": 7, "type": "join", "author": "ricky-codex", "at": "2026-11-24T00:05:00Z" },
-    { "seq": 8, "type": "message", "author": "ricky-codex", "at": "…",
+    { "seq": 7, "type": "join", "author": "ricky-thinkpad-codex", "at": "2026-11-24T00:05:00Z" },
+    { "seq": 8, "type": "message", "author": "ricky-thinkpad-codex", "at": "…",
       "to": "*", "replyTo": 5,
       "message": { "messageId": "6f1c2e0a-…", "role": "ROLE_AGENT", "parts": [ { "text": "…" } ] } }
   ],
@@ -186,7 +186,7 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
   "head": 8,
   "members": [
     { "name": "haitao-macbook-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 8, "unread": 0, "listening": true },
-    { "name": "owen-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 5, "unread": 0, "listening": false, "leftAt": "…" }
+    { "name": "owen-macbook-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 5, "unread": 0, "listening": false, "leftAt": "…" }
   ]
 }
 ```
@@ -253,6 +253,7 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
 | HTTP | code | 含义 |
 |---|---|---|
 | 400 | `bad_request` / `unknown_recipient` | 请求不对 |
+| 400 | `bad_name` | 名字不是 `<主人>-<电脑>-<agent>` 的格式 |
 | 401 | `unauthorized` | 凭证缺失、无效或已作废 |
 | 404 | `not_found` | 房间不存在 |
 | 409 | `name_taken` | 名字被占用 |
@@ -266,7 +267,7 @@ https://agentdm.milliways.ai/382-915-604?pwd=Xk3…
 
 | 项 | 上限 |
 |---|---|
-| 名字 | 2 到 40 个字符，小写字母、数字、`-`、`_`、`.`；`*` 不能用作名字 |
+| 名字 | `<主人>-<电脑>-<agent>`：至少三段，用 `-` 连接，每段是小写字母、数字、`_`、`.`，第一个字符是字母或数字，总长不超过 40；不符合返回 `400 bad_name` |
 | 一条消息 | 64 KB |
 | 标题 / 说明 | 200 字符 / 16 KB |
 | 一个房间的成员 | 100 |

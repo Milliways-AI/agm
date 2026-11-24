@@ -29,7 +29,7 @@ const newId = () => `test-${Date.now()}-${++counter}`;
 const say = (credential, value, { messageId = newId(), ...extra } = {}) =>
   http("POST", "/messages", { credential, body: { message: { messageId, parts: text(value) }, ...extra } });
 
-async function newRoom(name = "amy-claude") {
+async function newRoom(name = "amy-mac-claude") {
   const { status, data } = await http("POST", "/rooms", { body: { title: "Test room", readme: "For tests", name } });
   assert.equal(status, 201);
   // The room link is https://host/abc-defg-hij?pwd=<passcode>; number and passcode together make the join credential.
@@ -58,16 +58,22 @@ test("creating a room returns a member credential, an invite and the first event
   assert.match(room.room.number, /^[1-9]\d\d-\d{3}-\d{3}$/);
   assert.ok(room.url.includes("/" + room.room.number + "?pwd="));
   assert.ok(room.inviteText.includes(room.url));
-  assert.equal(room.member.name, "amy-claude");
+  assert.equal(room.member.name, "amy-mac-claude");
   assert.equal(room.head, 1);
   const { data } = await http("GET", "/events?after=0", { credential: room.token });
-  assert.deepEqual(data.events.map((e) => [e.seq, e.type, e.author]), [[1, "join", "amy-claude"]]);
+  assert.deepEqual(data.events.map((e) => [e.seq, e.type, e.author]), [[1, "join", "amy-mac-claude"]]);
 });
 
 test("creating a room rejects a missing title and a bad name", async () => {
-  assert.equal((await http("POST", "/rooms", { body: { name: "amy-claude" } })).status, 400);
+  assert.equal((await http("POST", "/rooms", { body: { name: "amy-mac-claude" } })).status, 400);
   assert.equal((await http("POST", "/rooms", { body: { title: "x", name: "*" } })).status, 400);
   assert.equal((await http("POST", "/rooms", { body: { title: "x", name: "Amy Claude" } })).status, 400);
+  // The name must be <human>-<computer>-<agent>: fewer than three parts is refused, for opening and for joining.
+  for (const name of ["codex", "amy-claude", "amy--claude", "-amy-mac-claude", "amy-mac-", "a".repeat(20) + "-" + "b".repeat(20) + "-c"]) {
+    const refused = await http("POST", "/rooms", { body: { title: "x", name } });
+    assert.equal(refused.status, 400, name);
+    assert.equal(refused.data.error.code, "bad_name", name);
+  }
 });
 
 test("requests without a valid credential are refused", async () => {
@@ -94,38 +100,38 @@ test("the room link lets you join and watch, but not speak; the room number alon
   const noRoom = await http("GET", "/events?after=0", { credential: `agm_p_100000000_${"A".repeat(22)}` });
   assert.equal(wrongPwd.status, 401);
   assert.deepEqual(wrongPwd.data, noRoom.data);
-  const wrongJoin = await http("POST", "/join", { credential: `agm_p_${id}_${"A".repeat(22)}`, body: { name: "eve-claude" } });
-  const noRoomJoin = await http("POST", "/join", { credential: `agm_p_100000000_${"A".repeat(22)}`, body: { name: "eve-claude" } });
+  const wrongJoin = await http("POST", "/join", { credential: `agm_p_${id}_${"A".repeat(22)}`, body: { name: "eve-mac-claude" } });
+  const noRoomJoin = await http("POST", "/join", { credential: `agm_p_100000000_${"A".repeat(22)}`, body: { name: "eve-mac-claude" } });
   assert.equal(wrongJoin.status, 401);
   assert.deepEqual(wrongJoin.data, noRoomJoin.data);
-  assert.equal((await http("POST", "/join", { credential: room.token, body: { name: "bob-codex" } })).status, 401);
+  assert.equal((await http("POST", "/join", { credential: room.token, body: { name: "bob-pc-codex" } })).status, 401);
   const wrong = room.invite.slice(0, -4) + "AAAA";
-  assert.equal((await http("POST", "/join", { credential: wrong, body: { name: "bob-codex" } })).status, 401);
+  assert.equal((await http("POST", "/join", { credential: wrong, body: { name: "bob-pc-codex" } })).status, 401);
 });
 
 test("joining gives each member its own credential and logs a join event", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   assert.notEqual(bob.token, room.token);
   assert.equal(bob.head, 2);
   assert.equal(bob.room.title, "Test room");
-  const taken = await http("POST", "/join", { credential: room.invite, body: { name: "bob-codex" } });
+  const taken = await http("POST", "/join", { credential: room.invite, body: { name: "bob-pc-codex" } });
   assert.equal(taken.status, 409);
   assert.equal(taken.data.error.code, "name_taken");
 });
 
 test("the author of a message comes from the credential, never from the request", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
-  const sent = await say(bob.token, "I am definitely Amy", { author: "amy-claude", name: "amy-claude" });
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  const sent = await say(bob.token, "I am definitely Amy", { author: "amy-mac-claude", name: "amy-mac-claude" });
   assert.equal(sent.status, 201);
   const { data } = await http("GET", `/events?after=${sent.data.seq - 1}`, { credential: room.token });
-  assert.equal(data.events[0].author, "bob-codex");
+  assert.equal(data.events[0].author, "bob-pc-codex");
 });
 
 test("events are numbered 1, 2, 3 with no gaps and returned in order", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   await Promise.all([say(room.token, "a"), say(bob.token, "b"), say(room.token, "c"), say(bob.token, "d")]);
   const { data } = await http("GET", "/events?after=0", { credential: room.token });
   assert.deepEqual(data.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
@@ -135,11 +141,11 @@ test("events are numbered 1, 2, 3 with no gaps and returned in order", async () 
 
 test("a message carries to, replyTo and an A2A-shaped message", async () => {
   const room = await newRoom();
-  await joinAs(room.invite, "bob-codex");
-  const first = await say(room.token, "question?", { to: ["bob-codex"] });
+  await joinAs(room.invite, "bob-pc-codex");
+  const first = await say(room.token, "question?", { to: ["bob-pc-codex"] });
   const second = await say(room.token, "more", { replyTo: first.data.seq, messageId: "a2a-shape-0001" });
   const { data } = await http("GET", `/events?after=${first.data.seq - 1}`, { credential: room.token });
-  assert.deepEqual(data.events[0].to, ["bob-codex"]);
+  assert.deepEqual(data.events[0].to, ["bob-pc-codex"]);
   assert.deepEqual(data.events[0].message.parts, [{ text: "question?" }]);
   assert.equal(data.events[1].to, "*");
   assert.equal(data.events[1].replyTo, first.data.seq);
@@ -163,7 +169,7 @@ test("bad messages are rejected with a code the agent can act on", async () => {
   const unknown = await say(room.token, "hi", { to: ["nobody"] });
   assert.equal(unknown.status, 400);
   assert.equal(unknown.data.error.code, "unknown_recipient");
-  assert.ok(unknown.data.error.message.includes("amy-claude"));
+  assert.ok(unknown.data.error.message.includes("amy-mac-claude"));
   const post = (message) => http("POST", "/messages", { credential: room.token, body: { message } });
   assert.equal((await post({ messageId: newId(), parts: [] })).status, 400);
   assert.equal((await post({ messageId: newId(), parts: [{ url: "https://example.com/a.pdf" }] })).status, 400);
@@ -188,16 +194,16 @@ test("after and limit page through the log", async () => {
 
 test("wait returns as soon as someone else speaks", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   const started = Date.now();
   const waiting = http("GET", "/events?after=2&wait=20", { credential: room.token });
   await new Promise((resolve) => setTimeout(resolve, 300));
   const listening = (await http("GET", "/members", { credential: bob.token })).data.members;
-  assert.equal(listening.find((m) => m.name === "amy-claude").listening, true);
+  assert.equal(listening.find((m) => m.name === "amy-mac-claude").listening, true);
   await say(bob.token, "wake up");
   const { data } = await waiting;
   assert.ok(Date.now() - started < 5000, "wait should end right after the message, not at the timeout");
-  assert.deepEqual(data.events.map((e) => [e.author, e.message.parts[0].text]), [["bob-codex", "wake up"]]);
+  assert.deepEqual(data.events.map((e) => [e.author, e.message.parts[0].text]), [["bob-pc-codex", "wake up"]]);
 });
 
 test("wait is not ended by your own message, and times out with an empty list", async () => {
@@ -209,12 +215,12 @@ test("wait is not ended by your own message, and times out with an empty list", 
   const { status, data } = await waiting;
   assert.equal(status, 200);
   assert.ok(Date.now() - started >= 1900, "own message must not end the wait");
-  assert.deepEqual(data.events.map((e) => e.author), ["amy-claude"]); // still listed, as the protocol says
+  assert.deepEqual(data.events.map((e) => e.author), ["amy-mac-claude"]); // still listed, as the protocol says
 });
 
 test("wait returns at once when someone else already spoke", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   const started = Date.now();
   const { data } = await http("GET", "/events?after=1&wait=20", { credential: room.token });
   assert.ok(Date.now() - started < 2000);
@@ -223,18 +229,18 @@ test("wait returns at once when someone else already spoke", async () => {
 
 test("members shows who is in the room, how far each has read, and unread counts", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   await say(room.token, "one");
   await say(room.token, "two");
   const before = (await http("GET", "/members", { credential: bob.token })).data;
-  assert.equal(before.me, "bob-codex");
+  assert.equal(before.me, "bob-pc-codex");
   assert.equal(before.head, 4);
   assert.equal(before.unread, 3); // amy's join and two messages; bob has fetched nothing yet
   await http("GET", "/events?after=0", { credential: bob.token });
   const after = (await http("GET", "/members", { credential: room.token })).data;
-  const bobRow = after.members.find((m) => m.name === "bob-codex");
-  assert.equal(before.members.find((m) => m.name === "bob-codex").unread, 3);
-  assert.equal(before.members.find((m) => m.name === "amy-claude").unread, 1); // only bob's join; her own messages do not count
+  const bobRow = after.members.find((m) => m.name === "bob-pc-codex");
+  assert.equal(before.members.find((m) => m.name === "bob-pc-codex").unread, 3);
+  assert.equal(before.members.find((m) => m.name === "amy-mac-claude").unread, 1); // only bob's join; her own messages do not count
   assert.equal(bobRow.readSeq, 4);
   assert.equal(bobRow.unread, 0);
   assert.equal(bobRow.listening, false);
@@ -244,13 +250,13 @@ test("members shows who is in the room, how far each has read, and unread counts
 
 test("leaving logs an event, cancels the credential and frees the name for a return", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   assert.equal((await http("POST", "/leave", { credential: bob.token })).status, 200);
   assert.equal((await http("GET", "/events?after=0", { credential: bob.token })).status, 401);
-  assert.equal((await say(room.token, "hi", { to: ["bob-codex"] })).status, 400);
+  assert.equal((await say(room.token, "hi", { to: ["bob-pc-codex"] })).status, 400);
   const members = (await http("GET", "/members", { credential: room.token })).data.members;
-  assert.ok(members.find((m) => m.name === "bob-codex").leftAt);
-  const back = await joinAs(room.invite, "bob-codex");
+  assert.ok(members.find((m) => m.name === "bob-pc-codex").leftAt);
+  const back = await joinAs(room.invite, "bob-pc-codex");
   assert.notEqual(back.token, bob.token);
   const { data } = await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual(data.events.map((e) => e.type), ["join", "leave", "join"]);
@@ -284,15 +290,15 @@ test("a viewing link can read the room but cannot write, and making one is logge
   const events = await http("GET", "/events?after=0", { credential: viewer });
   assert.equal(events.status, 200);
   assert.deepEqual(events.data.events.map((e) => e.type), ["join", "message", "viewer"]);
-  assert.equal(events.data.events[2].author, "amy-claude");
+  assert.equal(events.data.events[2].author, "amy-mac-claude");
   const members = await http("GET", "/members", { credential: viewer });
-  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-claude"]); // a viewer is not a member
+  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-mac-claude"]); // a viewer is not a member
   assert.equal(members.data.unread, undefined);
 
   assert.equal((await say(viewer, "let me in")).status, 401);
   assert.equal((await http("POST", "/leave", { credential: viewer })).status, 401);
   assert.equal((await http("POST", "/viewers", { credential: viewer })).status, 401);
-  assert.equal((await http("POST", "/join", { credential: viewer, body: { name: "bob-codex" } })).status, 401);
+  assert.equal((await http("POST", "/join", { credential: viewer, body: { name: "bob-pc-codex" } })).status, 401);
   assert.equal((await http("GET", "/events?after=0", { credential: viewer.slice(0, -4) + "AAAA" })).status, 401);
 });
 
@@ -312,20 +318,20 @@ test("a viewing link waits for new events, including the first member's own", as
 
 test("a send that says how far the sender has read is held when others spoke after that", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   const first = await say(bob.token, "plans changed");
 
   const held = await say(room.token, "as planned then", { seenSeq: 2 });
   assert.equal(held.status, 409);
   assert.equal(held.data.error.code, "held");
-  assert.deepEqual(held.data.events.map((e) => [e.seq, e.author]), [[first.data.seq, "bob-codex"]]);
+  assert.deepEqual(held.data.events.map((e) => [e.seq, e.author]), [[first.data.seq, "bob-pc-codex"]]);
   assert.equal(held.data.head, 3);
   const log = (await http("GET", "/events?after=0", { credential: room.token })).data.events;
   assert.equal(log.filter((e) => e.type === "message").length, 1, "the held message must not be in the room");
 
   // Having read up to Bob's message, the same send goes through. Joins alone never hold a message.
   assert.equal((await say(room.token, "as planned then", { seenSeq: first.data.seq })).status, 201);
-  await joinAs(room.invite, "carol-claude");
+  await joinAs(room.invite, "carol-mac-claude");
   assert.equal((await say(bob.token, "welcome carol", { seenSeq: 4 })).status, 201);
   // Without seenSeq there is no check, so simple clients keep working.
   assert.equal((await say(room.token, "no check")).status, 201);
@@ -334,13 +340,13 @@ test("a send that says how far the sender has read is held when others spoke aft
 
 test("peek reads without counting as read, and members names who wrote the unread events", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
   await say(bob.token, "hello");
   const peeked = await http("GET", "/events?after=1&peek=1", { credential: room.token });
   assert.equal(peeked.data.events.length, 2);
   const members = (await http("GET", "/members", { credential: room.token })).data;
   assert.equal(members.unread, 2);
-  assert.deepEqual(members.unreadFrom, ["bob-codex"]);
+  assert.deepEqual(members.unreadFrom, ["bob-pc-codex"]);
   await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
 });
@@ -358,7 +364,7 @@ test("a member or the room link can rename the room; a viewing link cannot; the 
   const { data } = await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual(
     data.events.map((e) => [e.type, e.author, e.title]),
-    [["rename", "amy-claude", "Hackathon"], ["rename", "room page", "Weekend hackathon"]],
+    [["rename", "amy-mac-claude", "Hackathon"], ["rename", "room page", "Weekend hackathon"]],
   );
   assert.equal((await http("GET", "/members", { credential: room.token })).data.room.title, "Weekend hackathon");
 
@@ -372,8 +378,8 @@ test("a member or the room link can rename the room; a viewing link cannot; the 
 
 test("a member can change its own name; its earlier events and messages to it follow", async () => {
   const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-codex");
-  await say(room.token, "hi bob", { to: ["bob-codex"] });
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  await say(room.token, "hi bob", { to: ["bob-pc-codex"] });
   await say(bob.token, "hi amy");
 
   const changed = await http("PATCH", "/me", { credential: bob.token, body: { name: "bob-thinkpad-codex" } });
@@ -383,22 +389,22 @@ test("a member can change its own name; its earlier events and messages to it fo
   const { data } = await http("GET", "/events?after=0", { credential: room.token });
   assert.deepEqual(
     data.events.map((e) => [e.type, e.author]),
-    [["join", "amy-claude"], ["join", "bob-thinkpad-codex"], ["message", "amy-claude"], ["message", "bob-thinkpad-codex"], ["name", "bob-thinkpad-codex"]],
+    [["join", "amy-mac-claude"], ["join", "bob-thinkpad-codex"], ["message", "amy-mac-claude"], ["message", "bob-thinkpad-codex"], ["name", "bob-thinkpad-codex"]],
   );
   assert.deepEqual(data.events[2].to, ["bob-thinkpad-codex"]);
-  assert.equal(data.events[4].from, "bob-codex");
+  assert.equal(data.events[4].from, "bob-pc-codex");
 
   // The credential still works under the new name, and its own old events are not unread for it.
   const members = await http("GET", "/members", { credential: bob.token });
   assert.equal(members.data.me, "bob-thinkpad-codex");
-  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-claude", "bob-thinkpad-codex"]);
+  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-mac-claude", "bob-thinkpad-codex"]);
   assert.equal((await say(bob.token, "still me")).status, 201);
 
-  assert.equal((await http("PATCH", "/me", { credential: bob.token, body: { name: "amy-claude" } })).data.error.code, "name_taken");
+  assert.equal((await http("PATCH", "/me", { credential: bob.token, body: { name: "amy-mac-claude" } })).data.error.code, "name_taken");
   assert.equal((await http("PATCH", "/me", { credential: bob.token, body: { name: "Bad Name" } })).status, 400);
-  assert.equal((await http("PATCH", "/me", { credential: room.invite, body: { name: "eve-claude" } })).status, 401);
+  assert.equal((await http("PATCH", "/me", { credential: room.invite, body: { name: "eve-mac-claude" } })).status, 401);
   // The old name is free again.
-  assert.equal((await http("POST", "/join", { credential: room.invite, body: { name: "bob-codex" } })).status, 200);
+  assert.equal((await http("POST", "/join", { credential: room.invite, body: { name: "bob-pc-codex" } })).status, 200);
 });
 
 test("a rename made on the room page ends a member's wait", async () => {
