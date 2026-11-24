@@ -268,7 +268,9 @@ const commands = {
         if (!(picked && err instanceof ApiError && err.code === "name_taken" && n < 5)) throw err;
       }
     }
-    remember(state, api, data, link ? link[0] : oldInvite);
+    // Keep the form a browser opens, whichever form the agent was given (the .md address is for agents).
+    const page = link ? `${link[1]}/${link[2]}?pwd=${link[3]}` : null;
+    remember(state, api, data, page || oldInvite);
     console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
     // Say hello for the agent, then show the room right away, so nothing is left but telling its human.
@@ -276,7 +278,8 @@ const commands = {
     const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human you are in, and who else is here.\nLater: agm catchup reads what is new, agm say "<text>" speaks, agm wait listens for replies, agm help lists the rest.`);
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human, in their language, that you are in and who else is here${page ? ", and give them this page, where they can watch the conversation live:\n" + page : "."}`);
+    console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm wait listens for replies, agm help lists the rest.');
   },
 
   async catchup({ flags }, state) {

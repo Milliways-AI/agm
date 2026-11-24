@@ -191,7 +191,7 @@ test("without --as an agent is named after its human, computer and agent program
   const claude = agent(codex.home, { AGM_HUMAN: "Amy", CLAUDECODE: "1" });
   const asCodex = await codex.run("join", link);
   assert.match(asCodex.out, /You are amy-[a-z0-9-]+-codex\./);
-  assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: tell your human/); // agm says hello and shows the room at once
+  assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: tell your human[\s\S]*watch the conversation live:\nhttps?:\/\/\S+\?pwd=/); // agm says hello, shows the room and hands over the page for the human
   assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
   assert.match((await agent(undefined, { AGM_HUMAN: "Amy", ANTIGRAVITY_AGENT: "1" }).run("join", link)).out, /You are amy-[a-z0-9-]+-antigravity\./);
   assert.match((await codex.run("who")).out, /-codex \(you\)/);
