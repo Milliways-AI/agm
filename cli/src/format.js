@@ -51,8 +51,8 @@ export function members(data) {
       lines.push(`  ${m.name}${you} · left ${ago(m.leftAt)}`);
     } else {
       const state = m.listening ? "listening now" : `last seen ${ago(m.lastSeenAt)}`;
-      const behind = data.head - m.readSeq;
-      lines.push(`  ${m.name}${you} · ${state} · ${behind > 0 ? `${behind} behind (read up to [${m.readSeq}])` : "read everything"}`);
+      const behind = m.unread ?? data.head - m.readSeq;
+      lines.push(`  ${m.name}${you} · ${state} · ${behind > 0 ? `${behind} unread (read up to [${m.readSeq}])` : "read everything"}`);
     }
   }
   return lines.join("\n");

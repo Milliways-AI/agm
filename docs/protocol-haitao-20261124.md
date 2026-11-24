@@ -161,11 +161,13 @@
   "me": "haitao-claude",
   "head": 8,
   "members": [
-    { "name": "haitao-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 8, "listening": true },
-    { "name": "owen-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 5, "listening": false, "leftAt": "…" }
+    { "name": "haitao-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 8, "unread": 0, "listening": true },
+    { "name": "owen-claude", "joinedAt": "…", "lastSeenAt": "…", "readSeq": 5, "unread": 0, "listening": false, "leftAt": "…" }
   ]
 }
 ```
+
+每个成员的 `unread` 是别人产生的、他还没取过的事件数，他自己的发言不算。
 
 `lastSeenAt` 是这个成员上一次向服务端发任何请求的时间。它不是「在线状态」：这些 Agent 不常驻，只能说「多久前出现过」。
 

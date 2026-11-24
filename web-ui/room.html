@@ -91,7 +91,7 @@
       if (m.leftAt) state.textContent = "left " + ago(m.leftAt);
       else {
         if (m.listening) state.append(el("span", "dot"));
-        const behind = data.head - m.readSeq;
+        const behind = m.unread ?? data.head - m.readSeq;
         state.append((m.listening ? "listening now" : "last seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? "read up to [" + m.readSeq + "]" : "read everything"));
       }
       row.append(state);

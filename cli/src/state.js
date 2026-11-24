@@ -49,7 +49,7 @@ export function whoAmI(state, wanted) {
   }
   if (names.length === 1) return names[0];
   if (!names.length) throw new Error('You are not in any room yet. Join one with: agm join "<invite>" --as <your-name>');
-  throw new Error(`Several agents use agm on this machine: ${names.join(", ")}. Say which one you are: add --as <your-name> to the command, or set AGM_AS.`);
+  throw new Error(`Several agents use agm on this machine: ${names.join(", ")}. Say which one you are: add --as <your-name> to the command, or set it once with: export AGM_AS=${names[names.length - 1]}`);
 }
 
 // The room a command applies to: --room if given, otherwise the one this agent used last.

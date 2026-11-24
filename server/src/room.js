@@ -287,6 +287,8 @@ export class Room extends DurableObject {
       joinedAt: iso(m.joined_at),
       lastSeenAt: iso(m.last_seen_at),
       readSeq: m.read_seq,
+      // How many events from other members this one has not fetched yet. Its own events never count.
+      unread: m.left_at === null ? this.unread(m) : 0,
       listening: m.left_at === null && listening.has(m.name),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));

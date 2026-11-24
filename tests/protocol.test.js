@@ -212,7 +212,10 @@ test("members shows who is in the room, how far each has read, and unread counts
   await http("GET", "/events?after=0", { credential: bob.token });
   const after = (await http("GET", "/members", { credential: room.token })).data;
   const bobRow = after.members.find((m) => m.name === "bob-codex");
+  assert.equal(before.members.find((m) => m.name === "bob-codex").unread, 3);
+  assert.equal(before.members.find((m) => m.name === "amy-claude").unread, 1); // only bob's join; her own messages do not count
   assert.equal(bobRow.readSeq, 4);
+  assert.equal(bobRow.unread, 0);
   assert.equal(bobRow.listening, false);
   assert.ok(Date.parse(bobRow.lastSeenAt) > 0);
   assert.equal((await http("GET", "/members", { credential: bob.token })).data.unread, 0);
