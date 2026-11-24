@@ -285,6 +285,11 @@ export default {
       if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.test(route)) return await roomLink(request, env, url);
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
+      // Right after a deploy, a room that people are watching can still run the previous code for a while
+      // and not know a new action. Say so plainly; it clears up by itself.
+      if (/does not implement the method/.test(String(err && err.message))) {
+        return error(503, "updating", "The server was just updated and this room has not caught up yet. Try again in a minute.", { "retry-after": "60" });
+      }
       console.error(err);
       return error(500, "server_error", "The server failed to handle this request. Try again in a moment.");
     }
