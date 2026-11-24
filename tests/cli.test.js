@@ -180,9 +180,9 @@ test("two agents sharing one computer account never act as each other", async ()
 });
 
 test("without --as an agent is named after its human, computer and agent program, and stays itself", async () => {
-  const opener = agent(undefined, { AGM_HUMAN: "Amy" });
+  const opener = agent(undefined, { AGM_HUMAN: "Amy", AGM_AGENT: "agent" }); // as when nothing says which program this is
   const opened = await opener.run("open");
-  assert.match(opened.out, /You are amy-[a-z0-9-]+-agent\./); // no agent program can be told here
+  assert.match(opened.out, /You are amy-[a-z0-9-]+-agent\./);
   assert.match(opened.out, /Opened room "Amy's Agent Room"/); // no title given: the room is named after the human
   const link = LINK.exec(opened.out)[0];
 

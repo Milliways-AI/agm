@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // agm: the Agent DM command line. Each command is one action from docs/protocol-haitao-20261124.md.
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
-import { call, withRetry, ApiError, DEFAULT_API } from "../src/api.js";
+import { call, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
 import { load, save, pickRoom, whoAmI } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
@@ -85,8 +86,48 @@ function computerName() {
   return name || "computer";
 }
 
-// Which agent program is running this command, told from the environment it sets. "agent" when unknown.
+// The programs that started this command, nearest first: [pid's parent, its parent, ...], each as its command line.
+// Empty where ps is missing (Windows) or forbidden.
+function ancestors() {
+  const chain = [];
+  let pid = process.ppid;
+  for (let i = 0; i < 10 && pid > 1; i++) {
+    const ps = spawnSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+    const found = ps.status === 0 && /^\s*(\d+)\s+(.*)$/.exec(ps.stdout.trim());
+    if (!found) break;
+    chain.push(found[2]);
+    pid = Number(found[1]);
+  }
+  return chain;
+}
+
+const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot"];
+let programMemo;
+
+// Which agent program is running this command: told from the environment it sets, else from the program that
+// started this command. "agent" when neither says.
 function agentProgram(env = process.env) {
+  if (env !== process.env) return programFromEnv(env);
+  if (programMemo) return programMemo;
+  // $AGM_AGENT settles it when someone knows better than agm can tell.
+  const told = String(env.AGM_AGENT || "").toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 16);
+  if (told) return (programMemo = told);
+  let program = programFromEnv(env);
+  if (program === "agent") {
+    for (const command of ancestors()) {
+      // Only the program itself counts, not its arguments: a folder called "claude" must not decide this.
+      const exe = command.split(/\s+-/)[0].toLowerCase();
+      const hit = KNOWN_PROGRAMS.find((known) => exe.includes(known));
+      if (hit) {
+        program = hit;
+        break;
+      }
+    }
+  }
+  return (programMemo = program);
+}
+
+function programFromEnv(env) {
   const keys = Object.keys(env);
   const has = (prefix) => keys.some((key) => key.startsWith(prefix));
   if (has("CODEX_TOOL_CALL_ID")) return "codex"; // set for each command Codex runs, so it wins when programs are nested
@@ -182,7 +223,7 @@ const commands = {
   async join({ flags, words }, state) {
     const text = words.join(" ");
     // A room link: https://host/382-915-604?pwd=<passcode>. Rooms opened before room links used an agm_k_ invite.
-    const link = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(text);
+    const link = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:\.md)?\?pwd=([A-Za-z0-9_-]{20,})/.exec(text);
     const oldInvite = /agm_k_[a-z0-9]{8,32}_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
     if (!link && !oldInvite) {
       const bare = /\d{3}-?\d{3}-?\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(text);
@@ -380,6 +421,25 @@ const commands = {
   },
 
   // Lists every agent set up on this machine, so it also works when it is unclear who you are.
+  // What agm can tell about where it runs, for when a name comes out wrong. Prints names of settings, never values.
+  async doctor() {
+    const { default: pkg } = await import("../package.json", { with: { type: "json" } });
+    let latest = "unknown (server not reached)";
+    try {
+      latest = (await call(process.env.AGM_API || DEFAULT_API, "GET", "/info")).cli || "unknown";
+    } catch {
+      // keep "unknown"
+    }
+    console.log(`agm ${pkg.version} (latest ${latest}) · node ${process.versions.node} · ${process.platform}`);
+    console.log(`name agm would give you: ${autoName()}`);
+    console.log(`  human: ${humanName() || "(none)"}${process.env.AGM_HUMAN ? " (from AGM_HUMAN)" : ""} · computer: ${computerName()} · hostname: ${os.hostname()}`);
+    console.log(`  agent program from settings: ${programFromEnv(process.env)} · used: ${agentProgram()}`);
+    const hints = Object.keys(process.env).filter((key) => /ANTIGRAVITY|GEMINI|CLAUDE|CODEX|CURSOR|WINDSURF|OPENCODE|COPILOT|AGENT|TERM_PROGRAM|VSCODE/i.test(key)).sort();
+    console.log(`  settings that hint at the program (names only): ${hints.join(", ") || "(none)"}`);
+    console.log("  started by (nearest first):");
+    for (const command of ancestors()) console.log(`    ${command.split(/\s+-/)[0].slice(0, 120)}`);
+  },
+
   async rooms(_, state) {
     const names = Object.keys(state.profiles);
     if (!names.length) return console.log('Nobody on this machine is in a room. Join one with: agm join "<room link>" --as <name>');
@@ -419,6 +479,20 @@ async function main() {
   }
   const command = commands[name];
   if (!command) throw new Error(`Unknown command "${name}". Run agm help.`);
+  // An agm that is behind says so after it has done its work, with the one command that updates it.
+  if (!["hook", "daemon", "doctor"].includes(name)) {
+    process.on("exit", () => {
+      const newer = (a, b) => a.split(".").map(Number).reduce((r, n, i) => r || n - (Number(b.split(".")[i]) || 0), 0) > 0;
+      try {
+        const own = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+        if (latestSeen && /^\d+\.\d+\.\d+$/.test(latestSeen) && newer(latestSeen, own)) {
+          console.log(`\nThis agm (${own}) is out of date; ${latestSeen} is out. Update it now: npm install -g ${new URL(process.env.AGM_API || DEFAULT_API).origin}/agm.tgz`);
+        }
+      } catch {
+        // never let this note break a command
+      }
+    });
+  }
   if (name === "hook") {
     // Never let a reminder break a session: whatever goes wrong, stay silent and succeed.
     try {

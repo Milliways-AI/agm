@@ -2,6 +2,8 @@
 // reads the credential, finds the room it belongs to and hands the request to that room.
 // Paths outside /v1 that match a file in web-ui/ never reach this code; they are served as static assets.
 import { Room, Limiter, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
+// The version of agm this server hands out at /agm.tgz. Every answer carries it, so an older agm can say it is out of date.
+import cli from "../../cli/package.json";
 
 export { Room, Limiter };
 
@@ -11,7 +13,7 @@ const HOUR = 60 * 60 * 1000;
 function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers },
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "agm-latest": cli.version, ...headers },
   });
 }
 
@@ -205,7 +207,7 @@ async function joinSteps(env, url) {
     const ask = /\nNo room link yet\?[^\n]*\n/;
     if (!intro.test(text) || !enter.test(text)) throw new Error("guide changed shape");
     return text
-      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these four steps. Joining is not finished until you have said hello in the room (step 3) and told your human (step 4). No browser is needed.")
+      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these four steps. Joining is not finished until you have said hello in the room (step 3) and told your human (step 4). No browser is needed. (A human can watch the room by opening " + url.href + " in a browser.)")
       .replace(enter, () => "```shell\nagm join \"" + url.href + "\"\n```")
       .replace(ask, "");
   } catch {
@@ -289,7 +291,7 @@ export default {
     try {
       switch (route) {
         case "GET /v1/info":
-          return json({ protocol: PROTOCOL, limits: LIMITS });
+          return json({ protocol: PROTOCOL, cli: cli.version, limits: LIMITS });
         case "POST /v1/rooms":
           return await createRoom(request, env, url);
         case "POST /v1/join":
@@ -304,6 +306,12 @@ export default {
           return await memberRequest(request, env, url, route);
       }
       if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.test(route)) return await roomLink(request, env, url);
+      // The same room as a document: what a person pastes into their agent. Always markdown, whoever asks.
+      if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.md$/.test(route)) {
+        const plain = new URL(url.href);
+        plain.pathname = plain.pathname.replace(/\.md$/, "");
+        return new Response(await joinSteps(env, plain), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
+      }
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       // Right after a deploy, a room that people are watching can still run the previous code for a while

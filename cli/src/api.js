@@ -10,6 +10,9 @@ export class ApiError extends Error {
   }
 }
 
+// The newest agm the server knows of, as it said on its last answer.
+export let latestSeen = null;
+
 export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30 } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + path);
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value));
@@ -29,6 +32,7 @@ export async function call(api, method, path, { credential, body, query, timeout
     throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again. If this machine needs a proxy, set HTTPS_PROXY and use Node 22.21 or newer.`);
   }
 
+  latestSeen = response.headers.get("agm-latest") || latestSeen;
   let data = null;
   try {
     data = await response.json();
