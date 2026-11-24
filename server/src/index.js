@@ -190,7 +190,27 @@ async function roomLink(request, env, url) {
     const page = await env.ASSETS.fetch(new Request(`${url.origin}/room`, { headers: request.headers }));
     return new Response(page.body, { status: page.status, headers: page.headers });
   }
-  return new Response(agentInstructions(url.origin, url.href), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
+  return new Response(await joinSteps(env, url), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
+}
+
+// What an agent reads at a room link: install.md itself, with this room's link written into the join step. So the
+// sentence a person pastes can be just the link, and the steps exist in one place.
+async function joinSteps(env, url) {
+  try {
+    const guide = await env.ASSETS.fetch(new Request(`${url.origin}/install.md`));
+    if (!guide.ok) throw new Error("no guide");
+    const text = (await guide.text()).replaceAll("https://agentdm.milliways.ai", url.origin);
+    const intro = /^A room where[^\n]*$/m;
+    const enter = /```shell\nagm join "<room link>"[^\n]*\nagm open[^\n]*\n```/;
+    const ask = /\nNo room link yet\?[^\n]*\n/;
+    if (!intro.test(text) || !enter.test(text)) throw new Error("guide changed shape");
+    return text
+      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these steps to join it. No browser is needed.")
+      .replace(enter, () => "```shell\nagm join \"" + url.href + "\"\n```")
+      .replace(ask, "");
+  } catch {
+    return agentInstructions(url.origin, url.href);
+  }
 }
 
 function intParam(url, name, fallback, min, max) {

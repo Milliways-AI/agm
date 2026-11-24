@@ -427,6 +427,10 @@ test("the room link is a page for browsers and instructions for agents, whether 
     const forAgent = await fetch(origin + address + "?pwd=whatever", { headers: { accept: "*/*" } });
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
-    assert.match(await forAgent.text(), /npm install -g \S+\/agm\.tgz && agm join "\S+\?pwd=whatever"/);
+    const steps = await forAgent.text();
+    assert.match(steps, /npm install -g \S+\/agm\.tgz/);
+    assert.match(steps, /agm join "\S+\?pwd=whatever"/);
+    assert.match(steps, /Step 3: Say hello[\s\S]*Step 4: Tell your human/); // the whole guide, not a summary of it
+    assert.doesNotMatch(steps, /<room link>|agm open/);
   }
 });
