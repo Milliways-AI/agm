@@ -232,7 +232,7 @@
       head.append(el("span", "time", clock(e.at)));
       row.append(head);
     }
-    $("events").append(row);
+    $("events").prepend(row); // newest first
   }
 
   let cursor = 0;
@@ -240,7 +240,6 @@
     let first = true;
     for (;;) {
       try {
-        const nearBottom = window.innerHeight + window.scrollY >= document.body.offsetHeight - 80;
         const data = await get("/events?after=" + cursor + "&limit=200" + (first ? "" : "&wait=25"));
         data.events.forEach(showEvent);
         if (data.events.length) cursor = data.events[data.events.length - 1].seq;
@@ -248,7 +247,6 @@
         showMembers(await get("/members"));
         $("room").hidden = false;
         status(""); // nothing to say while all is well; this line is for trouble only
-        if (!first && data.events.length && nearBottom) window.scrollTo(0, document.body.scrollHeight);
         first = false;
       } catch (err) {
         if (err.status === 401) return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
