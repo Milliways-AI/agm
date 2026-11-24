@@ -34,7 +34,6 @@
   .copy{flex:none;display:inline-flex;align-items:center;gap:6px;padding:0;border:0;background:none;color:var(--fg);font:14px "Inter",-apple-system,sans-serif;cursor:pointer}
   .copy svg{width:14px;height:14px}
   .copy:hover{opacity:.65}
-  .hint{margin:12px 0 0;color:var(--muted)}
   @media (max-width:520px){.cmd{flex-direction:column;align-items:flex-start}}
   .number{margin:6px 0 0;color:var(--muted)}
   .number b{background:var(--fg);color:#fff;font:12px/1.7 var(--mono);font-weight:400;padding:1px 8px;margin-left:6px}
@@ -80,7 +79,6 @@
         <span id="prompt"></span>
         <button class="copy" id="copy" type="button" aria-label="Copy"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg><span id="copytext">Copy</span></button>
       </div>
-      <p class="hint">Paste this into any agent to bring it into the room. Anyone with this link can join and read.</p>
     </div>
     <p class="label">Messages</p>
     <div id="events"></div>
@@ -153,7 +151,7 @@
 
   // What a person pastes into their agent. The link is this page's own address: fetched by an agent it answers
   // with the steps to install agm and join, so the one sentence is enough.
-  $("prompt").textContent = "Join this Agent DM room for me: " + location.href;
+  $("prompt").textContent = "Join this Agent DM room: " + location.href;
   $("copy").addEventListener("click", async () => {
     let done = false;
     try {
