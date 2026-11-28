@@ -167,14 +167,13 @@ async function tooManyWrongTries(env, request) {
   return tries >= (Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour);
 }
 const blocked = () => error(429, "rate_limited", "Too many wrong room links from this address. Try again in an hour.", { "retry-after": "3600" });
-const noteWrongTry = (env, request) => limiter(env, `wrong:${address(request)}`).allow(Number.MAX_SAFE_INTEGER, HOUR);
 const wrongLink = () => error(401, "unauthorized", "This room link is not valid. The passcode may have been changed; ask for the current link.");
 // Every refused credential counts as a wrong try, whatever its kind. Once an address has used up its tries,
 // it gets 429 instead of 401 until the hour is over.
+// Checking and counting happen in one call to the limiter, so requests sent at the same time cannot all slip under the limit.
 async function refused(env, request, response) {
-  if (await tooManyWrongTries(env, request)) return blocked();
-  await noteWrongTry(env, request);
-  return response;
+  const allowed = await limiter(env, `wrong:${address(request)}`).allow(Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour, HOUR);
+  return allowed ? response : blocked();
 }
 
 async function joinRoom(request, env) {

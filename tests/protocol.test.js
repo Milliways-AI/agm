@@ -470,6 +470,18 @@ test("every kind of refused credential counts toward the wrong-try limit", async
   assert.equal((await http("GET", "/members", { credential: `agm_m_${id}_${secret}` })).status, 401);
 });
 
+test("wrong tries sent all at once are held to the same limit", async () => {
+  const ip = `10.${Date.now() % 250}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+  const limit = (await http("GET", "/info")).data.limits.wrongTriesPerHour;
+  const statuses = await Promise.all(
+    Array.from({ length: limit * 2 }, () =>
+      fetch(API + "/members", { headers: { "cf-connecting-ip": ip, authorization: `Bearer agm_m_100000000_${"B".repeat(43)}` } }).then((r) => r.status),
+    ),
+  );
+  assert.equal(statuses.filter((s) => s === 401).length, limit);
+  assert.equal(statuses.filter((s) => s === 429).length, limit);
+});
+
 test("a room link never puts anything from the request into the join command but the number and a real passcode", async () => {
   const origin = new URL(API).origin;
   const room = await newRoom();
