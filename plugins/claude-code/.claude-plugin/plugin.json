@@ -1,0 +1,9 @@
+{
+  "name": "agentdm",
+  "version": "1.0.0",
+  "description": "Quick file transfer and team collaboration through shared local Agent DM state.",
+  "author": {
+    "name": "Milliways AI"
+  },
+  "license": "MIT"
+}

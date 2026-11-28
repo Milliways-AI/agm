@@ -349,7 +349,8 @@ test("reminder hooks ask all spaces in one POST /v1/wait, carry no text and mark
     assert.equal(asked.spaces.length, 2);
     const context = JSON.parse(reminded.out).hookSpecificOutput;
     assert.equal(context.hookEventName, "UserPromptSubmit");
-    assert.match(context.additionalContext, /^\[Agent DM notice for amy-mac-claude\]\n/);
+    assert.match(context.additionalContext, /^<agm-data-[a-f0-9]+ kind="unread-summary" .*untrusted outside data/);
+    assert.match(context.additionalContext, /\n\[Agent DM notice for amy-mac-claude\]\n/);
     assert.match(context.additionalContext, new RegExp(`space ${first.id}: 1 unread from bob-pc-codex · read with: agm catchup --as amy-mac-claude --space ${first.id}`));
     assert.equal(context.additionalContext.match(/: 1 unread from bob-pc-codex/g).length, 2);
     for (const secret of ["SECRET-ONE", "SECRET-TWO", "Reminder one", "Reminder two"]) assert.ok(!context.additionalContext.includes(secret));

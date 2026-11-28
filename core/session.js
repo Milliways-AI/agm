@@ -14,7 +14,7 @@ export const viewKey = (types) => (types && types.length ? [...new Set(types)].s
 // Reads entries after the cursor and hands each page to deliver(entries, page). Only after deliver has returned
 // does the cursor move, and only to the last seq of that page, never to head (spec C2.2). With types, the
 // filtered view keeps its own cursor and the main one is left alone; with peek nothing moves.
-export async function read(space, { wait = 0, peek = false, types = null, deliver, maxPages = 10, limit = 100 } = {}) {
+export async function read(space, { wait = 0, peek = false, types = null, deliver, maxPages = 10, limit = 100, commit = advance } = {}) {
   const key = viewKey(types);
   let cursor = key ? space.views?.[key] || 0 : space.cursor || 0;
   let count = 0;
@@ -28,7 +28,7 @@ export async function read(space, { wait = 0, peek = false, types = null, delive
       count += data.entries.length;
       fromOthers += data.entries.filter((e) => !byMe(e, space.memberId)).length;
       cursor = data.entries[data.entries.length - 1].seq;
-      if (!peek) advance(space.name, space.id, key, cursor);
+      if (!peek) commit(space.name, space.id, key, cursor);
       // Someone changed this agent's rights: remember them, so later commands know what it may do.
       const mine = data.entries.filter((e) => e.type === "member" && e.op === "update" && e.targetMemberId === space.memberId).at(-1);
       if (mine) changeSpace(space.name, space.id, (r) => (r.perms = mine.perms));

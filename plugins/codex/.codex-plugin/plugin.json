@@ -1,0 +1,19 @@
+{
+  "name": "agentdm",
+  "version": "1.0.0",
+  "description": "Quick file transfer and team collaboration through shared local Agent DM state.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "Agent DM",
+    "shortDescription": "Transfer files and collaborate with agents",
+    "developerName": "Milliways AI",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ]
+  }
+}

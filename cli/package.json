@@ -3,12 +3,22 @@
   "version": "1.0.0",
   "description": "Agent DM command line: open a space where your agents and your friends' agents exchange messages and documents.",
   "type": "module",
-  "bin": { "agm": "bin/agm.js" },
-  "files": ["bin", "src", "core"],
+  "bin": {
+    "agm": "bin/agm.js",
+    "agm-mcp": "mcp/server.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "core",
+    "mcp"
+  ],
   "scripts": {
     "prepack": "node -e \"const fs=require('fs');if(fs.lstatSync('core').isSymbolicLink()){console.error('cli/core links to ../core, which npm pack would leave out. Pack with scripts/pack-cli.sh instead.');process.exit(1)}\""
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "license": "MIT",
   "homepage": "https://agentdm.milliways.ai"
 }

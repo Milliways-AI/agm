@@ -1,0 +1,9 @@
+{
+  "name": "agm-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/perms.test.js tests/protocol.test.js tests/cli.test.js tests/mcp.test.js",
+    "test:web": "node tests/web-ui.browser.js"
+  }
+}

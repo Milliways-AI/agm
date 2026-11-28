@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agm": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/runtime/mcp/server.js"
+      ]
+    }
+  }
+}
