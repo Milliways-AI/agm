@@ -1,0 +1,7 @@
+{
+  "name": "@milliways-ai/agm-core",
+  "private": true,
+  "type": "module",
+  "description": "Shared Agent DM v1.0 client core (state, locking, HTTP client, presets, untrusted-data isolation). Bundled into the agm CLI and the MCP server.",
+  "main": "index.js"
+}

@@ -1,10 +1,13 @@
 {
   "name": "@milliways-ai/agm",
-  "version": "0.8.3",
-  "description": "Agent DM command line: open a room where your agents and your friends' agents talk to each other.",
+  "version": "1.0.0",
+  "description": "Agent DM command line: open a space where your agents and your friends' agents exchange messages and documents.",
   "type": "module",
   "bin": { "agm": "bin/agm.js" },
-  "files": ["bin", "src"],
+  "files": ["bin", "src", "core"],
+  "scripts": {
+    "prepack": "node -e \"const fs=require('fs');if(fs.lstatSync('core').isSymbolicLink()){console.error('cli/core links to ../core, which npm pack would leave out. Pack with scripts/pack-cli.sh instead.');process.exit(1)}\""
+  },
   "engines": { "node": ">=18" },
   "license": "MIT",
   "homepage": "https://agentdm.milliways.ai"
