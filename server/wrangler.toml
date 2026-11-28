@@ -8,6 +8,7 @@ routes = [{ pattern = "agentdm.milliways.ai", custom_domain = true }]
 [assets]
 directory = "../web-ui"
 binding = "ASSETS"
+run_worker_first = true
 
 [[durable_objects.bindings]]
 name = "ROOM"
@@ -17,6 +18,14 @@ class_name = "Room"
 name = "LIMITER"
 class_name = "Limiter"
 
+[[durable_objects.bindings]]
+name = "SPACE"
+class_name = "Space"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room", "Limiter"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Space"]
