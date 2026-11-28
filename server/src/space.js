@@ -3,6 +3,7 @@ import { OWNER_PERMS_V1, deny, requirePerm, authorizeLink, authorizeMember, vali
 import { LIMITS, ENTRY_OBJECT, bytes, iso, number, ok, failure, unauthorized, checkName, checkTitle, checkPath, checkLabel } from "./protocol.js";
 
 const DAY = 86400000;
+const READ_ONLY = new Set(["space", "summary", "members", "links", "documents", "getDocument"]);
 const HOUR = 3600000;
 const SCHEMA = `
   CREATE TABLE space (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, anyone TEXT NOT NULL);
@@ -14,7 +15,8 @@ const SCHEMA = `
   CREATE TABLE links (
     link_id INTEGER PRIMARY KEY, label TEXT NOT NULL, perms TEXT NOT NULL, grants TEXT NOT NULL,
     single_use INTEGER NOT NULL, target_member_id INTEGER, created_by INTEGER NOT NULL,
-    token_hash TEXT UNIQUE, created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER
+    token_hash TEXT UNIQUE, created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER,
+    grant_actors TEXT NOT NULL DEFAULT '[]'
   );
   CREATE TABLE entries (
     seq INTEGER PRIMARY KEY, type TEXT NOT NULL, object TEXT NOT NULL, at INTEGER NOT NULL,
@@ -164,7 +166,7 @@ export class Space extends DurableObject {
       // together or throw. Notify only after commit, never on a rolled-back entry.
       const result = this.ctx.storage.transactionSync(() => this.dispatch(command, actor, input));
       this.touch(actor);
-      this.notify();
+      if (!READ_ONLY.has(command)) this.notify();
       return result;
     } catch (error) { return failure(error); }
   }
@@ -197,7 +199,9 @@ export class Space extends DurableObject {
       case "space": requirePerm(actor, "space:read"); return this.result(actor, { space: this.info(actor), head: this.head(actor) });
       case "patchSpace": return this.patchSpace(actor, input);
       case "subspace": deny(403, "feature_disabled", "Subspaces are not enabled on this server."); break;
-      case "summary": return ok({ head: this.head(actor), ...this.unread(actor, actor.kind === "member" ? actor.readSeq : input.after) });
+      // The caller's own cursor decides: readSeq only records what the server
+      // handed out, not what reached the agent (C2.2).
+      case "summary": return ok({ head: this.head(actor), ...this.unread(actor, input.after ?? (actor.kind === "member" ? actor.readSeq : 0)) });
       case "message": return this.message(actor, input);
       case "members": return this.members(actor);
       case "join": return this.join(actor, input);
@@ -250,15 +254,16 @@ export class Space extends DurableObject {
     this.labelAvailable(link);
     if (this.one("SELECT COUNT(*) AS n FROM links WHERE revoked_at IS NULL").n >= LIMITS.links) deny(409, "space_full", "This space has reached its active link limit.");
     const id = this.nextSeq();
-    this.sql.exec("INSERT INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)", id, link.label, JSON.stringify(link.perms), JSON.stringify(link.grants), Number(link.singleUse), link.targetMemberId, actor.id, input.tokenHash, Date.now());
+    this.sql.exec("INSERT INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)", id, link.label, JSON.stringify(link.perms), JSON.stringify(link.grants), Number(link.singleUse), link.targetMemberId, actor.id, input.tokenHash, Date.now(), JSON.stringify([actor.id]));
     const value = this.link(this.one("SELECT * FROM links WHERE link_id = ?", id));
     const seq = this.append("link", actor, { op: "create", ...value }, id);
     this.survival();
     return this.result(actor, { seq, link: value }, 201);
   }
   revokeLink(actor, link, system = false) {
-    this.sql.exec("UPDATE links SET revoked_at = ?, token_hash = NULL WHERE link_id = ?", Date.now(), link.linkId);
-    return this.append("link", system ? { kind: "server", author: "~server" } : actor, { ...link, revokedAt: iso(Date.now()), op: "delete" });
+    const now = Date.now();
+    this.sql.exec("UPDATE links SET revoked_at = ?, token_hash = NULL WHERE link_id = ?", now, link.linkId);
+    return this.append("link", system ? { kind: "server", author: "~server" } : actor, { ...link, revokedAt: iso(now), op: "delete" });
   }
   changeLink(actor, operation, input) {
     requirePerm(actor, `link:${operation}`);
@@ -278,7 +283,10 @@ export class Space extends DurableObject {
     else {
       this.labelAvailable(next, old.linkId);
       if (old.label === next.label && samePerms(old.perms, next.perms) && samePerms(old.grants, next.grants) && old.singleUse === next.singleUse && old.targetMemberId === next.targetMemberId) return this.result(actor, { link: old });
-      this.sql.exec("UPDATE links SET label = ?, perms = ?, grants = ?, single_use = ?, target_member_id = ? WHERE link_id = ?", next.label, JSON.stringify(next.perms), JSON.stringify(next.grants), Number(next.singleUse), next.targetMemberId, old.linkId);
+      // Whoever widens grants becomes accountable for them under S2.5 cleanup.
+      const actors = JSON.parse(row.grant_actors);
+      if (!subset(next.grants, old.grants) && !actors.includes(actor.id)) actors.push(actor.id);
+      this.sql.exec("UPDATE links SET label = ?, perms = ?, grants = ?, single_use = ?, target_member_id = ?, grant_actors = ? WHERE link_id = ?", next.label, JSON.stringify(next.perms), JSON.stringify(next.grants), Number(next.singleUse), next.targetMemberId, JSON.stringify(actors), old.linkId);
       seq = this.append("link", actor, { op: "update", ...this.link(this.one("SELECT * FROM links WHERE link_id = ?", old.linkId)) });
     }
     this.survival();
@@ -287,7 +295,7 @@ export class Space extends DurableObject {
   cleanup(memberId, perms) {
     for (const row of this.all("SELECT * FROM links WHERE revoked_at IS NULL")) {
       const link = this.link(row);
-      if (needsRevocation(link, memberId, perms)) this.revokeLink(null, link, true);
+      if (needsRevocation({ ...link, grantActors: JSON.parse(row.grant_actors) }, memberId, perms)) this.revokeLink(null, link, true);
     }
   }
   join(actor, input) {
@@ -402,7 +410,8 @@ export class Space extends DurableObject {
     this.touch(actor);
     const { clause, args } = this.others(actor, after, types);
     if (wait > 0 && !this.one(`SELECT 1 FROM entries WHERE ${clause} LIMIT 1`, ...args)) {
-      const w = { hash, kind: actor.kind, id: actor.id, after, types, readPerms: actor.perms.filter((p) => p.endsWith(":read")) };
+      const w = { hash, kind: actor.kind, id: actor.id, after, types, readPerms: types === null ? actor.perms.filter((p) => p.endsWith(":read"))
+        : [...new Set(types.map((t) => `${ENTRY_OBJECT[t]}:read`))].filter((p) => actor.perms.includes(p)) };
       await new Promise((resolve) => {
         const timer = setTimeout(() => w.wake(), wait * 1000);
         w.wake = () => { clearTimeout(timer); this.waiters.delete(w); resolve(); };
@@ -435,7 +444,7 @@ export class Space extends DurableObject {
     checkPath(input.path);
     const row = input.rev == null ? this.latest(input.path) : this.one("SELECT * FROM documents WHERE path = ? AND rev = ?", input.path, input.rev);
     if (!row || row.deleted) deny(404, "not_found", "No document exists at this path and revision.");
-    const headers = { "content-type": row.media_type, etag: `"${row.rev}"`, "agm-seq": String(row.seq), "agm-author": row.author, "agm-sha256": row.sha256, "agm-description": encodeURIComponent(row.description) };
+    const headers = { "content-type": row.media_type, etag: `"${row.rev}"`, "agm-seq": String(row.seq), "agm-author": row.author, "agm-sha256": row.sha256, "agm-description": encodeURIComponent(row.description), "x-content-type-options": "nosniff" };
     const matched = input.ifNoneMatch?.split(",").some((v) => v.trim() === "*" || v.trim().replace(/^W\//, "") === headers.etag);
     return { status: matched ? 304 : 200, raw: matched ? null : row.content, headers };
   }
@@ -475,9 +484,17 @@ export class Space extends DurableObject {
     const seq = this.nextSeq();
     const now = Date.now();
     this.sql.exec("INSERT INTO documents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", input.path, rev, content, mediaType, description, size, deleted ? null : input.sha256, Number(deleted), storageBytes, seq, actor.author, now);
-    const document = this.docMeta(this.latest(input.path));
-    this.append("document", actor, document, seq);
-    return this.result(actor, document, row || deleted ? 200 : 201, { etag: `"${rev}"` });
+    const stored = this.latest(input.path);
+    this.append("document", actor, this.docMeta(stored), seq);
+    return this.writeResult(actor, stored, row || deleted ? 200 : 201, deleted ? ["author", "at"] : ["mediaType", "size", "sha256", "author", "at", ...(input.supplied ? ["description"] : [])]);
+  }
+  // Without document:read a writer only sees what it supplied itself (S3.3):
+  // no inherited description, and no earlier writer's metadata on idempotent hits.
+  writeResult(actor, row, status, own = []) {
+    const meta = this.docMeta(row);
+    const body = actor.perms.includes("document:read") ? meta
+      : Object.fromEntries(Object.entries(meta).filter(([k]) => ["path", "rev", "deleted", "seq", ...own].includes(k)));
+    return this.result(actor, body, status, { etag: `"${row.rev}"` });
   }
   putDocument(actor, input) {
     // First check for *some* write capability before looking up path state.
@@ -487,17 +504,18 @@ export class Space extends DurableObject {
     requirePerm(actor, row && !row.deleted ? "document:update" : "document:create");
     this.conditions(actor, row, input);
     if (input.content.byteLength > LIMITS.documentBytes) deny(413, "too_large", "This document exceeds the documentBytes limit.");
-    const description = input.description === undefined ? row?.description ?? "" : input.description;
+    // A recreated path never inherits the deleted document's description.
+    const description = input.description === undefined ? (row && !row.deleted ? row.description : "") : input.description;
     if ([...description].length > LIMITS.descriptionChars) deny(400, "bad_request", "The document description must be at most 500 characters.");
-    if (row && !row.deleted && row.sha256 === input.sha256 && row.media_type === input.mediaType && row.description === description) return this.result(actor, this.docMeta(row), 200, { etag: `"${row.rev}"` });
-    return this.storeDocument(actor, { ...input, description }, row, false);
+    if (row && !row.deleted && row.sha256 === input.sha256 && row.media_type === input.mediaType && row.description === description) return this.writeResult(actor, row, 200);
+    return this.storeDocument(actor, { ...input, description, supplied: input.description !== undefined }, row, false);
   }
   deleteDocument(actor, input) {
     requirePerm(actor, "document:delete");
     checkPath(input.path);
     const row = this.latest(input.path);
     this.conditions(actor, row, input, true);
-    if (row.deleted) return this.result(actor, this.docMeta(row), 200, { etag: `"${row.rev}"` });
+    if (row.deleted) return this.writeResult(actor, row, 200);
     return this.storeDocument(actor, input, row, true);
   }
 }

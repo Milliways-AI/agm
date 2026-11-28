@@ -41,7 +41,7 @@ export function checkLabel(link) {
 }
 export function integer(value, fallback, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (value == null) return fallback;
-  if (value === "" || !Number.isSafeInteger(Number(value)) || Number(value) < min) deny(400, "bad_request", "Use a non-negative whole number for cursors, limits, revisions and wait.");
+  if (!(typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) || !Number.isSafeInteger(Number(value)) || Number(value) < min) deny(400, "bad_request", "Use a non-negative whole number for cursors, limits, revisions and wait.");
   return Math.min(Number(value), max);
 }
 export async function sha256(value) {

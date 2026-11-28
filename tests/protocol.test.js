@@ -823,3 +823,109 @@ test('S2.4: detaching recovery cannot evade authorization against the original t
   assertCode(await s.call('PATCH', `/links/${recovery.link.linkId}`, { credential: editor.token, body: { targetMemberId: null } }), 403, 'forbidden');
   assert.equal((await s.call('PATCH', `/links/${recovery.link.linkId}`, { body: { targetMemberId: null } })).status, 200);
 });
+
+// ---- Stage 4 review regressions -----------------------------------------------------------------------------
+
+test('S2.5 (review P0-1): a member who widens another member\'s link grants owns them; removal or demotion revokes it', async () => {
+  for (const change of ['remove', 'demote']) {
+    const s = await space();
+    const invite = s.links[0];
+    assert.equal(invite.createdBy, s.member.memberId);
+    const bob = await s.join(invite.token, 'bob-pc-codex');
+    const bobId = bob.member.memberId;
+    assert.equal((await s.call('PATCH', `/members/${bobId}`, { body: { perms: OWNER } })).status, 200);
+    const widened = await s.call('PATCH', `/links/${invite.linkId}`, { credential: bob.token, body: { grants: OWNER } });
+    assert.equal(widened.status, 200, widened.text);
+    assert.deepEqual([...widened.data.link.grants].sort(), [...OWNER].sort());
+    assert.equal(widened.data.link.createdBy, s.member.memberId, 'createdBy stays the original creator');
+    const removed = change === 'remove'
+      ? await s.call('DELETE', `/members/${bobId}`)
+      : await s.call('PATCH', `/members/${bobId}`, { body: { perms: MEMBER } });
+    assert.equal(removed.status, 200, removed.text);
+    const links = (await s.call('GET', '/links')).data.links;
+    assert.ok(links.find((l) => l.linkId === invite.linkId).revokedAt, `${change}: the widened invitation is revoked in the same transaction`);
+    const revocation = (await s.entries()).entries.find((e) => e.type === 'link' && e.op === 'delete' && e.linkId === invite.linkId);
+    assert.equal(revocation.actor.kind, 'server');
+    assertCode(await s.call('POST', '/members', { credential: invite.token, body: { name: 'bob-pc-codex-2' } }), 401, 'unauthorized');
+  }
+  // Narrowing someone else's link does not make the narrower accountable for it.
+  const s = await space();
+  const wide = await s.link({ label: 'wide', perms: ['member:create'], grants: OWNER });
+  const bob = await s.grant(OWNER);
+  assert.equal((await s.call('PATCH', `/links/${wide.link.linkId}`, { credential: bob.token, body: { grants: MEMBER } })).status, 200);
+  assert.equal((await s.call('DELETE', `/members/${bob.member.memberId}`)).status, 200);
+  assert.equal((await s.call('GET', '/links')).data.links.find((l) => l.linkId === wide.link.linkId).revokedAt, null);
+});
+
+test('S3.3 / S4.2 (review P1-1): rewriting a path never leaks an earlier description or writer to a writer without document:read', async () => {
+  const s = await space();
+  const secret = 'TOP SECRET MERGER PLAN';
+  const description = { 'agm-description': encodeURIComponent(secret) };
+  assert.equal((await s.put('secret.txt', 'v1', { 'if-none-match': '*', ...description })).status, 201);
+  assert.equal((await s.call('DELETE', '/documents/secret.txt', { headers: { 'if-match': '"1"' } })).status, 200);
+  const creator = await s.link({ label: 'creator', perms: ['document:create'] });
+  const recreated = await s.put('secret.txt', 'v3', { 'if-none-match': '*' }, creator.token);
+  assert.equal(recreated.status, 200, recreated.text);
+  assert.ok(!recreated.text.includes(secret));
+  assert.equal(recreated.data.rev, 3);
+  const meta = await s.call('GET', '/documents/secret.txt');
+  assert.equal(decodeURIComponent(meta.headers.get('agm-description')), '', 'a recreated path starts without a description');
+
+  // update without document:read: neither the inherited description nor the earlier author/time comes back
+  assert.equal((await s.put('plan.md', 'p1', { 'if-none-match': '*', ...description })).status, 201);
+  const writer = await s.link({ label: 'updater', perms: ['document:update', 'document:delete'] });
+  const updated = await s.put('plan.md', 'p2', { 'if-match': '"1"' }, writer.token);
+  assert.equal(updated.status, 200, updated.text);
+  assert.ok(!updated.text.includes(secret));
+  assert.equal(updated.data.description, undefined);
+  assert.equal(updated.data.author, '~updater', 'its own write is reported');
+  // the stored revision still carries the description for readers
+  assert.equal(decodeURIComponent((await s.call('GET', '/documents/plan.md')).headers.get('agm-description')), secret);
+  // idempotent rewrite of an existing version written by someone else
+  assert.equal((await s.put('plan.md', 'p3', { 'if-match': '"2"' })).status, 200);
+  const same = await s.put('plan.md', 'p3', { 'if-match': '"3"', ...description }, writer.token);
+  assert.equal(same.status, 200, same.text);
+  assert.deepEqual(Object.keys(same.data).filter((k) => ['author', 'at', 'description', 'mediaType'].includes(k)), []);
+  // delete, then the idempotent retry of that delete
+  const deleted = await s.call('DELETE', '/documents/plan.md', { credential: writer.token, headers: { 'if-match': '"3"' } });
+  assert.equal(deleted.status, 200, deleted.text);
+  assert.ok(!deleted.text.includes(secret));
+  assert.equal(deleted.data.deleted, true);
+  const again = await s.call('DELETE', '/documents/plan.md', { credential: s.token, headers: { 'if-match': '"3"' } });
+  assert.equal(again.data.description, secret, 'readers still see the full metadata');
+  const retry = await s.call('DELETE', '/documents/plan.md', { credential: writer.token, headers: { 'if-match': '"4"' } });
+  assert.equal(retry.status, 200, retry.text);
+  assert.ok(!retry.text.includes(secret));
+  assert.equal(retry.data.author, undefined);
+  // the document read endpoint is told not to sniff content types
+  assert.equal((await s.call('GET', '/documents/secret.txt')).headers.get('x-content-type-options'), 'nosniff');
+});
+
+test('S3.1 / C2.2 (review P1-3): batch wait counts from the caller\'s after, not the server read position, and skips own posts', async () => {
+  const s = await space();
+  const bob = await s.grant(MEMBER);
+  const sent = await s.say(s.token, 'for bob');
+  // Bob's client fetched the entries (server readSeq moves) but the agent never got them: its cursor stays behind.
+  const fetched = await s.entries(bob.token);
+  assert.ok(fetched.entries.some((e) => e.seq === sent.data.seq));
+  const behind = await http('POST', '/wait', { body: { wait: 0, spaces: [{ space: s.id, credential: bob.token, after: bob.seq }] } });
+  assert.equal(behind.status, 200);
+  assert.deepEqual(behind.data.spaces, [{ space: s.id, head: sent.data.seq, unread: 1, unreadFrom: [s.member.name] }]);
+  // Without after the server read position still applies.
+  const noAfter = await http('POST', '/wait', { body: { wait: 0, spaces: [{ space: s.id, credential: bob.token }] } });
+  assert.deepEqual(noAfter.data.spaces, []);
+  // Only one's own message is newer than after: nothing to report.
+  const own = await s.say(bob.token, 'from bob');
+  const self = await http('POST', '/wait', { body: { wait: 0, spaces: [{ space: s.id, credential: bob.token, after: sent.data.seq }] } });
+  assert.ok(own.data.seq > sent.data.seq);
+  assert.deepEqual(self.data.spaces, []);
+  assert.deepEqual(self.data.failed, []);
+});
+
+test('review P2: cursor and id inputs reject booleans and blanks', async () => {
+  const s = await space();
+  assertCode(await s.call('GET', '/entries?after=%20'), 400, 'bad_request');
+  const batch = await http('POST', '/wait', { body: { wait: 0, spaces: [{ space: s.id, credential: s.token, after: true }] } });
+  assert.equal(batch.data.failed[0].status, 400);
+  assertCode(await s.call('PATCH', '/links/99999999999999999999', { body: { label: 'x' } }), 400, 'bad_request');
+});

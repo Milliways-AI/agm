@@ -8,6 +8,7 @@ import { ApiError } from "./api.js";
 import { advance, changeSpace, getSpace, rememberDoc } from "./state.js";
 import { has } from "./presets.js";
 import { byMe } from "./entries.js";
+import { shellQuote } from "./isolate.js";
 
 export const viewKey = (types) => (types && types.length ? [...new Set(types)].sort().join(",") : null);
 
@@ -35,6 +36,8 @@ export async function read(space, { wait = 0, peek = false, types = null, delive
     }
     if (!data.hasMore) break;
   }
+  // Reading by hand worked, so automatic reminders may ask about this space again.
+  if (space.pollStopped) changeSpace(space.name, space.id, (r) => delete r.pollStopped);
   return { count, fromOthers, cursor, head: last?.head ?? 0, unread: last?.unread ?? 0, hasMore: !!last?.hasMore };
 }
 
@@ -102,7 +105,7 @@ export async function putDoc(space, docName, content, { mediaType = guessType(do
     const where = current ? ` It is now at rev ${current.rev}${current.author ? ` by ${current.author}` : ""}.` : "";
     const base = create ? "agm has not read this path before, but it already exists." : `You last read rev ${known.rev}.`;
     const next = has(space.perms, "document:read")
-      ? ` Read it with: agm get '${docName}' -o <file>, merge your change into what you read, then put again (agm uses the revision you just read).`
+      ? ` Read it with: agm get ${shellQuote(docName)} -o <file>, merge your change into what you read, then put again (agm uses the revision you just read).`
       : " This credential cannot read documents, so it cannot merge safely: stop and ask whoever maintains the document.";
     throw new ConflictError(`Not written: the document changed since you last read it.${where} ${base}${next}`, { status: 412, code: err.code, current, known });
   }
@@ -121,7 +124,7 @@ export async function getDoc(space, docName, { rev } = {}) {
 // Deletes a document, conditioned on the revision this agent last read or wrote. Never guesses one.
 export async function rmDoc(space, docName) {
   const known = getSpace(space.name, space.id)?.docs?.[docName];
-  if (!known || known.deleted) throw new Error(`agm has no revision of '${docName}' that you read or wrote. Read it first with: agm get '${docName}' -o <file>, check it is the one to delete, then agm rm '${docName}'.`);
+  if (!known || known.deleted) throw new Error(`agm has no revision of '${docName}' that you read or wrote. Read it first with: agm get ${shellQuote(docName)} -o <file>, check it is the one to delete, then agm rm ${shellQuote(docName)}.`);
   try {
     const result = await api.deleteDocument(space, docName, known.rev);
     rememberDoc(space.name, space.id, docName, { rev: result.rev, sha256: null, deleted: true });
@@ -133,24 +136,55 @@ export async function rmDoc(space, docName) {
   }
 }
 
+// Answers from POST /v1/wait after which polling a space only hurts: a dead credential (every 401 counts toward the
+// source lockout, spec S3.3/S4.3), or a space or feature the server has switched off (spec C4.2).
+const STOPS = { 401: "the credential no longer works (space closed or expired, or this member was removed)", 451: "the server has made this space unavailable" };
+export function stopReason(failure) {
+  if (STOPS[failure.status]) return STOPS[failure.status];
+  if (failure.status === 403 && failure.error?.code === "feature_disabled") return "the server has disabled this feature";
+  return null;
+}
+
 // Unread summaries for many spaces with one POST /v1/wait per server (wait: 0): counts and senders, no text,
-// nothing marked read (spec C6.1). spaces: space records. Returns [{ space, record, unread, unreadFrom, head }].
+// nothing marked read (spec C6.1). spaces: space records. Returns { found: [{ space, record, unread, unreadFrom,
+// head }], stopped: [{ record, status, code, reason }] }. A space whose answer means "stop asking" is marked
+// pollStopped in local state and skipped from then on; stopped lists it once, so the human hears why. Reading it
+// by hand (agm catchup) or recovering the member clears the mark. One unreachable server never hides the others.
 export async function summaries(spaces) {
   const byApi = new Map();
   for (const record of spaces) {
+    if (record.pollStopped) continue;
     if (!byApi.has(record.api)) byApi.set(record.api, []);
     byApi.get(record.api).push(record);
   }
-  const out = [];
+  const found = [], stopped = [];
+  let reached = !byApi.size, lastError;
   for (const [server, records] of byApi) {
     for (let i = 0; i < records.length; i += 50) {
       const chunk = records.slice(i, i + 50);
-      const data = await api.waitSummary(server, chunk.map((r) => ({ space: r.id, credential: r.token, after: r.cursor || 0 })));
+      let data;
+      try {
+        data = await api.waitSummary(server, chunk.map((r) => ({ space: r.id, credential: r.token, after: r.cursor || 0 })));
+      } catch (err) {
+        lastError = err;
+        continue;
+      }
+      reached = true;
+      const find = (space) => chunk.find((r) => r.id === String(space ?? "").replace(/-/g, ""));
       for (const item of data.spaces || []) {
-        const record = chunk.find((r) => r.id === String(item.space).replace(/-/g, ""));
-        if (record && item.unread > 0) out.push({ ...item, record });
+        const record = find(item.space);
+        if (record && item.unread > 0) found.push({ ...item, record });
+      }
+      for (const failure of data.failed || []) {
+        const record = find(failure.space);
+        const reason = record && stopReason(failure);
+        if (!reason) continue;
+        const mark = { status: failure.status, code: failure.error?.code ?? null, at: new Date().toISOString() };
+        changeSpace(record.name, record.id, (r) => (r.pollStopped = mark));
+        stopped.push({ record, ...mark, reason });
       }
     }
   }
-  return out;
+  if (!reached) throw lastError;
+  return { found, stopped };
 }

@@ -80,7 +80,7 @@ export function authorizeMember(actor, operation, target, perms) {
 }
 export function needsRevocation(link, memberId, newPerms) {
   return link.revokedAt == null && (link.targetMemberId === memberId ||
-    (link.createdBy === memberId && link.grants.some((p) => GOVERNANCE_WRITE.includes(p)) && !subset(link.grants, newPerms)));
+    ((link.grantActors ?? [link.createdBy]).includes(memberId) && link.grants.some((p) => GOVERNANCE_WRITE.includes(p)) && !subset(link.grants, newPerms)));
 }
 export function assertLastOwner(members, links) {
   const active = members.filter((m) => m.status === "active");

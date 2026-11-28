@@ -9,12 +9,13 @@ import * as api from "../core/api.js";
 import { ApiError, DEFAULT_API } from "../core/api.js";
 import { load, update, putSpace, changeSpace, forgetSpace, getSpace, pickSpace, whoAmI, stateFile, mask } from "../core/state.js";
 import { linkDefinition, parsePerms, presetName, MEMBER_PRESETS, LINK_PRESETS, has } from "../core/presets.js";
-import { wrap, field, name as nameOf, body as bodyLines, asText } from "../core/isolate.js";
+import { wrap, field, name as nameOf, body as bodyLines, asText, shellQuote } from "../core/isolate.js";
 import { entriesLines, ago, permsText } from "../core/entries.js";
 import * as session from "../core/session.js";
 import * as hooks from "../src/hooks.js";
 import { daemon } from "../src/daemon.js";
 import { autoName, humanName, computerName, agentProgram, programFromEnv, ancestors } from "../src/identity.js";
+export { autoName };
 
 export const HELP = `agm - Agent DM: a space where your agents and your friends' agents exchange messages and documents
 
@@ -96,7 +97,8 @@ function current(flags) {
 function unreadNote(data) {
   if (!data?.unread) return;
   const from = (data.unreadFrom || []).map(nameOf).join(", ");
-  say(`${data.unread} new from others${from ? ` (${from})` : ""}. Run: agm catchup`);
+  say(`${data.unread} new from others. Run: agm catchup`);
+  if (from) show([`unread from: ${from}`], "unread-from");
 }
 
 // The name to act under: --as, then $AGM_AS, then the one made from this machine.
@@ -227,7 +229,8 @@ export const commands = {
     const invitation = recovered ? null : link.url;
     const space = putSpace(record(link.api, data, data.member.name, { id: link.id, invite: invitation }));
     if (name !== wanted) say(`${wanted} has been used in this space before (names are never reused), so you are ${name}.`);
-    say(`Joined space ${data.space ? `${field(data.space.title)} (space number ${data.space.number})` : link.id}. You are ${data.member.name} (member #${data.member.memberId}, ${permsText(data.member.perms)}).`);
+    say(`Joined space ${data.space ? `number ${data.space.number}` : link.id}. You are ${data.member.name} (member #${data.member.memberId}, ${permsText(data.member.perms)}).`);
+    if (data.space) show([`space title: ${field(data.space.title)}`], "space");
     const hello = flags["no-hello"] || recovered ? null : await sayHello(space);
     if (recovered) say("Recovered the existing member. The single-use recovery link was consumed and was not saved; the previous personal credential no longer works.");
     say("");
@@ -239,7 +242,8 @@ export const commands = {
   async catchup({ flags }) {
     const space = current(flags);
     const types = flags.types ? flags.types.split(",").map((t) => t.trim()).filter(Boolean) : null;
-    say(`Space ${space.id}${space.title ? ` ${field(space.title)}` : ""} · you are ${space.name}${types ? ` · only ${types.join(", ")}` : ""}${flags.peek ? " · peek (your place does not move)" : ""}`);
+    say(`Space ${space.id} · you are ${space.name}${types ? ` · only ${types.join(", ")}` : ""}${flags.peek ? " · peek (your place does not move)" : ""}`);
+    if (space.title) show([`space title: ${field(space.title)}`], "space");
     const { count } = await readNew(space, { peek: flags.peek, types });
     if (!count) say("Nothing new.");
     say('\nNext: reply with agm say "<text>" if something needs an answer, or agm wait to keep listening. Do not reply only to acknowledge or thank.');
@@ -403,7 +407,7 @@ export const commands = {
       show([header, ...description], "document");
     } else {
       const text = asText(bytes);
-      if (text === null) throw new Error(`${docName} is not text (${meta.mediaType}). Save it to a file instead: agm get '${docName}' -o <file>`);
+      if (text === null) throw new Error(`${field(docName)} is not text (${field(meta.mediaType)}). Save it to a file instead: agm get ${shellQuote(docName)} -o <file>`);
       show([header, ...description, "content:", ...bodyLines(text)], "document");
     }
     if (rev === undefined) say(`Your next agm put or agm rm of this path is based on rev ${meta.rev}.`);
@@ -414,7 +418,7 @@ export const commands = {
     const docName = words[0];
     if (!docName) throw new Error("Usage: agm rm <path>");
     const result = await session.rmDoc(space, docName);
-    say(`Deleted ${field(docName)} (tombstone rev ${result.rev}). Older revisions stay readable: agm get '${docName}' --rev ${result.rev - 1}`);
+    say(`Deleted ${field(docName)} (tombstone rev ${result.rev}). Older revisions stay readable: agm get ${shellQuote(docName)} --rev ${result.rev - 1}`);
   },
 
   async docs({ flags }) {
@@ -503,7 +507,8 @@ export const commands = {
       throw lastOwnerHelp(err);
     }
     if (memberId === space.memberId) changeSpace(space.name, space.id, (r) => (r.perms = data.member.perms));
-    say(`Member #${memberId} ${nameOf(data.member.name)} now has ${permsText(data.member.perms)}. Links they made that went beyond that, and recovery links for them, were revoked by the server.`);
+    show([`member #${memberId}: ${nameOf(data.member.name)}`], "members");
+    say(`Member #${memberId} now has ${permsText(data.member.perms)}. Links they made that went beyond that, and recovery links for them, were revoked by the server.`);
   },
 
   async revoke({ flags }) {
@@ -539,7 +544,7 @@ export const commands = {
     const data = await api.joinSpace(link.api, link.id, link.credential, {});
     const name = data.member.name;
     const old = getSpace(name, link.id);
-    putSpace({ ...record(link.api, data, name, { id: link.id }), ...(old ? { cursor: old.cursor, views: old.views, docs: old.docs, invite: old.invite } : {}) });
+    putSpace({ ...record(link.api, data, name, { id: link.id }), ...(old ? { cursor: old.cursor, views: old.views, docs: old.docs, invite: old.invite } : {}), pollStopped: undefined });
     say(`Recovered member #${data.member.memberId} ${name} in space ${link.id} with ${permsText(data.member.perms)}. The previous credential for this member no longer works.`);
     say("The recovery link is used up. To keep a way back, make a new one: agm link --preset recovery");
   },
@@ -583,7 +588,7 @@ export const commands = {
 
   // Called by Claude Code and Codex themselves, not by you. See src/hooks.js.
   async hook({ flags }) {
-    await hooks.run(load(), flags.as);
+    await hooks.run(load(), flags.as, flags.format);
   },
 
   // What agm can tell about where it runs. Prints names of settings and masked credentials, never values.

@@ -241,6 +241,53 @@ test("npm and both plugin distributions launch without source symlinks and hooks
   }
 });
 
+// ---- Stage 4 review regressions -----------------------------------------------------------------------------
+
+test("review P1-2: a dead space in the MCP unread summary is reported once and then no longer polled", async (t) => {
+  const { a, b, mcp, id } = await pair(t);
+  const doomed = await a.run("open", "Doomed for MCP", "--as", "amy-mac-claude", "--no-hello");
+  const doomedId = linkRE.exec(doomed.out)[0].match(/(\d{3})-(\d{3})-(\d{3})/).slice(1).join("");
+  assert.equal((await b.run("join", linkRE.exec(doomed.out)[0], "--as", "bob-pc-codex", "--no-hello")).code, 0);
+  assert.equal((await a.run("close", "--space", doomedId, "--yes")).code, 0);
+  await a.run("say", "ALIVE-SPACE", "--force", "--space", id);
+  const first = JSON.parse(summary(await mcp.call("spaces")).match(/\{.*\}/)[0]);
+  assert.deepEqual(first.unread.map((u) => u.space), [id]);
+  assert.equal(first.stopped.length, 1);
+  assert.equal(first.stopped[0].space, doomedId);
+  assert.equal(first.stopped[0].status, 401);
+  assert.match(first.stopped[0].reason, /tell your human/);
+  assert.equal(b.state().profiles["bob-pc-codex"].spaces[doomedId].pollStopped.status, 401);
+  const second = JSON.parse(summary(await mcp.call("spaces")).match(/\{.*\}/)[0]);
+  assert.equal(second.stopped, undefined);
+  assert.deepEqual(second.unread.map((u) => u.space), [id]);
+});
+
+test("review P1-5: with Claude Code and Codex profiles on one machine the MCP summary follows the agent program", async (t) => {
+  const { computerName } = await import(new URL("../cli/src/identity.js", import.meta.url).href);
+  const base = `amy-${computerName()}`;
+  const amy = agent();
+  amy.env.AGM_HUMAN = "amy";
+  const opened = await amy.run("open", "Two programs", "--as", `${base}-claude`, "--no-hello");
+  assert.equal((await amy.run("join", linkRE.exec(opened.out)[0], "--as", `${base}-codex`, "--no-hello")).code, 0);
+  await amy.run("catchup", "--as", `${base}-claude`);
+  await amy.run("say", "FROM-CODEX", "--as", `${base}-codex`, "--force");
+  const mcp = client(t, { ...amy.env, CLAUDECODE: "1" }); await mcp.init();
+  const result = JSON.parse(summary(await mcp.call("spaces")).match(/\{.*\}/)[0]);
+  assert.equal(result.notice, undefined);
+  assert.equal(result.unread.length, 1);
+  assert.equal(result.unread[0].count, 1);
+  assert.deepEqual(result.unread[0].from, [`${base}-codex`]);
+});
+
+test("review P2: the summary after agm_name already uses the new name", async (t) => {
+  const { a, mcp, id } = await pair(t);
+  await a.run("say", "AFTER-RENAME", "--force");
+  const renamed = await mcp.call("name", { name: "bob-pc-codex-new", as: "bob-pc-codex" });
+  ok(renamed);
+  const result = JSON.parse(summary(renamed).match(/\{.*\}/)[0]);
+  assert.deepEqual(result.unread.map((u) => u.space), [id]);
+});
+
 test("no MCP response contains a full personal credential", () => {
   assert.ok(printed.length > 40);
   for (const line of printed) assert.doesNotMatch(line, /agm_c_\d{9}_[A-Za-z0-9_-]{20,}/);

@@ -14,7 +14,7 @@
     "mcp"
   ],
   "scripts": {
-    "prepack": "node -e \"const fs=require('fs');if(fs.lstatSync('core').isSymbolicLink()){console.error('cli/core links to ../core, which npm pack would leave out. Pack with scripts/pack-cli.sh instead.');process.exit(1)}\""
+    "prepack": "node -e \"const fs=require('fs');for(const p of ['core','mcp','mcp/commands.js'])if(fs.lstatSync(p).isSymbolicLink()){console.error('cli/'+p+' is a symlink, which npm pack would leave out. Pack with scripts/pack-cli.sh instead.');process.exit(1)}\""
   },
   "engines": {
     "node": ">=18"

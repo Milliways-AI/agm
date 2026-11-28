@@ -152,7 +152,7 @@ async function spaceRequest(request, env, url, match) {
     case "GET /documents": return invoke("documents", { prefix: url.searchParams.get("prefix") || "" });
   }
   const item = /^(PATCH|DELETE) \/(members|links)\/([1-9]\d*)$/.exec(route);
-  if (item) return invoke(`${item[1] === "PATCH" ? "patch" : "delete"}${item[2] === "members" ? "Member" : "Link"}`, { ...(item[1] === "PATCH" ? await readJson(request) : {}), id: Number(item[3]) });
+  if (item) return invoke(`${item[1] === "PATCH" ? "patch" : "delete"}${item[2] === "members" ? "Member" : "Link"}`, { ...(item[1] === "PATCH" ? await readJson(request) : {}), id: integer(item[3], null, 1) });
   const document = /^(GET|PUT|DELETE) \/documents\/(.+)$/.exec(route);
   if (document) {
     const input = docInput(request, url, document[2]);
@@ -179,9 +179,10 @@ async function multiWait(request, env) {
       else {
         const credential = parseCredential(item?.credential);
         if (!id || !credential || id !== credential.space) unauthorized();
-        const after = integer(item.after, 0);
+        const after = integer(item.after, null);
         result = await stub(env, id).execute("summary", await sha256(credential.value), { after });
-        if (result.status === 200 && result.body.head > after) spaces.push({ space: id, ...result.body });
+        // Only spaces with entries from others are news; one's own posts are not.
+        if (result.status === 200 && result.body.unread > 0) spaces.push({ space: id, ...result.body });
       }
     } catch (error) { result = failure(error); }
     if (result.status === 401) await limiter(env, request).noteFailure(wrongLimit(env), HOUR);

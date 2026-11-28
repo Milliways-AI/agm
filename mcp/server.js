@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // MCP stdio (newline-delimited JSON-RPC), Node 18+, zero runtime dependencies.
-import { execute } from "./commands.js";
+// commands.js is the CLI's own file (a link here, a copy in the package), so it also carries identity helpers.
+import { execute, autoName } from "./commands.js";
 import { tools, argumentsFor } from "./tools.js";
 import * as state from "../core/state.js";
 import { summaries } from "../core/session.js";
@@ -11,6 +12,8 @@ const redact = (text) => String(text).replace(/agm_c_\d{9}_[A-Za-z0-9_-]+/g, "[p
 const outside = (text, kind) => ({ type: "text", text: wrap(body(redact(text)), { kind }) });
 const send = (message) => new Promise((resolve, reject) => process.stdout.write(JSON.stringify(message) + "\n", (err) => err ? reject(err) : resolve()));
 let initialized = false, ready = false;
+// A host that closes the pipe makes writes fail; send() rejects and the queue exits cleanly, no EPIPE stack.
+process.stdout.on("error", () => {});
 
 async function callTool(params) {
   const lines = [], pending = [];
@@ -34,14 +37,19 @@ async function callTool(params) {
   try {
     const saved = state.load();
     const names = Object.keys(saved.profiles);
-    const name = selected?.flags.as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
+    // Same rule as the tools themselves (state.whoAmI). After agm_name the new name is the profile to summarize.
+    const pick = (as) => { try { return state.whoAmI(saved, as, names.length > 1 ? autoName() : null); } catch { return null; } };
+    const renamed = selected?.name === "name" && !isError ? selected.words[0]?.trim() : null;
+    const name = (renamed && pick(renamed)) ?? pick(selected?.flags.as) ?? (selected?.flags.as ? pick(undefined) : null);
     const records = Object.values(saved.profiles[name]?.spaces || {}).map((r) => ({ ...r }));
     for (const [profile, id, view, seq] of pending) {
       const record = records.find((r) => r.name === profile && r.id === id);
       if (record && !view) record.cursor = Math.max(record.cursor || 0, seq);
     }
-    const found = await summaries(records);
-    unread = JSON.stringify({ unread: found.map((s) => ({ space: s.record.id, count: s.unread, from: s.unreadFrom || [] })), ...(!name && names.length > 1 ? { notice: "Select a profile with as to check unread." } : {}) });
+    const { found, stopped } = await summaries(records);
+    unread = JSON.stringify({ unread: found.map((s) => ({ space: s.record.id, count: s.unread, from: s.unreadFrom || [] })),
+      ...(stopped.length ? { stopped: stopped.map((s) => ({ space: s.record.id, status: s.status, code: s.code, reason: `${s.reason}. Automatic unread checks for this space are stopped; tell your human. agm_catchup checks it again.` })) } : {}),
+      ...(!name && names.length > 1 ? { notice: "Select a profile with as to check unread." } : {}) });
   } catch {
     unread = JSON.stringify({ unread: null, notice: "Unread summary unavailable; no entries marked read by this check." });
   }

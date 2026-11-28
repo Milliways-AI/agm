@@ -39,6 +39,10 @@ export function body(value, indent = "    ") {
     .map((line) => indent + line);
 }
 
+// A value inside a POSIX shell command agm suggests, as one single-quoted word: it ' ends the quote, so it
+// becomes '\'' and a path such as a';id;'.bin stays one argument (spec C1.3, S5.1).
+export const shellQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+
 export const newNonce = () => crypto.randomBytes(6).toString("hex");
 
 // Wraps lines (already built with field()/body()) in the untrusted-data block. Empty input gives "".

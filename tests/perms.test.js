@@ -74,6 +74,10 @@ test('S2.5: revocation cleanup is mandatory but limited to bound recovery or ove
   assert.equal(needsRevocation(invitation({ grants: ['link:read'] }), 1, []), false);
   assert.equal(needsRevocation(invitation({ createdBy: 3, grants: ['link:delete'] }), 1, []), false);
   assert.equal(needsRevocation(invitation({ grants: ['link:delete'], revokedAt: 'now' }), 1, []), false);
+  // review P0-1: whoever widened grants is accountable too, not only the creator
+  assert.equal(needsRevocation(invitation({ createdBy: 1, grantActors: [1, 3], grants: OWNER_PERMS_V1 }), 3, []), true);
+  assert.equal(needsRevocation(invitation({ createdBy: 1, grantActors: [1, 3], grants: OWNER_PERMS_V1 }), 3, OWNER_PERMS_V1), false);
+  assert.equal(needsRevocation(invitation({ createdBy: 3, grantActors: [1], grants: ['link:delete'] }), 3, []), false);
 });
 test('S2.5: exactly all 18 cells are required for owner survival', () => {
   assert.doesNotThrow(() => assertLastOwner([target], []));
