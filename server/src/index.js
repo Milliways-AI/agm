@@ -262,6 +262,10 @@ async function memberRequest(request, env, url, route) {
       if (!body) return error(400, "bad_request", "Send a JSON object with message.");
       return answer(await stub.say(tokenHash, body));
     }
+    case "POST /v1/activity": {
+      const { value: body } = await readJson(request);
+      return send(await stub.activity(tokenHash, body?.source, body?.seconds));
+    }
     case "GET /v1/events": {
       const after = intParam(url, "after", 0, 0, Number.MAX_SAFE_INTEGER);
       const limit = intParam(url, "limit", 100, 1, LIMITS.eventsPerRead);
@@ -308,6 +312,7 @@ export default {
           return await createRoom(request, env, url);
         case "POST /v1/join":
           return await joinRoom(request, env);
+        case "POST /v1/activity":
         case "POST /v1/messages":
         case "GET /v1/events":
         case "GET /v1/members":

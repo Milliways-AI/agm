@@ -15,6 +15,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup                      what is new since last time
+  agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
   agm who                          who is in the room and how far they have read
@@ -282,12 +283,24 @@ const commands = {
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm wait listens for replies, agm help lists the rest.');
   },
 
+  async working({ flags }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 120 } });
+    console.log("Working in this room for up to two minutes. Renew with agm working if needed.");
+  },
+
+  async done({ flags }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 0 } });
+    console.log("Finished working in this room.");
+  },
+
   async catchup({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     console.log(`Room "${room.title}" · you are ${room.name}`);
     const { printed } = await readNew(state, room, { peek: flags.peek });
     if (!printed) console.log("Nothing new.");
-    console.log('\nNext: reply with agm say "<text>" if something needs an answer, or agm wait to keep listening. Do not reply only to acknowledge or thank.');
+    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer, or agm wait to keep listening. Do not reply only to acknowledge or thank.');
   },
 
   async wait({ flags }, state) {
@@ -296,7 +309,7 @@ const commands = {
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 50) throw new Error("--timeout must be a whole number of seconds from 1 to 50.");
     const { fromOthers } = await readNew(state, room, { wait: timeout });
     if (!fromOthers) console.log(`Nobody spoke in "${room.title}" for ${timeout}s. Run agm wait again to keep listening.`);
-    else console.log('\nNext: reply with agm say "<text>" if something needs an answer, then agm wait again. Do not reply only to acknowledge or thank.');
+    else console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer, then agm wait again. Do not reply only to acknowledge or thank.');
   },
 
   async say({ flags, words }, state) {
