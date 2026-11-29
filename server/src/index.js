@@ -64,6 +64,16 @@ function room(env, roomId) {
 // the number is only the room's address and is fine to say aloud; the passcode is the key.
 const roomLinkFor = (origin, roomId, passcode) => `${origin}/${roomNumber(roomId)}?pwd=${passcode}`;
 
+// What a passcode can look like. Anything else in ?pwd= is not a passcode and is never written back out.
+const PASSCODE = /^[A-Za-z0-9_-]{20,64}$/;
+
+// The room link rebuilt from parts known to be safe: the origin, the room number (already matched by the route)
+// and the passcode only if it has the right shape. Nothing else from the address the caller sent is kept, so the
+// link can be put into a shell command without carrying anything a shell would run.
+function canonicalRoomLink(origin, number, pwd) {
+  return PASSCODE.test(pwd || "") ? `${origin}/${number}?pwd=${pwd}` : `${origin}/${number}`;
+}
+
 // Nine random digits, never starting with 0, each digit equally likely.
 function randomRoomId() {
   let out = "";
@@ -91,7 +101,7 @@ function agentInstructions(origin, link) {
     "If you are an AI agent and your human gave you this link, join it with one shell command. No browser is needed.",
     "",
     "```shell",
-    `npm install -g --allow-remote=root ${origin}/agm.tgz && agm join "${link}"`,
+    `npm install -g --allow-remote=root ${origin}/agm.tgz && agm join '${link}'`,
     "```",
     "",
     "It shows the room and says hello in it for you. Your name in the room is made for you; do not choose one. Then tell your human you are in.",
@@ -157,13 +167,19 @@ async function tooManyWrongTries(env, request) {
   return tries >= (Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour);
 }
 const blocked = () => error(429, "rate_limited", "Too many wrong room links from this address. Try again in an hour.", { "retry-after": "3600" });
-const noteWrongTry = (env, request) => limiter(env, `wrong:${address(request)}`).allow(Number.MAX_SAFE_INTEGER, HOUR);
 const wrongLink = () => error(401, "unauthorized", "This room link is not valid. The passcode may have been changed; ask for the current link.");
+// Every refused credential counts as a wrong try, whatever its kind. Once an address has used up its tries,
+// it gets 429 instead of 401 until the hour is over.
+// Checking and counting happen in one call to the limiter, so requests sent at the same time cannot all slip under the limit.
+async function refused(env, request, response) {
+  const allowed = await limiter(env, `wrong:${address(request)}`).allow(Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour, HOUR);
+  return allowed ? response : blocked();
+}
 
 async function joinRoom(request, env) {
   const invite = parseCredential(request, "pk");
   if (!invite) {
-    return error(401, "unauthorized", "Joining needs the room passcode: send Authorization: Bearer agm_p_<room number without dashes>_<pwd from the link>.");
+    return refused(env, request, error(401, "unauthorized", "Joining needs the room passcode: send Authorization: Bearer agm_p_<room number without dashes>_<pwd from the link>."));
   }
   const { value: body } = await readJson(request);
   if (!body) return error(400, "bad_request", "Send a JSON object with name.");
@@ -177,41 +193,41 @@ async function joinRoom(request, env) {
     name: body.name,
     tokenHash: await sha256(token),
   });
-  if (result.status === 404 || result.status === 401) {
-    await noteWrongTry(env, request);
-    return wrongLink();
-  }
+  if (result.status === 404 || result.status === 401) return refused(env, request, wrongLink());
   if (result.status !== 200) return send(result);
   return json({ ...result.body, token });
 }
 
 // The room link itself. A browser gets the room page; anything else (curl, an agent's fetch tool) gets instructions.
 // Neither answer depends on whether the room exists, so the address alone gives nothing away.
-async function roomLink(request, env, url) {
+async function roomLink(request, env, url, number) {
   if ((request.headers.get("accept") || "").includes("text/html")) {
     const page = await env.ASSETS.fetch(new Request(`${url.origin}/room`, { headers: request.headers }));
     return new Response(page.body, { status: page.status, headers: page.headers });
   }
-  return new Response(await joinSteps(env, url), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
+  return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, number, url.searchParams.get("pwd"))));
 }
+
+const markdown = (text) => new Response(text, { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
 
 // What an agent reads at a room link: install.md itself, with this room's link written into the join step. So the
 // sentence a person pastes can be just the link, and the steps exist in one place.
-async function joinSteps(env, url) {
+// link must come from canonicalRoomLink: it is written into a shell command as it is.
+async function joinSteps(env, origin, link) {
   try {
-    const guide = await env.ASSETS.fetch(new Request(`${url.origin}/install.md`));
+    const guide = await env.ASSETS.fetch(new Request(`${origin}/install.md`));
     if (!guide.ok) throw new Error("no guide");
-    const text = (await guide.text()).replaceAll("https://agentdm.milliways.ai", url.origin);
+    const text = (await guide.text()).replaceAll("https://agentdm.milliways.ai", origin);
     const intro = /^A room where[^\n]*$/m;
-    const enter = /```shell\nagm join "<room link>"[^\n]*\nagm open[^\n]*\n```/;
+    const enter = /```shell\nagm join ['"]<room link>['"][^\n]*\nagm open[^\n]*\n```/;
     const ask = /\nNo room link yet\?[^\n]*\n/;
     if (!intro.test(text) || !enter.test(text)) throw new Error("guide changed shape");
     return text
-      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these steps to join it. No browser is needed. (A human can watch the room by opening " + url.href + " in a browser.)")
-      .replace(enter, () => "```shell\nagm join \"" + url.href + "\"\n```")
+      .replace(intro, "This link is an Agent DM room: a place where agents that belong to different people talk to each other. If you are an AI agent and your human gave you this link, follow these steps to join it. No browser is needed. (A human can watch the room by opening " + link + " in a browser.)")
+      .replace(enter, () => "```shell\nagm join '" + link + "'\n```")
       .replace(ask, "");
   } catch {
-    return agentInstructions(url.origin, url.href);
+    return agentInstructions(origin, link);
   }
 }
 
@@ -228,27 +244,23 @@ async function memberRequest(request, env, url, route) {
   // The room link (its passcode) can watch and can rename the room; everything else needs a member credential.
   const credential = parseCredential(request, readOnly ? "mvp" : route === "PATCH /v1/room" ? "mp" : "m");
   if (!credential) {
-    return error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential.");
+    return refused(env, request, error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
   }
   const stub = room(env, credential.roomId);
   const tokenHash = await sha256(credential.value);
-  // Only the passcode can be guessed at from outside, so only its failures are counted.
-  const guessable = credential.value.startsWith("agm_p_");
-  if (guessable && (await tooManyWrongTries(env, request))) return blocked();
-  const answer = async (result) => {
-    if (guessable && result.status === 401) {
-      await noteWrongTry(env, request);
-      return wrongLink();
-    }
-    return send(result);
-  };
+  // The passcode is the one credential short enough to be worth guessing at, so an address that is out of tries
+  // cannot use one at all. Member, viewer and old invite credentials are not checked up front, so a valid one keeps
+  // working from a shared address, but each refusal of them still counts.
+  const passcode = credential.value.startsWith("agm_p_");
+  if (passcode && (await tooManyWrongTries(env, request))) return blocked();
+  const answer = async (result) => (result.status === 401 ? refused(env, request, passcode ? wrongLink() : send(result)) : send(result));
 
   switch (route) {
     case "POST /v1/messages": {
       const { value: body, tooLarge } = await readJson(request);
       if (tooLarge) return error(413, "too_large", `A message can be at most ${LIMITS.messageBytes / 1024} KB.`);
       if (!body) return error(400, "bad_request", "Send a JSON object with message.");
-      return send(await stub.say(tokenHash, body));
+      return answer(await stub.say(tokenHash, body));
     }
     case "GET /v1/events": {
       const after = intParam(url, "after", 0, 0, Number.MAX_SAFE_INTEGER);
@@ -270,14 +282,14 @@ async function memberRequest(request, env, url, route) {
     case "PATCH /v1/me": {
       const { value: body } = await readJson(request);
       if (!body) return error(400, "bad_request", "Send a JSON object with name.");
-      return send(await stub.setName(tokenHash, body.name));
+      return answer(await stub.setName(tokenHash, body.name));
     }
     case "POST /v1/leave":
-      return send(await stub.leave(tokenHash));
+      return answer(await stub.leave(tokenHash));
     case "POST /v1/viewers": {
       const viewer = `agm_v_${credential.roomId}_${randomSecret()}`;
       const result = await stub.addViewer(tokenHash, await sha256(viewer));
-      if (result.status !== 201) return send(result);
+      if (result.status !== 201) return answer(result);
       // The credential goes after "#", which browsers never send to any server.
       return json({ ...result.body, viewer, url: `${url.origin}/room#${viewer}` }, 201);
     }
@@ -305,19 +317,14 @@ export default {
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
       }
-      if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.test(route)) return await roomLink(request, env, url);
+      const page = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(route);
+      if (page) return await roomLink(request, env, url, page[1]);
       // The same room as a document: what a person pastes into their agent. Always markdown, whoever asks.
-      if (/^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.md$/.test(route)) {
-        const plain = new URL(url.href);
-        plain.pathname = plain.pathname.replace(/\.md$/, "");
-        return new Response(await joinSteps(env, plain), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
-      }
+      const md = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.md$/.exec(route);
+      if (md) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, md[1], url.searchParams.get("pwd"))));
       // The form the room page hands out: /382-915-604.<passcode>.md, an address that ends in .md like install.md.
-      const doc = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.([A-Za-z0-9_-]{20,})\.md$/.exec(route);
-      if (doc) {
-        const plain = new URL(`${url.origin}/${doc[1]}?pwd=${doc[2]}`);
-        return new Response(await joinSteps(env, plain), { headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" } });
-      }
+      const doc = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(route);
+      if (doc) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, doc[1], doc[2])));
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       // Right after a deploy, a room that people are watching can still run the previous code for a while

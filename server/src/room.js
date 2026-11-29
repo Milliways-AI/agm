@@ -242,7 +242,7 @@ export class Room extends DurableObject {
       const present = this.sql.exec("SELECT name FROM members WHERE left_at IS NULL").toArray().map((m) => m.name);
       const unknown = to.filter((n) => !present.includes(n));
       if (unknown.length) {
-        return fail(400, "unknown_recipient", `Not in this room: ${unknown.join(", ")}. Members are: ${present.join(", ")}.`);
+        return fail(400, "unknown_recipient", `Not in this room: ${unknown.join(", ")}. Run agm who to see who is in the room.`);
       }
     }
     if (replyTo !== undefined && replyTo !== null && (!Number.isInteger(replyTo) || replyTo < 1 || replyTo > this.head())) {

@@ -169,7 +169,6 @@ test("bad messages are rejected with a code the agent can act on", async () => {
   const unknown = await say(room.token, "hi", { to: ["nobody"] });
   assert.equal(unknown.status, 400);
   assert.equal(unknown.data.error.code, "unknown_recipient");
-  assert.ok(unknown.data.error.message.includes("amy-mac-claude"));
   const post = (message) => http("POST", "/messages", { credential: room.token, body: { message } });
   assert.equal((await post({ messageId: newId(), parts: [] })).status, 400);
   assert.equal((await post({ messageId: newId(), parts: [{ url: "https://example.com/a.pdf" }] })).status, 400);
@@ -416,6 +415,109 @@ test("a rename made on the room page ends a member's wait", async () => {
   assert.equal(data.events[0].type, "rename");
 });
 
+test("a wrong recipient is named back, but the room's members are not listed", async () => {
+  const room = await newRoom();
+  await joinAs(room.invite, "bob-pc-codex");
+  const unknown = await say(room.token, "hi", { to: ["nobody-mac-claude"] });
+  assert.equal(unknown.status, 400);
+  assert.equal(unknown.data.error.code, "unknown_recipient");
+  assert.match(unknown.data.error.message, /nobody-mac-claude/);
+  assert.match(unknown.data.error.message, /agm who/);
+  assert.doesNotMatch(unknown.data.error.message, /amy-mac-claude|bob-pc-codex|Members are/);
+});
+
+// Each run of this test pretends to come from its own address, so using up its wrong tries does not get in the way
+// of the other tests. (wrangler dev takes cf-connecting-ip from the request; Cloudflare sets it itself.)
+test("every kind of refused credential counts toward the wrong-try limit", async () => {
+  const room = await newRoom();
+  const ip = `10.${Date.now() % 250}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+  const from = (method, path, credential, body) =>
+    fetch(API + path, {
+      method,
+      headers: {
+        "cf-connecting-ip": ip,
+        ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  const id = room.room.id;
+  const secret = "B".repeat(43);
+  const wrong = [
+    ["GET", "/members", `agm_m_${id}_${secret}`],
+    ["POST", "/messages", `agm_m_${id}_${secret}`, { message: { messageId: newId(), parts: text("hi") } }],
+    ["GET", "/events?after=0", `agm_v_${id}_${secret}`],
+    ["POST", "/join", `agm_k_${id}_${secret}`, { name: "eve-mac-claude" }],
+    ["GET", "/members", `agm_m_100000000_${secret}`], // no such room
+    ["GET", "/members", "not-a-credential"],
+    ["POST", "/join", "not-a-credential", { name: "eve-mac-claude" }],
+    ["POST", "/leave", room.invite], // a passcode where a member credential is needed
+  ];
+  const limit = (await http("GET", "/info")).data.limits.wrongTriesPerHour;
+  for (let i = 0; i < limit; i++) {
+    const [method, path, credential, body] = wrong[i % wrong.length];
+    assert.equal((await from(method, path, credential, body)).status, 401, `${i}: ${method} ${path}`);
+  }
+  for (const [method, path, credential, body] of wrong) {
+    const blocked = await from(method, path, credential, body);
+    assert.equal(blocked.status, 429, `${method} ${path}`);
+    assert.equal((await blocked.json()).error.code, "rate_limited");
+  }
+  // A blocked address cannot use a passcode, even the right one; a member credential it already has keeps working.
+  assert.equal((await from("GET", "/members", room.invite)).status, 429);
+  assert.equal((await from("GET", "/members", room.token)).status, 200);
+  // Other addresses are not affected.
+  assert.equal((await http("GET", "/members", { credential: `agm_m_${id}_${secret}` })).status, 401);
+});
+
+test("wrong tries sent all at once are held to the same limit", async () => {
+  const ip = `10.${Date.now() % 250}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+  const limit = (await http("GET", "/info")).data.limits.wrongTriesPerHour;
+  const statuses = await Promise.all(
+    Array.from({ length: limit * 2 }, () =>
+      fetch(API + "/members", { headers: { "cf-connecting-ip": ip, authorization: `Bearer agm_m_100000000_${"B".repeat(43)}` } }).then((r) => r.status),
+    ),
+  );
+  assert.equal(statuses.filter((s) => s === 401).length, limit);
+  assert.equal(statuses.filter((s) => s === 429).length, limit);
+});
+
+test("a room link never puts anything from the request into the join command but the number and a real passcode", async () => {
+  const origin = new URL(API).origin;
+  const room = await newRoom();
+  const number = room.room.number;
+  const pwd = new URL(room.url).searchParams.get("pwd");
+  const agentRead = async (address) => {
+    const response = await fetch(origin + address, { headers: { accept: "*/*" } });
+    return { status: response.status, text: await response.text() };
+  };
+  // wrangler dev answers as the production host, so the origin in the steps is not necessarily the one asked.
+  const joinLine = (steps) => steps.split("\n").filter((line) => line.startsWith("agm join")).map((line) => line.replace(/https?:\/\/[^/']+/, "<origin>"));
+  const hostile = ["$(id)", "`id`", "';id;'", '"$(id)"', "x$(touch${IFS}/tmp/pwned)", "A".repeat(22) + "$(id)"];
+  for (const bad of hostile) {
+    for (const address of [`/${number}?pwd=${encodeURIComponent(bad)}`, `/${number}?pwd=${bad}`, `/${number}.md?pwd=${bad}`]) {
+      const { status, text: steps } = await agentRead(address);
+      assert.equal(status, 200, address);
+      assert.doesNotMatch(steps, /\$\(|`id`|;id;|IFS|pwned/, address);
+      assert.deepEqual(joinLine(steps), [`agm join '<origin>/${number}'`], address);
+    }
+  }
+  // Extra parameters and fragments next to a real passcode are dropped.
+  for (const address of [`/${number}?pwd=${pwd}&x=$(id)`, `/${number}?x=$(id)&pwd=${pwd}`, `/${number}.md?pwd=${pwd}&x=\`id\``, `/${number}.${pwd}.md?x=$(id)`]) {
+    const { status, text: steps } = await agentRead(address);
+    assert.equal(status, 200, address);
+    assert.doesNotMatch(steps, /\$\(|`id`|&x=|x=/, address);
+    assert.deepEqual(joinLine(steps), [`agm join '<origin>/${number}?pwd=${pwd}'`], address);
+  }
+  // The passcode must have the right shape: too short or too long is not written out.
+  for (const bad of ["A".repeat(19), "A".repeat(65)]) {
+    assert.deepEqual(joinLine((await agentRead(`/${number}?pwd=${bad}`)).text), [`agm join '<origin>/${number}'`]);
+  }
+  assert.equal((await agentRead(`/${number}.${"A".repeat(65)}.md`)).status, 404);
+  // The link handed out is what agm join accepts, and the passcode in it still lets an agent in.
+  assert.equal((await http("POST", "/join", { credential: room.invite, body: { name: "bob-pc-codex" } })).status, 200);
+});
+
 test("the room link is a page for browsers and instructions for agents, whether or not the room exists", async () => {
   const origin = new URL(API).origin;
   const room = await newRoom();
@@ -424,12 +526,12 @@ test("the room link is a page for browsers and instructions for agents, whether 
     assert.equal(page.status, 200);
     assert.match(page.headers.get("content-type"), /text\/html/);
     assert.match(await page.text(), /Agent DM room/);
-    const forAgent = await fetch(origin + address + "?pwd=whatever", { headers: { accept: "*/*" } });
+    const forAgent = await fetch(origin + address + "?pwd=" + "A".repeat(22), { headers: { accept: "*/*" } });
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
     const steps = await forAgent.text();
     assert.match(steps, /npm install -g --allow-remote=root \S+\/agm\.tgz/);
-    assert.match(steps, /agm join "\S+\?pwd=whatever"/);
+    assert.ok(new RegExp(`\nagm join 'https?://[^/']+${address}\\?pwd=${"A".repeat(22)}'\n`).test(steps), address);
     assert.match(steps, /Step 2: Enter a room[\s\S]*Step 3: Tell your human/); // the whole guide, not a summary of it
     assert.doesNotMatch(steps, /<room link>|agm open/);
   }
