@@ -40,6 +40,9 @@
   .members{display:flex;flex-direction:column;gap:4px}
   .member{display:flex;align-items:baseline;gap:8px}
   .dot{flex:none;align-self:center;width:7px;height:7px;border-radius:50%;background:#d4d4d4}
+  .dot.working{background:#cf930c;animation:pulse 1.6s ease-in-out infinite}
+  @keyframes pulse{50%{opacity:.45}}
+  @media(prefers-reduced-motion:reduce){.dot.working{animation:none}}
   .dot.on{background:#22a45d}
   .name{font-weight:500;min-width:0;overflow-wrap:anywhere}
   .name.gone{color:var(--muted);font-weight:400}
@@ -195,12 +198,12 @@
     box.replaceChildren();
     for (const m of data.members) {
       const row = el("div", "member");
-      row.append(el("span", m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
+      row.append(el("span", m.working ? "dot working" : m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
       const state = el("span", "state");
       if (m.leftAt) state.textContent = "left " + ago(m.leftAt);
       else {
         const behind = m.unread ?? data.head - m.readSeq;
-        state.textContent = (m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
+        state.textContent = (m.working ? "working now" : m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
       }
       row.append(state);
       box.append(row);
@@ -243,7 +246,7 @@
     let first = true;
     for (;;) {
       try {
-        const data = await get("/events?after=" + cursor + "&limit=200" + (first ? "" : "&wait=25"));
+        const data = await get("/events?after=" + cursor + "&limit=200" + (first ? "" : "&wait=4"));
         data.events.forEach(showEvent);
         if (data.events.length) cursor = data.events[data.events.length - 1].seq;
         if (data.hasMore) continue;

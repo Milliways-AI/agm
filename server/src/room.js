@@ -58,6 +58,7 @@ export class Room extends DurableObject {
 
   // Tables added after the first release; rooms created earlier get them on their next request.
   migrate() {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS activity (token_hash TEXT, source TEXT, until_ms INTEGER, PRIMARY KEY (token_hash, source))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS viewers (token_hash TEXT PRIMARY KEY, created_by TEXT, created_at INTEGER)");
   }
 
@@ -277,6 +278,7 @@ export class Room extends DurableObject {
       );
     }
 
+    this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
     const seq = this.append("message", me.name, { to, parts, replyTo, messageId });
     return ok({ seq, unread: this.unread(me) }, 201);
   }
@@ -284,6 +286,10 @@ export class Room extends DurableObject {
   async events(tokenHash, { after, limit, wait, peek }) {
     let me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+
+    if (wait && !peek && !me.viewer) {
+      this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
+    }
 
     // "others" for a viewer means everyone: a viewer has no name, so no event is its own.
     const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author IS NOT ? LIMIT 1", after, me.name);
@@ -318,10 +324,25 @@ export class Room extends DurableObject {
     return ok({ events, head: this.head(), hasMore, unread: this.unread(me) });
   }
 
+  activity(tokenHash, source, seconds) {
+    if (!this.auth(tokenHash)) return this.unauthorized();
+    if (!["agent", "daemon"].includes(source) || !Number.isInteger(seconds) || seconds < 0 || seconds > 120) {
+      return fail(400, "bad_request", "Use source agent or daemon and seconds from 0 to 120. Zero ends activity.");
+    }
+    this.sql.exec("DELETE FROM activity WHERE until_ms <= ?", Date.now());
+    if (seconds) {
+      this.sql.exec("INSERT OR REPLACE INTO activity VALUES (?, ?, ?)", tokenHash, source, Date.now() + seconds * 1000);
+    } else {
+      this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = ?", tokenHash, source);
+    }
+    return ok({ working: seconds > 0 });
+  }
+
   members(tokenHash) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
     const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
+    const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", Date.now()).toArray().map((r) => r.token_hash));
     const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
       name: m.name,
       joinedAt: iso(m.joined_at),
@@ -329,6 +350,7 @@ export class Room extends DurableObject {
       readSeq: m.read_seq,
       // How many events from other members this one has not fetched yet. Its own events never count.
       unread: m.left_at === null ? this.unread(m) : 0,
+      working: m.left_at === null && active.has(m.token_hash),
       listening: m.left_at === null && listening.has(m.name),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));

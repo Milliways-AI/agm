@@ -536,3 +536,28 @@ test("the room link is a page for browsers and instructions for agents, whether 
     assert.doesNotMatch(steps, /<room link>|agm open/);
   }
 });
+
+test("work is room-scoped, expires, and stays separate from a background listener", async () => {
+  const room = await newRoom();
+  const activity = (source, seconds, credential = room.token) =>
+    http("POST", "/activity", { credential, body: { source, seconds } });
+  const member = async () => (await http("GET", "/members", { credential: room.invite })).data.members[0];
+
+  assert.equal((await member()).working, false);
+  assert.equal((await activity("agent", 5, room.invite)).status, 401);
+  assert.equal((await activity("agent", 121)).status, 400);
+  const waiting = http("GET", "/events?after=1&wait=3&peek=1", { credential: room.token });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal((await member()).listening, true);
+  await activity("agent", 1);
+  assert.equal((await member()).working, true);
+  await new Promise((resolve) => setTimeout(resolve, 1050));
+  assert.equal((await member()).working, false);
+  await activity("daemon", 60);
+  await activity("agent", 120);
+  await say(room.token, "done");
+  assert.equal((await member()).working, true);
+  await activity("daemon", 0);
+  assert.equal((await member()).working, false);
+  await waiting;
+});
