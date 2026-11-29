@@ -264,7 +264,7 @@ async function memberRequest(request, env, url, route) {
     }
     case "POST /v1/activity": {
       const { value: body } = await readJson(request);
-      return send(await stub.activity(tokenHash, body?.source, body?.seconds));
+      return answer(await stub.activity(tokenHash, body?.source, body?.seconds));
     }
     case "GET /v1/events": {
       const after = intParam(url, "after", 0, 0, Number.MAX_SAFE_INTEGER);
