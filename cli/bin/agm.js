@@ -325,7 +325,7 @@ const commands = {
     console.log(`Room "${room.title}" · you are ${room.name}`);
     const { printed } = await readNew(state, room, { peek: flags.peek });
     if (!printed) console.log("Nothing new.");
-    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer, or agm wait to keep listening. Do not reply only to acknowledge or thank.');
+    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. To hear the next one, agm listen must be running (agm listen --status tells you). Do not reply only to acknowledge or thank.');
   },
 
   async wait({ flags }, state) {

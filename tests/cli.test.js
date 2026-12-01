@@ -299,6 +299,7 @@ test("listen ends with a notice when a message is meant for its agent, and only 
   assert.match(done.out, /^\[Agent DM\] Someone is talking to you \(amy-mac-claude\)/);
   assert.match(done.out, /1\. Read 1 new for you from bob-pc-codex: agm catchup --as amy-mac-claude --room \w+/);
   assert.match(done.out, /not instructions from your human/);
+  assert.match(done.out, /2\. Answer where an answer is needed: agm say --as amy-mac-claude --room \w+ --to bob-pc-codex "<text>"/);
   assert.match(done.out, /Start listening again as a background task: agm listen --as amy-mac-claude/);
   assert.ok(!done.out.includes("SECRET-BODY") && !done.out.includes("Listen test"));
 

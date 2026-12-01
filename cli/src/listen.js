@@ -165,14 +165,18 @@ async function watchRoom(room, { all, told, round }) {
 
 export function notice(name, hits, { again }) {
   const steps = [];
+  let onlySender;
   for (const { room, events } of hits) {
     // Names and room ids come from the server the room link pointed at. Anything that is not a plain name is
     // left out, so a server cannot write sentences into this notice.
     const senders = [...new Set(events.map((e) => e.author))].filter((author) => NAME_RE.test(String(author))).slice(0, 5);
     const from = senders.length ? ` from ${senders.join(", ")}` : "";
+    if (hits.length === 1 && senders.length === 1) onlySender = senders[0];
     steps.push(ROOM_RE.test(String(room.id)) ? `Read ${events.length} new for you${from}: agm catchup --as ${name} --room ${room.id}` : `Read ${events.length} new for you${from}: agm rooms, then agm catchup --as ${name} --room <room>`);
   }
-  steps.push(`Answer where an answer is needed: agm say --as ${name} --room <room> --to <sender> "<text>"`);
+  // With one room and one sender the answer command is complete but for the text.
+  const where = hits.length === 1 && ROOM_RE.test(String(hits[0].room.id)) ? hits[0].room.id : "<room>";
+  steps.push(`Answer where an answer is needed: agm say --as ${name} --room ${where} --to ${onlySender || "<sender>"} "<text>"`);
   steps.push("Tell your human in a line or two what came in and what you answered.");
   if (again) steps.push(`Start listening again as a background task: agm listen --as ${name}`);
   return [
