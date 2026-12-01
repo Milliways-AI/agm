@@ -381,5 +381,80 @@ test("inside Codex, listen leaves a program running that puts the notice into th
     assert.match((await inCodex.run("listen", "--stop")).out, /Stopped listening for bob-pc-codex/);
   }
   await pause(300);
-  assert.match((await inCodex.run("listen", "--status")).out, /No listener is left running/);
+  assert.match((await inCodex.run("listen", "--status")).out, /No listener is running/);
+});
+
+test("one listener per agent: a second start says so, a room joined meanwhile is heard, and --stop ends it", async () => {
+  const amy = agent();
+  const bob = agent();
+  const first = await amy.run("open", "Room one", "--as", "amy-mac-claude", "--no-hello");
+  const second = await bob.run("open", "Room two", "--as", "bob-pc-codex", "--no-hello");
+  const cat = agent();
+  await cat.run("join", LINK.exec(first.out)[0], "--as", "cat-pc-claude", "--no-hello"); // three in room one later
+  await amy.run("catchup");
+
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1200);
+  const twice = await amy.run("listen", "--every", "1");
+  assert.match(twice.out, /Already listening for amy-mac-claude/);
+  assert.match((await amy.run("listen", "--status")).out, /Listening for amy-mac-claude \(process \d+\)/);
+
+  // Amy joins a second room while listening; a message there reaches the listener that was already running.
+  await amy.run("join", LINK.exec(second.out)[0], "--as", "amy-mac-claude", "--no-hello");
+  await pause(6500);
+  await bob.run("catchup");
+  await bob.run("say", "hello in room two", "--to", "amy-mac-claude");
+  const heard = await listening;
+  assert.match(heard.out, /1\. Read 1 new for you from bob-pc-codex/);
+
+  // --stop ends a listener that runs as a background task.
+  let ended = false;
+  const again = amy.run("listen", "--every", "1").then((result) => ((ended = true), result));
+  await pause(1200);
+  assert.match((await amy.run("listen", "--stop")).out, /Stopped listening for amy-mac-claude/);
+  await pause(500);
+  assert.equal(ended, true);
+  assert.equal((await again).out, "");
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+});
+
+test("stop never ends a process that is not a listener", async () => {
+  const amy = agent();
+  await amy.run("open", "Stale", "--as", "amy-mac-claude", "--no-hello");
+  // A pid file left behind whose process id now belongs to something else: this test's own process.
+  writeFileSync(path.join(amy.home, "listen-amy-mac-claude.pid"), JSON.stringify({ pid: process.pid, started: "Thu Jan  1 00:00:00 1970" }));
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+  assert.match((await amy.run("listen", "--stop")).out, /Nothing was listening/);
+});
+
+test("words that are options of listen stay in a message", async () => {
+  const amy = agent();
+  await amy.run("open", "Words", "--as", "amy-mac-claude", "--no-hello");
+  await amy.run("say", "fix the --thread flag and --status please");
+  assert.match((await amy.run("catchup", "--peek")).out, /fix the --thread flag and --status please/);
+});
+
+test("a wake that could not be put into the Codex session is tried again", async () => {
+  const bob = agent();
+  const calls = path.join(bob.home, "codex-calls.txt");
+  const fake = path.join(bob.home, "fake-codex");
+  // Fails the first time it is called, works after that.
+  writeFileSync(fake, `#!/bin/sh\nprintf 'CALL\\n' >> "${calls}"\n[ "$(grep -c CALL "${calls}")" -gt 1 ]\n`, { mode: 0o755 });
+  const inCodex = agent(bob.home, { CODEX_THREAD_ID: "thread-9", CODEX_TOOL_CALL_ID: "x", AGM_CODEX_BIN: fake });
+  const amy = agent();
+  const opened = await amy.run("open", "Retry", "--as", "amy-mac-claude", "--no-hello");
+  await inCodex.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await inCodex.run("catchup");
+  await inCodex.run("listen", "--every", "1");
+  try {
+    await pause(1500);
+    await amy.run("say", "are you there?", "--to", "bob-pc-codex", "--force");
+    await pause(10000);
+    assert.equal(readFileSync(calls, "utf8").split("CALL").length - 1, 2);
+    const log = readFileSync(path.join(bob.home, "listen-bob-pc-codex.log"), "utf8");
+    assert.match(log, /Could not wake the session/);
+    assert.match(log, /Woke the session for 1 room/);
+  } finally {
+    await inCodex.run("listen", "--stop");
+  }
 });

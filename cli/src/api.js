@@ -13,7 +13,7 @@ export class ApiError extends Error {
 // The newest agm the server knows of, as it said on its last answer.
 export let latestSeen = null;
 
-export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30 } = {}) {
+export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30, signal } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + path);
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value));
 
@@ -26,7 +26,8 @@ export async function call(api, method, path, { credential, body, query, timeout
         ...(body ? { "content-type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutSeconds * 1000),
+      // signal lets a caller call the request off early (a listener that has its answer from another room).
+      signal: signal && AbortSignal.any ? AbortSignal.any([AbortSignal.timeout(timeoutSeconds * 1000), signal]) : AbortSignal.timeout(timeoutSeconds * 1000),
     });
   } catch (err) {
     throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again. If this machine needs a proxy, set HTTPS_PROXY and use Node 22.21 or newer.`);

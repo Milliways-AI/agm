@@ -52,11 +52,16 @@ function restartBehindProxy() {
   process.exit(child.status ?? 1);
 }
 
-function parseArgs(argv) {
+function parseArgs(argv, command) {
   const flags = {};
   const words = [];
-  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour", "thread", "watch-pid"]);
-  const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello", "stop", "resident", "status"]);
+  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour"]);
+  const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
+  // Options of one command only, so that the same words inside a message stay part of the message.
+  if (command === "listen") {
+    for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
+    for (const name of ["stop", "resident", "status"]) switches.add(name);
+  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const [name, inline] = arg.startsWith("--") ? arg.slice(2).split(/=(.*)/s) : [];
@@ -113,7 +118,9 @@ function codexPid() {
     const ps = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
     const found = ps.status === 0 && /^\s*(\d+)\s+(.*)$/.exec(ps.stdout.trim());
     if (!found) return null;
-    if (found[2].toLowerCase().includes("codex")) return pid;
+    // The program itself, not its helpers (codex-linux-sandbox and the like end long before the session does).
+    // On a Mac the name comes with its folder; only the last part counts.
+    if (found[2].trim().split("/").pop().toLowerCase() === "codex") return pid;
     pid = Number(found[1]);
   }
   return null;
@@ -414,6 +421,8 @@ const commands = {
       save(state);
     }
     console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
+    // A listener started under the old name would wake for the wrong agent.
+    if (now !== old && listening.stop(old)) console.log(`Listening under the old name was stopped. Start it again: agm listen --as ${now}`);
   },
 
   async leave({ flags }, state) {
@@ -474,8 +483,9 @@ const commands = {
       return console.log(listening.stop(name) ? `Stopped listening for ${name}.` : `Nothing was listening for ${name}.`);
     }
     if (flags.status) {
-      const found = listening.resident(name);
-      return console.log(found ? `Listening for ${name} (waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `No listener is left running for ${name}.`);
+      const found = listening.running(name);
+      if (!found) return console.log(`No listener is running for ${name}.`);
+      return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.resident) {
@@ -588,12 +598,12 @@ async function main() {
     // Never let a reminder break a session: whatever goes wrong, stay silent and succeed.
     try {
       restartBehindProxy();
-      await command(parseArgs(rest), load());
+      await command(parseArgs(rest, name), load());
     } catch {}
     return;
   }
   restartBehindProxy();
-  await command(parseArgs(rest), load());
+  await command(parseArgs(rest, name), load());
 }
 
 main().catch((err) => {
