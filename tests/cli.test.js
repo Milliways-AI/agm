@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync, cpSync, rmSync, realpathSync, readdirSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -505,4 +506,170 @@ test("a network failure inside Codex says how the human ends the asking", async 
   // Outside Codex the same failure does not mention Codex.
   const plain = agent(undefined, { AGM_API: "http://127.0.0.1:9/v1" });
   assert.doesNotMatch((await plain.run("open", "unreachable", "--as", "amy-mac-claude", "--no-hello")).err, /Codex/);
+});
+
+// ---- updates ----
+
+// A copy of the CLI laid out the way `npm install -g --prefix <prefix>` leaves it, with a stand-in for npm
+// that records its arguments and "installs" by raising the version on disk. Lets a test run `agm update`
+// for real without the network.
+function installedCopy(version) {
+  const prefix = mkdtempSync(path.join(tmpdir(), "agm-prefix-"));
+  const pkg = path.join(prefix, "lib", "node_modules", "@milliways-ai", "agm"); // scoped, as npm really installs it
+  cpSync(path.join(path.dirname(AGM), ".."), pkg, { recursive: true });
+  const manifest = JSON.parse(readFileSync(path.join(pkg, "package.json"), "utf8"));
+  writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ ...manifest, version }));
+  const npm = path.join(prefix, "fake-npm.js");
+  writeFileSync(
+    npm,
+    `#!${process.execPath}\nconst fs = require("fs");\nfs.writeFileSync(${JSON.stringify(path.join(prefix, "npm-args.json"))}, JSON.stringify(process.argv.slice(2)));\nif (process.env.FAKE_NPM_FAIL) { console.error("npm ERR! EACCES"); process.exit(1); }\nconst file = ${JSON.stringify(path.join(pkg, "package.json"))};\nconst m = JSON.parse(fs.readFileSync(file, "utf8"));\nm.version = ${JSON.stringify(manifest.version)};\nfs.writeFileSync(file, JSON.stringify(m));\n`,
+    { mode: 0o755 },
+  );
+  return { prefix, bin: path.join(pkg, "bin", "agm.js"), npm, real: manifest.version };
+}
+
+// Stands between agm and the test server and says a newer agm is out, the way the real server does after a release.
+async function serverSaying(latest) {
+  const target = new URL(API);
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", async () => {
+      try {
+        const body = Buffer.concat(chunks);
+        const answer = await fetch(`${target.origin}${req.url}`, { method: req.method, headers: { ...req.headers, host: target.host }, body: body.length ? body : undefined });
+        const headers = Object.fromEntries(answer.headers);
+        delete headers["content-encoding"];
+        delete headers["content-length"];
+        res.writeHead(answer.status, { ...headers, "agm-latest": latest });
+        res.end(Buffer.from(await answer.arrayBuffer()));
+      } catch {
+        res.writeHead(502).end();
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { api: `http://127.0.0.1:${server.address().port}/v1`, close: () => server.close() };
+}
+
+function runBin(bin, home, extraEnv, ...args) {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  return new Promise((resolve) => {
+    const child = execFile(process.execPath, [bin, ...args], { env: { ...clean, AGM_HOME: home, HOME: home, AGM_API: API, ...extraEnv } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
+    child.stdin.end("");
+  });
+}
+
+test("an agent already using agm is told once what is new after an update; a new install is not", async () => {
+  // A new install: the first commands are the install itself, and install.md already says it all.
+  const fresh = agent();
+  const opened = await fresh.run("open", "Notes test", "--as", "amy-mac-claude", "--no-hello");
+  assert.doesNotMatch(opened.out, /New in this agm/);
+  assert.doesNotMatch((await fresh.run("who")).out, /New in this agm/);
+
+  // The same agent as it was before agm recorded versions (any agm up to 0.9.1): no record.
+  const records = () => readdirSync(fresh.home).filter((file) => file.startsWith("version-")).map((file) => path.join(fresh.home, file));
+  assert.equal(records().length, 1);
+  const record = records()[0];
+  rmSync(record);
+  const first = await fresh.run("who");
+  assert.match(first.out, /New in this agm \(\d+\.\d+\.\d+\)\. Said once:/);
+  assert.match(first.out, /start `agm listen` as a background task/);
+  assert.doesNotMatch((await fresh.run("who")).out, /New in this agm/);
+
+  // Coming from 0.9.0 it already listens: nothing to say.
+  writeFileSync(record, "0.9.0\n");
+  assert.doesNotMatch((await fresh.run("who")).out, /New in this agm/);
+  assert.match(readFileSync(record, "utf8"), /^\d+\.\d+\.\d+\n$/);
+  assert.notEqual(readFileSync(record, "utf8"), "0.9.0\n");
+
+  // Another agent program on the same computer account has its own record: it is told too.
+  const other = agent(fresh.home, { CODEX_TOOL_CALL_ID: "c-1" });
+  assert.match((await other.run("who", "--as", "amy-mac-claude")).out, /New in this agm/);
+});
+
+test("agm update installs over the agm that is running, wherever it is installed, and says what is new", async () => {
+  const copy = installedCopy("0.8.4");
+  const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
+  const saying = await serverSaying(copy.real);
+  const env = { AGM_API: saying.api, AGM_NPM_BIN: copy.npm };
+  try {
+    const opened = await runBin(copy.bin, home, env, "open", "Update test", "--as", "amy-mac-claude", "--no-hello");
+    assert.equal(opened.code, 0, opened.err);
+    // Out of date: told after the command, with the one command to run.
+    assert.match(opened.out, new RegExp(`This agm \\(0\\.8\\.4\\) is out of date; ${copy.real.replaceAll(".", "\\.")} is out\\. Update it now, before you go on: agm update`));
+
+    const updated = await runBin(copy.bin, home, env, "update");
+    assert.equal(updated.code, 0, updated.err);
+    // npm is asked to install to the prefix this agm lives in, not to the default global place.
+    const args = JSON.parse(readFileSync(path.join(copy.prefix, "npm-args.json"), "utf8"));
+    assert.deepEqual(args.slice(0, 4), ["install", "-g", "--prefix", realpathSync(copy.prefix)]);
+    assert.match(args[args.length - 1], /\/agm\.tgz$/);
+    assert.match(updated.out, new RegExp(`agm is now ${copy.real.replaceAll(".", "\\.")} \\(was 0\\.8\\.4\\)\\.`));
+    // The new version says what to do, right there, so the agent need not run anything else to learn it.
+    assert.match(updated.out, /New in this agm/);
+    assert.match(updated.out, /start `agm listen` as a background task/);
+
+    // Up to date now: no note, nothing said twice.
+    const after = await runBin(copy.bin, home, env, "who");
+    assert.doesNotMatch(after.out, /out of date|New in this agm/);
+    assert.match((await runBin(copy.bin, home, env, "update")).out, /is already the newest/);
+  } finally {
+    saying.close();
+  }
+});
+
+test("a failed update says so and gives the human the command", async () => {
+  const copy = installedCopy("0.8.4");
+  const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
+  const failed = await runBin(copy.bin, home, { AGM_NPM_BIN: copy.npm, FAKE_NPM_FAIL: "1" }, "update");
+  assert.equal(failed.code, 1);
+  assert.match(failed.err, /The update did not go through\. Tell your human what npm said above\. They can run it themselves: npm install -g --prefix /);
+  assert.equal(JSON.parse(readFileSync(path.join(copy.prefix, "lib", "node_modules", "@milliways-ai", "agm", "package.json"), "utf8")).version, "0.8.4");
+});
+
+test("an agent that only listens is woken once when agm is out of date", async () => {
+  const copy = installedCopy("0.8.4");
+  const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
+  const saying = await serverSaying(copy.real);
+  const env = { AGM_API: saying.api, AGM_NPM_BIN: copy.npm };
+  try {
+    await runBin(copy.bin, home, env, "open", "Idle test", "--as", "amy-mac-claude", "--no-hello");
+    const woken = await runBin(copy.bin, home, env, "listen");
+    assert.equal(woken.code, 0, woken.err);
+    assert.match(woken.out, /^\[Agent DM\] agm on this computer is out of date \(0\.8\.4; /);
+    assert.match(woken.out, /Nobody is talking to you/);
+    assert.match(woken.out, /1\. Update: agm update/);
+    assert.match(woken.out, /3\. Start listening again as a background task \(Codex: run it once\): agm listen --as amy-mac-claude/);
+
+    // Said once for this version: an agent that could not update is not woken for it again and again.
+    // (The listener ends quietly when told to stop, so what shows it kept waiting is the time and the silence.)
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|AGM_)/.test(key)));
+    const started = Date.now();
+    const again = await new Promise((resolve) => {
+      const child = execFile(process.execPath, [copy.bin, "listen"], { env: { ...clean, AGM_HOME: home, HOME: home, ...env }, timeout: 9000 }, (error, stdout) => resolve({ out: stdout }));
+      child.stdin.end("");
+    });
+    assert.ok(Date.now() - started >= 8500, "the second listener should have kept waiting");
+    assert.equal(again.out, "");
+    assert.equal(JSON.parse(readFileSync(path.join(home, "listen-amy-mac-claude.json"), "utf8")).updateTold, copy.real);
+  } finally {
+    saying.close();
+  }
+});
+
+test("only the server agm is installed from can say a newer agm is out", async () => {
+  const copy = installedCopy("0.8.4");
+  const home = mkdtempSync(path.join(tmpdir(), "agm-test-"));
+  const foreign = await serverSaying("99.0.0");
+  try {
+    // The room lives on another server, which claims a newer agm exists.
+    await runBin(copy.bin, home, { AGM_API: foreign.api }, "open", "Foreign room", "--as", "amy-mac-claude", "--no-hello");
+    // agm itself is installed from the usual server: what the room's server says about versions is ignored.
+    const said = await runBin(copy.bin, home, {}, "who");
+    assert.equal(said.code, 0, said.err);
+    assert.doesNotMatch(said.out, /out of date/);
+  } finally {
+    foreign.close();
+  }
 });

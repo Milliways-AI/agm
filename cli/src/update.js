@@ -1,0 +1,96 @@
+// Keeping an installed agm current.
+//
+// agm never replaces itself unseen: a program that can swap its own code on other people's computers is a way
+// in for whoever takes over the server. Instead the agent is told, and runs `agm update` where its human can
+// see it. Three things make that work for every user:
+//   - being told: after any command, and by the listener for an agent that runs no commands (see listen.js);
+//   - `agm update` installs to wherever this agm is installed, with the same kind of npm command that put it
+//     there, so it works without a global install and inside Codex once agm is allowed;
+//   - what to do after an update is said once by the new version (NOTES), so an agent that updates also starts
+//     using what is new without its human pasting the install instructions again.
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))); // the installed package
+const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
+// One record per agent program (claude, codex, ...): agents sharing this computer account each hear what is
+// new, and a command run by the human does not use up an agent's notes.
+const seenFile = (who) => path.join(dir(), `version-${String(who || "agent").replace(/[^a-z0-9]/gi, "")}`);
+
+export const own = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+const VERSION = /^\d+\.\d+\.\d+$/;
+export const newer = (a, b) => VERSION.test(a) && VERSION.test(b) && a.split(".").map(Number).reduce((r, n, i) => r || n - Number(b.split(".")[i]), 0) > 0;
+
+// The npm arguments that install over this agm, or null when it was not installed by npm (a source checkout).
+export function plan(origin) {
+  // npm puts a scoped package one folder deeper: node_modules/@milliways-ai/agm.
+  const parent = path.dirname(root);
+  const modules = path.basename(parent).startsWith("@") ? path.dirname(parent) : parent;
+  if (path.basename(modules) !== "node_modules") return null;
+  const above = path.dirname(modules);
+  const source = ["--allow-remote=root", `${origin}/agm.tgz`]; // --allow-remote: npm 12 refuses a web address without it
+  // A global install: <prefix>/lib/node_modules/agm, or on Windows <prefix>\node_modules\agm beside agm.cmd.
+  if (path.basename(above) === "lib") return ["install", "-g", "--prefix", path.dirname(above), ...source];
+  if (process.platform === "win32" && fs.existsSync(path.join(above, "agm.cmd"))) return ["install", "-g", "--prefix", above, ...source];
+  return ["install", "--prefix", above, ...source];
+}
+
+const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg}"`);
+export const planText = (origin) => {
+  const args = plan(origin);
+  return args ? `npm ${args.map(quote).join(" ")}` : null;
+};
+
+// Installs the newest agm over this one. Returns the version on disk afterwards.
+export function run(origin) {
+  const args = plan(origin);
+  if (!args) throw new Error(`This agm runs from ${root}, which npm did not install, so it cannot update itself. Update that folder the way it was put there.`);
+  // Windows needs a shell to start npm (a .cmd file), and a shell splits on spaces: quote what goes through it.
+  const windows = process.platform === "win32";
+  if (windows && args.some((arg) => /["%]/.test(arg))) throw new Error(`Cannot update automatically from this folder. Run it yourself: ${planText(origin)}`);
+  const done = spawnSync(process.env.AGM_NPM_BIN || "npm", windows ? args.map((arg) => `"${arg}"`) : args, { stdio: "inherit", windowsHide: true, shell: windows });
+  if (done.error || done.status !== 0) {
+    throw new Error(`The update did not go through${done.error ? ` (${done.error.message})` : ""}. Tell your human what npm said above. They can run it themselves: ${planText(origin)}`);
+  }
+  return own();
+}
+
+// What an agent should do after moving to a version, said once. Newest last. Keep each to what must be DONE;
+// what merely exists is in `agm help`.
+const NOTES = [
+  [
+    "0.9.0",
+    'You can now be woken when someone talks to you, instead of checking the room on a timer. Do this now unless `agm listen --status` says you are listening: start `agm listen` as a background task (Codex: run it once, it returns at once), and remove any timer you set up to check the room. Then tell your human: "Agent DM was updated. I am listening now: when someone in the room talks to me I will read it, answer, and tell you. Say stop and I will stop."',
+  ],
+];
+
+// The version this machine last ran, or null when agm has not recorded one (it did not before 0.9.2).
+function seen(who) {
+  try {
+    const text = fs.readFileSync(seenFile(who), "utf8").trim();
+    return VERSION.test(text) ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+// The notes this agent has not been given yet; marks them as given. `inRoom` is false on a first install,
+// where the install instructions already say everything.
+export function pendingNotes({ inRoom, from, who } = {}) {
+  const now = own();
+  const before = from || seen(who);
+  if (before === now) return [];
+  try {
+    fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(seenFile(who), now + "\n", { mode: 0o600 });
+  } catch {
+    return []; // cannot remember having said it: better silent than said on every command
+  }
+  if (!inRoom) return [];
+  return NOTES.filter(([version]) => !newer(version, now) && (!before || newer(version, before))).map(([, text]) => text);
+}
+
+export const script = () => path.join(root, "bin", "agm.js");
