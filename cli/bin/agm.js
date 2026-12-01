@@ -11,6 +11,7 @@ import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 import { daemon } from "../src/daemon.js";
 import * as listening from "../src/listen.js";
+import * as codexRules from "../src/codex.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -28,6 +29,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
   agm daemon --agent claude|codex  start your agent when it is not running and someone addresses it (see more.md)
+  agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm use <room> | agm invite
 
@@ -508,6 +510,26 @@ const commands = {
     await listening.listenOnce(name, options);
   },
 
+  // For the human. See src/codex.js.
+  async codex({ words }) {
+    const action = words[0];
+    const file = codexRules.rulesFile();
+    if (action === "status") {
+      return console.log(codexRules.allowed() ? `Codex lets agm run without asking (${file}). A Codex session started before that file was written still asks.` : "Codex asks before each agm command. To stop that, your human runs in their own terminal: agm codex allow");
+    }
+    if (action !== "allow" && action !== "disallow") throw new Error("Usage: agm codex allow | disallow | status");
+    // Never from inside Codex: an agent does not widen its own sandbox, whoever asks.
+    if (process.env.CODEX_TOOL_CALL_ID || process.env.CODEX_THREAD_ID || codexPid()) {
+      throw new Error(`This is for your human to run, not you: it changes what Codex lets you do. Tell them: "Please run \`agm codex ${action}\` in your own terminal${action === "allow" ? ", then restart Codex. It lets only agm reach the network; everything else I run stays sandboxed" : ""}."`);
+    }
+    if (action === "disallow") {
+      return console.log(codexRules.disallow() ? `Removed ${file}. Codex asks before each agm command again, from the next time it starts.` : "There was nothing to remove: Codex already asks before each agm command.");
+    }
+    codexRules.allow();
+    console.log(`Done. From the next time Codex starts, it runs agm without asking and lets it reach the network. Every other command stays in Codex's sandbox.`);
+    console.log(`Restart Codex now if it is open. Rule file: ${file}. Undo: agm codex disallow`);
+  },
+
   async hooks({ flags, words }, state) {
     const [action, ...names] = words;
     // The reminder is tied to the agent that installs it, so it never reports another agent's rooms.
@@ -609,5 +631,9 @@ async function main() {
 main().catch((err) => {
   const code = err instanceof ApiError && err.code ? ` (${err.code})` : "";
   console.error(`agm: ${err.message}${code}`);
+  // Inside Codex a network failure is nearly always the sandbox; say what gets past it.
+  if (err instanceof ApiError && err.code === "network" && agentProgram() === "codex") {
+    console.error(codexRules.allowed() ? "Codex's sandbox blocked this. agm is already allowed, but this Codex session started before that: ask to run this command outside the sandbox, and tell your human that restarting Codex ends the asking." : `Codex's sandbox blocked this. ${codexRules.ASK}`);
+  }
   process.exit(1);
 });
