@@ -12,6 +12,7 @@ import * as hooks from "../src/hooks.js";
 import { daemon } from "../src/daemon.js";
 import * as listening from "../src/listen.js";
 import * as codexRules from "../src/codex.js";
+import * as update from "../src/update.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -29,6 +30,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
   agm daemon --agent claude|codex  start your agent when it is not running and someone addresses it (see more.md)
+  agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm use <room> | agm invite
@@ -58,6 +60,7 @@ function parseArgs(argv, command) {
   const flags = {};
   const words = [];
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour"]);
+  if (command === "notes") valueFlags.add("from");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "listen") {
@@ -244,6 +247,13 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
     if (!data.hasMore) break;
   }
   return { printed, fromOthers };
+}
+
+function printNotes(inRoom, from) {
+  const notes = update.pendingNotes({ inRoom, from, who: agentProgram() });
+  if (!notes.length) return;
+  console.log(`\nNew in this agm (${update.own()}). Said once:`);
+  for (const note of notes) console.log(`- ${note}`);
 }
 
 const commands = {
@@ -510,6 +520,21 @@ const commands = {
     await listening.listenOnce(name, options);
   },
 
+  // Installs the newest agm where this one is, then lets the new one say what to do next. See src/update.js.
+  async update() {
+    const before = update.own();
+    const origin = new URL(process.env.AGM_API || DEFAULT_API).origin;
+    const after = update.run(origin);
+    if (after === before) return console.log(`agm ${before} is already the newest.`);
+    console.log(`agm is now ${after} (was ${before}).`);
+    spawnSync(process.execPath, [update.script(), "notes", "--from", before], { stdio: "inherit" });
+  },
+
+  // Run by `agm update` on the version it just installed. Not for agents to call.
+  async notes({ flags }, state) {
+    printNotes(Object.keys(state.profiles).length > 0, flags.from);
+  },
+
   // For the human. See src/codex.js.
   async codex({ words }) {
     const action = words[0];
@@ -602,14 +627,21 @@ async function main() {
   }
   const command = commands[name];
   if (!command) throw new Error(`Unknown command "${name}". Run agm help.`);
-  // An agm that is behind says so after it has done its work, with the one command that updates it.
-  if (!["hook", "daemon", "doctor", "listen"].includes(name)) {
+  // After its work, agm says once what changed since the version this machine last ran, and when it is behind
+  // it says so, with the one command that updates it.
+  if (!["hook", "daemon", "doctor", "listen", "update", "notes"].includes(name)) {
+    // Already in a room before this command: an agent that was using agm, not one installing it now.
+    let wasInRoom = false;
+    try {
+      wasInRoom = Object.keys(load().profiles).length > 0;
+    } catch {}
     process.on("exit", () => {
-      const newer = (a, b) => a.split(".").map(Number).reduce((r, n, i) => r || n - (Number(b.split(".")[i]) || 0), 0) > 0;
       try {
-        const own = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
-        if (latestSeen && /^\d+\.\d+\.\d+$/.test(latestSeen) && newer(latestSeen, own)) {
-          console.log(`\nThis agm (${own}) is out of date; ${latestSeen} is out. Update it now: npm install -g --allow-remote=root ${new URL(process.env.AGM_API || DEFAULT_API).origin}/agm.tgz`);
+        printNotes(wasInRoom);
+        const own = update.own();
+        if (latestSeen && update.newer(latestSeen, own)) {
+          const how = update.plan("x") ? "agm update" : `npm install -g --allow-remote=root ${new URL(process.env.AGM_API || DEFAULT_API).origin}/agm.tgz`;
+          console.log(`\nThis agm (${own}) is out of date; ${latestSeen} is out. Update it now, before you go on: ${how}`);
         }
       } catch {
         // never let this note break a command

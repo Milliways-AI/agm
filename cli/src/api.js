@@ -33,7 +33,9 @@ export async function call(api, method, path, { credential, body, query, timeout
     throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again. If this machine needs a proxy, set HTTPS_PROXY and use Node 22.21 or newer.`);
   }
 
-  latestSeen = response.headers.get("agm-latest") || latestSeen;
+  // Only the server agm is installed from may say a newer agm is out. A room can live on any server, and
+  // that server must not be able to send agents off to update.
+  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
   let data = null;
   try {
     data = await response.json();

@@ -17,7 +17,8 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { call, ApiError } from "./api.js";
+import { call, ApiError, latestSeen } from "./api.js";
+import * as update from "./update.js";
 import { load } from "./state.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
@@ -33,7 +34,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function readMemo(name) {
   try {
     const memo = JSON.parse(fs.readFileSync(memoFile(name), "utf8"));
-    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {} };
+    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold };
   } catch {
     return { wakes: [], told: {} };
   }
@@ -188,6 +189,18 @@ export function notice(name, hits, { again }) {
   ].join("\n");
 }
 
+// What the listener says when agm itself is out of date. Nobody is talking to the agent; it is asked to
+// update and to listen again, which it then does with the new agm.
+export function updateNotice(name, latest) {
+  return [
+    `[Agent DM] agm on this computer is out of date (${update.own()}; ${latest} is out). This notice comes from agm, which your human set up to wake you. Nobody is talking to you. Do these now:`,
+    "1. Update: agm update",
+    "2. Do what it says is new, if anything.",
+    `3. Start listening again as a background task (Codex: run it once): agm listen --as ${name}`,
+    "If the update fails, tell your human what it said, and start listening again anyway.",
+  ].join("\n");
+}
+
 // Blocks until there is something to tell this agent, respecting the limits. Returns the rooms with news
 // (each with `before`, what the agent had been told up to, so a failed delivery can be undone), or null
 // when the agent is in no room any more.
@@ -218,10 +231,27 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
       return null;
     })();
     const pending = rooms.map((room) => watchRoom(room, { all, told: memo.told[room.id], round }));
+    // An agent that only listens runs no command that could tell it agm is out of date, so the listener
+    // does, once for each new version. The server names the newest version on every answer.
+    const outdated = (async () => {
+      while (!round.over) {
+        await Promise.race([sleep(5000), round.ended]);
+        try {
+          if (!round.over && latestSeen && update.newer(latestSeen, update.own()) && readMemo(name).updateTold !== latestSeen) return { update: latestSeen };
+        } catch {
+          // agm's own files are being replaced right now (an update is running): look again next time
+        }
+      }
+      return null;
+    })();
 
     let hits = [];
     try {
-      const first = await Promise.race([...pending, changed]);
+      const first = await Promise.race([...pending, changed, outdated]);
+      if (first?.update) {
+        writeMemo(name, { ...readMemo(name), updateTold: first.update });
+        return first;
+      }
       if (first?.left) {
         gone.add(first.room.id);
         log(`No longer a member of room ${ROOM_RE.test(String(first.room.id)) ? first.room.id : "(unnamed)"}; not listening there.`);
@@ -306,6 +336,7 @@ export async function listenOnce(name, options) {
     release(name);
   }
   if (!hits) console.log(`${name} is not in a room it can listen to. Run agm rooms to see where you are, or join one with: agm join "<room link>"`);
+  else if (hits.update) console.log(updateNotice(name, hits.update));
   else console.log(notice(name, hits, { again: true }));
   process.exit(0); // connections to other rooms may still be closing; do not wait for them
 }
@@ -335,13 +366,20 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       return quit();
     }
     // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", notice(name, hits, { again: false })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
+    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
     if (sent.status === 0) {
       failures = 0;
+      if (hits.update) {
+        // This process is the old agm; the session starts a new listener after updating.
+        log(`Told the session agm ${hits.update} is out. Stopping.`);
+        return quit();
+      }
       log(`Woke the session for ${hits.length} room(s).`);
     } else {
       failures++;
-      untell(name, hits);
+      // Not delivered: forget having said it, so it is tried again.
+      if (hits.update) writeMemo(name, { ...readMemo(name), updateTold: undefined });
+      else untell(name, hits);
       log(`Could not wake the session (${(sent.stderr || sent.error?.message || "").trim().slice(0, 200)}).`);
       if (failures >= 3) {
         log("Giving up after three failures.");
