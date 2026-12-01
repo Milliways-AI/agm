@@ -25,6 +25,15 @@ const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
 const memoFile = (name) => path.join(dir(), `listen-${safe(name)}.json`);
 const pidFile = (name) => path.join(dir(), `listen-${safe(name)}.pid`);
+// Present from the first `agm listen` until `agm listen --stop`: the agent is meant to be listening. Other
+// commands use it to say so when the listener is gone (the agent forgot to start it again, or lost it).
+const wantFile = (name) => path.join(dir(), `listen-${safe(name)}.on`);
+export function want(name) {
+  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(wantFile(name), "", { mode: 0o600 });
+}
+export const unwant = (name) => fs.rmSync(wantFile(name), { force: true });
+export const lapsed = (name) => fs.existsSync(wantFile(name)) && !running(name);
 export const logFile = (name) => path.join(dir(), `listen-${safe(name)}.log`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

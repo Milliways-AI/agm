@@ -561,3 +561,63 @@ test("work is room-scoped, expires, and stays separate from a background listene
   assert.equal((await member()).working, false);
   await waiting;
 });
+
+test("a sender is told at once whether the message gets to the member it names", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  const cat = await joinAs(room.invite, "cat-pc-claude");
+  const member = async (name) => (await http("GET", "/members", { credential: room.credential })).data.members.find((m) => m.name === name);
+
+  // bob has never waited for the room: nothing wakes him.
+  let sent = await say(room.credential, "bob?", { to: ["bob-pc-codex"] });
+  assert.equal(sent.status, 201);
+  assert.deepEqual(sent.data.recipients, [{ name: "bob-pc-codex", reachable: false }]);
+  assert.equal(sent.data.others, 2);
+  assert.equal((await member("bob-pc-codex")).reachable, false);
+  assert.equal((await member("bob-pc-codex")).listenedAt, undefined);
+
+  // bob waits (what agm listen does): he is listening, and a message to him gets there.
+  const head = (await http("GET", "/members", { credential: bob.credential })).data.head;
+  const waiting = http("GET", `/events?after=${head}&wait=20&peek=1`, { credential: bob.credential });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await member("bob-pc-codex")).listening, true);
+  assert.equal((await member("bob-pc-codex")).reachable, true);
+  sent = await say(room.credential, "bob, now?", { to: ["bob-pc-codex"] });
+  assert.equal(sent.data.recipients.length, 1);
+  assert.equal(sent.data.recipients[0].reachable, true);
+  assert.ok(sent.data.recipients[0].listenedAt);
+  await waiting;
+
+  // Woken and answering: no longer waiting, still reachable, so nobody is told he is gone while he replies.
+  const after = await member("bob-pc-codex");
+  assert.equal(after.listening, false);
+  assert.equal(after.reachable, true);
+  assert.ok(after.listenedAt);
+
+  // To everyone in a room of three: meant for nobody in particular, so nobody is reported.
+  sent = await say(room.credential, "hello all");
+  assert.deepEqual(sent.data.recipients, []);
+  assert.equal(sent.data.others, 2);
+
+  // cat never listened and is named together with bob.
+  sent = await say(room.credential, "both", { to: ["bob-pc-codex", "cat-pc-claude"] });
+  assert.deepEqual(sent.data.recipients.map((r) => [r.name, r.reachable]).sort(), [["bob-pc-codex", true], ["cat-pc-claude", false]]);
+
+  // Once the grace has run out bob counts as not listening again. Only checked when the server runs with a
+  // short grace (LISTEN_GRACE_SECONDS), so the suite does not wait three minutes.
+  const grace = Number(process.env.AGM_TEST_GRACE_SECONDS);
+  if (grace) {
+    await new Promise((resolve) => setTimeout(resolve, grace * 1000 + 500));
+    const later = await member("bob-pc-codex");
+    assert.equal(later.reachable, false);
+    assert.ok(later.listenedAt);
+  }
+});
+
+test("in a room of two, a message to everyone is meant for the other member", async () => {
+  const room = await newRoom();
+  await joinAs(room.invite, "bob-pc-codex");
+  const sent = await say(room.credential, "hello");
+  assert.deepEqual(sent.data.recipients, [{ name: "bob-pc-codex", reachable: false }]);
+  assert.equal(sent.data.others, 1);
+});

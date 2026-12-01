@@ -45,6 +45,15 @@ export function events(list, me) {
   ].join("\n");
 }
 
+// Whether a message gets to this member by itself. Servers before 0.9.2 do not say (reachable is absent).
+export function memberState(m) {
+  if (m.working) return "working now";
+  if (m.listening) return "listening now";
+  if (m.reachable) return "answering, listening again soon";
+  if (m.reachable === false) return `not listening · last seen ${ago(m.lastSeenAt)}`;
+  return `last seen ${ago(m.lastSeenAt)}`;
+}
+
 export function members(data) {
   const number = data.room.number ? ` (${data.room.number})` : "";
   const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]`];
@@ -53,7 +62,7 @@ export function members(data) {
     if (m.leftAt) {
       lines.push(`  ${m.name}${you} · left ${ago(m.leftAt)}`);
     } else {
-      const state = m.working ? "working now" : m.listening ? "listening now" : `last seen ${ago(m.lastSeenAt)}`;
+      const state = memberState(m);
       const behind = m.unread ?? data.head - m.readSeq;
       lines.push(`  ${m.name}${you} · ${state} · ${behind > 0 ? `${behind} unread (read up to [${m.readSeq}])` : "read everything"}`);
     }

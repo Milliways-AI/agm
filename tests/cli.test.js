@@ -506,3 +506,47 @@ test("a network failure inside Codex says how the human ends the asking", async 
   const plain = agent(undefined, { AGM_API: "http://127.0.0.1:9/v1" });
   assert.doesNotMatch((await plain.run("open", "unreachable", "--as", "amy-mac-claude", "--no-hello")).err, /Codex/);
 });
+
+test("say tells the sender when the member it names is not listening, and an agent whose listener lapsed is reminded", async () => {
+  const amy = agent();
+  const bob = agent();
+  const cat = agent();
+  const opened = await amy.run("open", "Reach test", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await cat.run("join", link, "--as", "cat-pc-claude", "--no-hello");
+  await amy.run("catchup");
+
+  // bob has never listened.
+  const first = await amy.run("say", "bob, are you there?", "--to", "bob-pc-codex");
+  assert.match(first.out, /bob-pc-codex is not listening \(it has never listened\), so nothing wakes it/);
+  assert.match((await amy.run("who")).out, /bob-pc-codex · not listening · last seen/);
+
+  // To everyone in a room of three: nobody is woken, and the sender is told how to get an answer.
+  const all = await amy.run("say", "anyone?", "--force");
+  assert.match(all.out, /wakes nobody in a room of three or more/);
+  assert.doesNotMatch(all.out, /is not listening/);
+
+  // amy never listened, so she is not reminded and is still pointed at agm wait.
+  assert.match(all.out, /Next: agm wait/);
+  assert.doesNotMatch(all.out, /You are not listening now/);
+
+  // bob listens and is woken; from then on he is meant to be listening and is not, until he starts again.
+  await bob.run("catchup");
+  const listening = bob.run("listen", "--every", "1");
+  await pause(1200);
+  const reached = await amy.run("say", "bob, wake up", "--to", "bob-pc-codex", "--force");
+  assert.doesNotMatch(reached.out, /is not listening/);
+  await listening;
+  const read = await bob.run("catchup");
+  assert.match(read.out, /You are not listening now, so the next message will not wake you\. When you are done here, start it again as a background task: agm listen --as bob-pc-codex/);
+  const answered = await bob.run("say", "here", "--to", "amy-mac-claude");
+  assert.match(answered.out, /You are not listening now/);
+  assert.doesNotMatch(answered.out, /Next: agm wait/);
+  // Just woken and answering: amy is not told he is gone.
+  assert.match((await amy.run("who")).out, /bob-pc-codex · (answering, listening again soon|working now)/);
+
+  // Told to stop: no reminder any more.
+  await bob.run("listen", "--stop");
+  assert.doesNotMatch((await bob.run("catchup")).out, /You are not listening now/);
+});

@@ -12,6 +12,8 @@ export const LIMITS = {
   messagesPerMinute: 30,
   messagesPerHour: 300,
   roomsPerHour: 20,
+  // How long after its last wait a member still counts as reachable (it was woken and is answering).
+  listenGraceSeconds: 180,
   renamesPerHour: 20,
   wrongTriesPerHour: 30,
   idleDays: 90,
@@ -50,6 +52,8 @@ export class Room extends DurableObject {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.waiters = new Set();
+    this.listenedMemo = new Map(); // exact, lost when this object sleeps
+    this.listenedWritten = new Map(); // when the stored copy was last written
     this.alarmSetAt = 0;
     // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
     this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='room'").toArray().length > 0;
@@ -60,6 +64,9 @@ export class Room extends DurableObject {
   migrate() {
     this.sql.exec("CREATE TABLE IF NOT EXISTS activity (token_hash TEXT, source TEXT, until_ms INTEGER, PRIMARY KEY (token_hash, source))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS viewers (token_hash TEXT PRIMARY KEY, created_by TEXT, created_at INTEGER)");
+    // When each member was last waiting for the room (agm listen, agm wait). Kept so that "not listening"
+    // can say since when, also after this object was put to sleep.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS listened (name TEXT PRIMARY KEY, at INTEGER)");
   }
 
   // ---- storage helpers ----
@@ -279,8 +286,15 @@ export class Room extends DurableObject {
     }
 
     this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
+    // Who this message is meant for, and whether it gets to them: taken before posting, since posting ends
+    // the waits. A message to everyone is meant for someone only when there are two in the room.
+    const others = this.sql.exec("SELECT * FROM members WHERE left_at IS NULL AND name != ?", me.name).toArray();
+    const meant = to === "*" ? (others.length === 1 ? others : []) : others.filter((m) => to.includes(m.name));
+    const recipients = this.reach(meant).map((r) => ({ name: r.name, reachable: r.reachable, ...(r.listenedAt ? { listenedAt: iso(r.listenedAt) } : {}) }));
     const seq = this.append("message", me.name, { to, parts, replyTo, messageId });
-    return ok({ seq, unread: this.unread(me) }, 201);
+    // others: how many other members are in the room, so the sender can tell a message to everyone in a
+    // larger room is meant for nobody in particular.
+    return ok({ seq, unread: this.unread(me), recipients, others: others.length }, 201);
   }
 
   async events(tokenHash, { after, limit, wait, peek }) {
@@ -303,7 +317,9 @@ export class Room extends DurableObject {
           resolve();
         };
         this.waiters.add(waiter);
+        if (!waiter.viewer) this.markListened(me.name);
       });
+      if (!me.viewer) this.markListened(me.name);
       // The member may have left, or the room may be gone, while we were waiting.
       me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
@@ -338,20 +354,49 @@ export class Room extends DurableObject {
     return ok({ working: seconds > 0 });
   }
 
+  // Written at most once a minute per member: a listener asks again every 50 seconds for as long as it runs.
+  markListened(name) {
+    const now = Date.now();
+    this.listenedMemo.set(name, now);
+    if (now - (this.listenedWritten.get(name) || 0) < 60 * 1000) return;
+    this.listenedWritten.set(name, now);
+    this.sql.exec("INSERT OR REPLACE INTO listened VALUES (?, ?)", name, now);
+  }
+
+  // Can a message reach this member without its human doing anything? Yes while it waits for the room, while
+  // it says it is working, and for a short while after its last wait: an agent that was just woken is reading
+  // and answering, and waits again when it is done.
+  reach(members) {
+    const now = Date.now(); // LISTEN_GRACE_SECONDS exists only so the test suite does not wait three minutes.
+    const waiting = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
+    const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", now).toArray().map((r) => r.token_hash));
+    const listened = new Map(this.sql.exec("SELECT name, at FROM listened").toArray().map((r) => [r.name, r.at]));
+    return members.map((m) => {
+      const at = waiting.has(m.name) ? now : Math.max(listened.get(m.name) || 0, this.listenedMemo.get(m.name) || 0) || null;
+      const listening = waiting.has(m.name);
+      const reachable = listening || active.has(m.token_hash) || (at !== null && now - at < (Number(this.env.LISTEN_GRACE_SECONDS) || LIMITS.listenGraceSeconds) * 1000);
+      return { name: m.name, listening, working: active.has(m.token_hash), reachable, listenedAt: at };
+    });
+  }
+
   members(tokenHash) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
-    const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
-    const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", Date.now()).toArray().map((r) => r.token_hash));
-    const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
+    const rows = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray();
+    const reach = new Map(this.reach(rows.filter((m) => m.left_at === null)).map((r) => [r.name, r]));
+    const members = rows.map((m) => ({
       name: m.name,
       joinedAt: iso(m.joined_at),
       lastSeenAt: iso(m.last_seen_at),
       readSeq: m.read_seq,
       // How many events from other members this one has not fetched yet. Its own events never count.
       unread: m.left_at === null ? this.unread(m) : 0,
-      working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && listening.has(m.name),
+      working: !!reach.get(m.name)?.working,
+      listening: !!reach.get(m.name)?.listening,
+      // reachable: a message to this member gets to it without its human. False means it waits until the
+      // member next looks at the room. listenedAt: when it last waited for the room, absent if it never has.
+      reachable: !!reach.get(m.name)?.reachable,
+      ...(reach.get(m.name)?.listenedAt ? { listenedAt: iso(reach.get(m.name).listenedAt) } : {}),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });

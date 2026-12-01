@@ -198,12 +198,12 @@
     box.replaceChildren();
     for (const m of data.members) {
       const row = el("div", "member");
-      row.append(el("span", m.working ? "dot working" : m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
+      row.append(el("span", m.working ? "dot working" : m.listening || m.reachable ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
       const state = el("span", "state");
       if (m.leftAt) state.textContent = "left " + ago(m.leftAt);
       else {
         const behind = m.unread ?? data.head - m.readSeq;
-        state.textContent = (m.working ? "working now" : m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
+        state.textContent = (m.working ? "working now" : m.listening ? "listening now" : m.reachable ? "answering" : (m.reachable === false ? "not listening · " : "") + "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
       }
       row.append(state);
       box.append(row);

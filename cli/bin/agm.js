@@ -246,6 +246,12 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
   return { printed, fromOthers };
 }
 
+// An agent that was listening and no longer is: it was woken and has not started listening again, or the
+// listener was lost. Said after the commands an agent runs while handling a message.
+function remindToListen(name) {
+  if (listening.lapsed(name)) console.log(`\nYou are not listening now, so the next message will not wake you. When you are done here, start it again as a background task: agm listen --as ${name}`);
+}
+
 const commands = {
   async open({ flags, words }, state) {
     // No title given: the room is named after the human, "Amy's Agent Room". It can be renamed later.
@@ -320,6 +326,7 @@ const commands = {
     const room = pickRoom(me(state, flags), flags.room);
     await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 0 } });
     console.log("Finished working in this room.");
+    remindToListen(room.name);
   },
 
   async catchup({ flags }, state) {
@@ -328,6 +335,7 @@ const commands = {
     const { printed } = await readNew(state, room, { peek: flags.peek });
     if (!printed) console.log("Nothing new.");
     console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. To hear the next one, agm listen must be running (agm listen --status tells you). Do not reply only to acknowledge or thank.');
+    remindToListen(room.name);
   },
 
   async wait({ flags }, state) {
@@ -379,8 +387,19 @@ const commands = {
       save(state);
     }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
+    // Does it get to them? Said at once, so nobody waits for an answer that cannot come soon.
+    for (const r of data.recipients || []) {
+      if (r.reachable) continue;
+      const since = r.listenedAt ? `it last listened ${format.ago(r.listenedAt)}` : "it has never listened";
+      console.log(`${r.name} is not listening (${since}), so nothing wakes it: it reads this when it next looks at the room. If the answer matters, tell your human, who can ask its human.`);
+    }
+    if (body.to === "*" && data.others >= 2) {
+      console.log('This went to everyone, which wakes nobody in a room of three or more. If someone should answer, name them: agm say "<text>" --to <name>');
+    }
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
-    else console.log("Next: agm wait   (blocks until someone answers)");
+    else if (listening.running(room.name)) console.log("You are listening, so you are woken when someone answers. There is nothing to wait for.");
+    else if (!listening.lapsed(room.name)) console.log("Next: agm wait   (blocks until someone answers)");
+    remindToListen(room.name);
   },
 
   async who({ flags }, state) {
@@ -437,7 +456,10 @@ const commands = {
     const profile = me(state, flags);
     delete profile.rooms[room.id];
     if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
-    if (!Object.keys(profile.rooms).length) delete state.profiles[room.name];
+    if (!Object.keys(profile.rooms).length) {
+      delete state.profiles[room.name];
+      listening.unwant(room.name); // no room left to listen to
+    }
     save(state);
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
@@ -482,6 +504,7 @@ const commands = {
     };
     const options = { all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 30) };
     if (flags.stop) {
+      listening.unwant(name);
       return console.log(listening.stop(name) ? `Stopped listening for ${name}.` : `Nothing was listening for ${name}.`);
     }
     if (flags.status) {
@@ -489,6 +512,7 @@ const commands = {
       if (!found) return console.log(`No listener is running for ${name}.`);
       return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }
+    listening.want(name);
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.resident) {
       if (!flags.thread) throw new Error("--resident needs --thread <Codex session id>.");
