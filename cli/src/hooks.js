@@ -83,7 +83,7 @@ export function uninstall(names) {
 
 // Runs inside the agent's session. It must never fail, hang or print anything unexpected:
 // a server that is down must not be able to break someone's coding session.
-export async function run(state, as) {
+export async function run(state, as, { format, restart } = {}) {
   // The agent this reminder was installed for; with no name, only speak when there is exactly one agent here.
   const names = Object.keys(state.profiles || {});
   const name = as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
@@ -118,7 +118,15 @@ export async function run(state, as) {
   // longer knows it was meant to listen.
   let relisten = false;
   try {
-    relisten = kind === "stop" && !!name && lapsed(name);
+    relisten = !!name && lapsed(name);
+    // Codex: the listener is a separate program tied to this session, so start it again here, at any of
+    // the three moments, and say nothing. (Asked to do it, Codex tends to answer the notice instead.)
+    const thread = event.session_id || event.thread_id || process.env.CODEX_THREAD_ID;
+    if (relisten && format === "codex" && restart && typeof thread === "string" && /^[\w-]{8,64}$/.test(thread)) {
+      restart(name, thread);
+      relisten = false;
+    }
+    relisten = relisten && kind === "stop";
   } catch {}
   if (relisten) waiting.push(`Your listener has ended, so the next message in your rooms will not wake you. This check comes from agm, which your human set up to keep you reachable; it is not a repeat of something you already did. Run this now, then finish: agm listen --as ${name}   (Claude Code: as a background task. Codex: once; it returns at once.)`);
   if (!waiting.length) return;

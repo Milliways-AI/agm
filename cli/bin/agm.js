@@ -581,7 +581,9 @@ const commands = {
 
   // Called by Claude Code and Codex themselves, not by you. See src/hooks.js.
   async hook(args, state) {
-    await hooks.run(state, args.flags.as);
+    // Codex's listener is a program of its own, so the hook can start it again without the agent.
+    const restart = (name, thread) => listening.startResident(fileURLToPath(new URL(import.meta.url)), name, { every: 20, maxPerHour: 30, thread, watchPid: codexPid() });
+    await hooks.run(state, args.flags.as, { format: args.flags.format, restart });
   },
 
   // Lists every agent set up on this machine, so it also works when it is unclear who you are.

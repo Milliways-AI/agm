@@ -757,3 +757,40 @@ test("after wake upon wake from the same member the notice sends the agent to it
   // The count starts over: the next wake is an ordinary one.
   assert.match(await round(4), /Someone is talking to you/);
 });
+
+test("in Codex the hook starts a lost listener again by itself and says nothing", async () => {
+  const amy = agent();
+  const opened = await amy.run("open", "Codex relisten", "--as", "amy-mac-codex", "--no-hello");
+  assert.equal(opened.code, 0, opened.err);
+  const thread = "01a23262-04e4-7e62-9e5b-a5c7703b1ebd";
+  const prompt = JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: thread });
+
+  // Never listened: the hook leaves it alone.
+  assert.equal((await amy.runWithInput(prompt, "hook", "--format", "codex")).out, "");
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+
+  // It was listening and the listener is gone (the session was restarted, the process died).
+  const started = await amy.run("listen", "--thread", thread);
+  assert.equal(started.code, 0, started.err);
+  const pid = Number(/process (\d+)/.exec(started.out)[1]);
+  process.kill(pid, "SIGKILL");
+  await pause(300);
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+
+  try {
+    const hooked = await amy.runWithInput(prompt, "hook", "--format", "codex");
+    assert.deepEqual([hooked.code, hooked.out], [0, ""]);
+    await pause(1500);
+    assert.match((await amy.run("listen", "--status")).out, new RegExp(`waking Codex session ${thread}`));
+    // A session id that is not one is never passed on to a command line.
+    await amy.run("listen", "--stop");
+    await amy.run("listen", "--thread", thread);
+    process.kill(Number(/process (\d+)/.exec((await amy.run("listen", "--status")).out)[1]), "SIGKILL");
+    await pause(300);
+    const odd = JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "x; rm -rf /" });
+    assert.equal((await amy.runWithInput(odd, "hook", "--format", "codex")).out, "");
+    assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+  } finally {
+    await amy.run("listen", "--stop");
+  }
+});
