@@ -253,7 +253,7 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
 // listener was lost. Said after the commands an agent runs while it handles a message, so that the agent
 // does not have to remember.
 function remindToListen(name) {
-  if (listening.lapsed(name)) console.log(`\nYou are not listening now, so the next message will not wake you. When you are done here, start it again as a background task: agm listen --as ${name}`);
+  if (listening.lapsed(name)) console.log(`\nYou are not listening now, so the next message will not wake you. When you are done here, start it again: agm listen --as ${name}   (Claude Code and the like: as a background task; Codex: run it once)`);
 }
 
 function printNotes(inRoom, from) {
@@ -445,6 +445,7 @@ const commands = {
     }
     console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
     // A listener started under the old name would wake for the wrong agent.
+    if (now !== old) listening.unwant(old);
     if (now !== old && listening.stop(old)) console.log(`Listening under the old name was stopped. Start it again: agm listen --as ${now}`);
   },
 
@@ -514,7 +515,6 @@ const commands = {
       if (!found) return console.log(`No listener is running for ${name}.`);
       return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }
-    listening.want(name);
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.resident) {
       if (!flags.thread) throw new Error("--resident needs --thread <Codex session id>.");
@@ -533,7 +533,8 @@ const commands = {
       console.log(`It ends when this Codex session ends or with: agm listen --stop --as ${name}`);
       return;
     }
-    await listening.listenOnce(name, options);
+    // Which program and session listens: only that session is later asked to listen again.
+    await listening.listenOnce(name, { ...options, program: agentProgram(), session: process.env.CLAUDE_CODE_SESSION_ID });
   },
 
   // Installs the newest agm where this one is, then lets the new one say what to do next. See src/update.js.
@@ -582,7 +583,7 @@ const commands = {
   // Called by Claude Code and Codex themselves, not by you. See src/hooks.js.
   async hook(args, state) {
     // Codex's listener is a program of its own, so the hook can start it again without the agent.
-    const restart = (name, thread) => listening.startResident(fileURLToPath(new URL(import.meta.url)), name, { every: 20, maxPerHour: 30, thread, watchPid: codexPid() });
+    const restart = (name, thread, options = {}) => listening.startResident(fileURLToPath(new URL(import.meta.url)), name, { ...options, thread, watchPid: codexPid() });
     await hooks.run(state, args.flags.as, { format: args.flags.format, restart });
   },
 

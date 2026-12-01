@@ -30,12 +30,39 @@ const pidFile = (name) => path.join(dir(), `listen-${safe(name)}.pid`);
 // commands and the session hooks use it to say so when the listener is gone (the agent was woken and did not
 // start it again, or lost track of it).
 const wantFile = (name) => path.join(dir(), `listen-${safe(name)}.on`);
-export function want(name) {
+// It records which program and which session listened, so that only that session is asked to listen again
+// (several sessions, and several agent programs, can share one name), and the options it listened with.
+export function want(name, info = {}) {
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(wantFile(name), "", { mode: 0o600 });
+  fs.writeFileSync(wantFile(name), JSON.stringify(info) + "\n", { mode: 0o600 });
 }
 export const unwant = (name) => fs.rmSync(wantFile(name), { force: true });
-export const lapsed = (name) => fs.existsSync(wantFile(name)) && !running(name);
+export function wanted(name) {
+  try {
+    const info = JSON.parse(fs.readFileSync(wantFile(name), "utf8"));
+    return info && typeof info === "object" ? info : {};
+  } catch (err) {
+    return err.code === "ENOENT" ? null : {};
+  }
+}
+// Meant to be listening, still in a room, and no listener running.
+export const lapsed = (name) => !!wanted(name) && Object.keys(load().profiles?.[name]?.rooms || {}).length > 0 && !running(name);
+
+// For the hooks, which can fire twice in the same second: lets one of them start the listener.
+export function onlyOnce(name, start) {
+  const lock = path.join(dir(), `listen-${safe(name)}.starting`);
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.rmSync(lock, { force: true });
+  } catch {}
+  try {
+    fs.writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+  } catch {
+    return false;
+  }
+  if (!running(name)) start();
+  // The lock is left to go stale: the listener needs a moment to record itself.
+  return true;
+}
 export const logFile = (name) => path.join(dir(), `listen-${safe(name)}.log`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -231,7 +258,10 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
   for (;;) {
     const profile = () => Object.values(load().profiles?.[name]?.rooms || {}).filter((room) => !gone.has(room.id));
     const rooms = profile();
-    if (!rooms.length) return null;
+    if (!rooms.length) {
+      unwant(name); // no room left: nothing to listen to, so nothing to remind of
+      return null;
+    }
     const memo = readMemo(name);
 
     // One round: a watcher per room. It is called off as a whole (open connections included) when it has a
@@ -313,6 +343,7 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
     // answering and go to its human, and the count starts over.
     const senders = hits.length === 1 ? [...new Set(hits[0].events.map((e) => e.author))] : [];
     const streak = fresh.streak;
+    hits.streakBefore = streak;
     if (senders.length !== 1) fresh.streak = null;
     else if (streak && streak.room === hits[0].room.id && streak.sender === senders[0] && now - streak.at < 10 * 60 * 1000) fresh.streak = { ...streak, count: streak.count + 1, at: now };
     else fresh.streak = { room: hits[0].room.id, sender: senders[0], count: 1, at: now };
@@ -330,6 +361,8 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
 function untell(name, hits) {
   const memo = readMemo(name);
   for (const hit of hits) if (memo.told[hit.room.id] === hit.upTo) memo.told[hit.room.id] = hit.before;
+  // The wake did not happen, so it does not count toward the brake either.
+  if ("streakBefore" in hits) memo.streak = hits.streakBefore || null;
   writeMemo(name, memo);
 }
 
@@ -364,6 +397,7 @@ export async function listenOnce(name, options) {
   }
   onSignals(name);
   endWithParent(name);
+  want(name, { program: options.program, session: options.session, options: keep(options) });
   let hits;
   try {
     hits = await nextWake(name, options);
@@ -382,6 +416,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
   const holder = claim(name, { thread });
   if (holder) return log(`Another listener is already running for ${name} (process ${holder.pid}). Stopping.`);
   const quit = onSignals(name);
+  want(name, { program: "codex", session: thread, options: keep(options) });
   log(`Listening for ${name}; waking Codex session ${thread}.`);
   // The listener ends with the Codex program it was started under. Where that program could not be told,
   // it ends after a day instead of staying for ever.
@@ -426,11 +461,13 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
 }
 
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
-export function startResident(script, name, { thread, all, every, maxPerHour, watchPid }) {
+const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
+
+export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid }) {
   stop(name);
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   const out = fs.openSync(logFile(name), "a", 0o600);
-  const args = [script, "listen", "--resident", "--as", name, "--thread", thread, "--every", String(every), "--max-per-hour", String(maxPerHour)];
+  const args = [script, "listen", "--resident", "--as", name, "--thread", thread, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
   if (all) args.push("--all");
   if (watchPid) args.push("--watch-pid", String(watchPid));
   const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ["ignore", out, out], env: { ...process.env, AGM_AS: name } });

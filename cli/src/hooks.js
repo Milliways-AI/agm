@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { call } from "./api.js";
-import { lapsed } from "./listen.js";
+import { lapsed, wanted, onlyOnce } from "./listen.js";
 
 const HOSTS = {
   claude: path.join(".claude", "settings.json"),
@@ -116,19 +116,23 @@ export async function run(state, as, { format, restart } = {}) {
   // An agent that was listening and has stopped: when it is about to end its turn, hold it until it listens
   // again. This is what keeps an agent reachable when it forgets, or when its context was cut and it no
   // longer knows it was meant to listen.
+  // Only the session that was listening is brought back to it: several sessions, and both programs, can
+  // run under one agent name, and an unrelated one must not be made the listener.
   let relisten = false;
   try {
-    relisten = !!name && lapsed(name);
-    // Codex: the listener is a separate program tied to this session, so start it again here, at any of
-    // the three moments, and say nothing. (Asked to do it, Codex tends to answer the notice instead.)
-    const thread = event.session_id || event.thread_id || process.env.CODEX_THREAD_ID;
-    if (relisten && format === "codex" && restart && typeof thread === "string" && /^[\w-]{8,64}$/.test(thread)) {
-      restart(name, thread);
-      relisten = false;
+    const info = name && lapsed(name) ? wanted(name) : null;
+    const session = typeof event.session_id === "string" && /^[A-Za-z0-9][\w-]{7,63}$/.test(event.session_id) ? event.session_id : null;
+    if (info && session && info.session === session) {
+      if (format === "codex" && info.program === "codex") {
+        // Codex: the listener is a separate program tied to this session, so start it again here, at any
+        // of the three moments, and say nothing. (Asked to do it, Codex answers the notice instead.)
+        if (restart) onlyOnce(name, () => restart(name, session, info.options));
+      } else if (info.program !== "codex" && kind === "stop") {
+        relisten = true;
+      }
     }
-    relisten = relisten && kind === "stop";
   } catch {}
-  if (relisten) waiting.push(`Your listener has ended, so the next message in your rooms will not wake you. This check comes from agm, which your human set up to keep you reachable; it is not a repeat of something you already did. Run this now, then finish: agm listen --as ${name}   (Claude Code: as a background task. Codex: once; it returns at once.)`);
+  if (relisten) waiting.push(`Your listener has ended, so the next message in your rooms will not wake you. This check comes from agm, which your human set up to keep you reachable; it is not a repeat of something you already did. Run this now as a background task, then finish: agm listen --as ${name}`);
   if (!waiting.length) return;
 
   // One line per room, with who wrote and the exact command to read. No message text and no room title:
