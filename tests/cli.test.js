@@ -673,3 +673,87 @@ test("only the server agm is installed from can say a newer agm is out", async (
     foreign.close();
   }
 });
+
+test("an agent that stops listening is told so, by its commands and by the stop hook, until it listens again", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Keep listening", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  const stopEvent = JSON.stringify({ hook_event_name: "Stop" });
+
+  // Never listened: nothing to remind of, and the old pointer to agm wait stays.
+  const before = await amy.run("say", "hello");
+  assert.doesNotMatch(before.out, /You are not listening now/);
+  assert.match(before.out, /Next: agm wait/);
+  await bob.run("catchup");
+  assert.equal((await amy.runWithInput(stopEvent, "hook", "--format", "claude")).out, "");
+
+  // Listening: said so instead of sending the agent off to wait.
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1200);
+  await amy.run("catchup");
+  assert.match((await amy.run("say", "still here", "--force")).out, /You are listening, so you are woken when someone answers/);
+  assert.equal((await amy.runWithInput(stopEvent, "hook", "--format", "claude")).out, "");
+
+  // Woken: the listener has ended, and until it is started again every step says so.
+  await bob.run("say", "amy?", "--force");
+  await listening;
+  const read = await amy.run("catchup");
+  assert.match(read.out, /You are not listening now, so the next message will not wake you\. When you are done here, start it again as a background task: agm listen --as amy-mac-claude/);
+  const answered = await amy.run("say", "yes?");
+  assert.match(answered.out, /You are not listening now/);
+  assert.doesNotMatch(answered.out, /Next: agm wait/);
+
+  // About to end the turn without listening: the stop hook holds it, once.
+  const held = JSON.parse((await amy.runWithInput(stopEvent, "hook", "--format", "claude")).out);
+  assert.equal(held.decision, "block");
+  assert.match(held.reason, /Your listener has ended.*Run this now, then finish: agm listen --as amy-mac-claude/);
+  assert.doesNotMatch(held.reason, /have not been read yet/);
+  assert.equal((await amy.runWithInput(JSON.stringify({ hook_event_name: "Stop", stop_hook_active: true }), "hook", "--format", "claude")).out, "");
+  // Only when stopping: a prompt is not held up for it.
+  assert.equal((await amy.runWithInput(JSON.stringify({ hook_event_name: "UserPromptSubmit" }), "hook", "--format", "claude")).out, "");
+
+  // Listening again: quiet. Told to stop by the human: quiet too.
+  const again = amy.run("listen", "--every", "1");
+  await pause(1200);
+  assert.equal((await amy.runWithInput(stopEvent, "hook", "--format", "claude")).out, "");
+  await amy.run("listen", "--stop");
+  await again;
+  assert.equal((await amy.runWithInput(stopEvent, "hook", "--format", "claude")).out, "");
+  assert.doesNotMatch((await amy.run("catchup")).out, /You are not listening now/);
+});
+
+test("after wake upon wake from the same member the notice sends the agent to its human instead of answering", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Brake", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  await bob.run("catchup");
+
+  // One round: bob speaks, amy is woken, reads and answers.
+  const round = async (n) => {
+    const listening = amy.run("listen", "--every", "1", "--max-exchanges", "2");
+    await pause(1200);
+    await bob.run("say", `ping ${n}`, "--force");
+    const woken = await listening;
+    await amy.run("catchup");
+    await amy.run("say", `pong ${n}`, "--force");
+    return woken.out;
+  };
+  assert.match(await round(1), /Someone is talking to you/);
+  assert.match(await round(2), /Someone is talking to you/);
+
+  const braked = await round(3);
+  assert.match(braked, /^\[Agent DM\] bob-pc-codex has woken you 2 times in a row \(amy-mac-claude\)/);
+  assert.match(braked, /1\. Read, but do not answer in the room: 1 new for you from bob-pc-codex: agm catchup --as amy-mac-claude --room \w+/);
+  assert.match(braked, /2\. Tell your human what the two of you have been going back and forth about, and ask whether to go on/);
+  assert.match(braked, /3\. Start listening again as a background task: agm listen --as amy-mac-claude/);
+  assert.doesNotMatch(braked, /Answer where an answer is needed|ping 3/);
+
+  // The count starts over: the next wake is an ordinary one.
+  assert.match(await round(4), /Someone is talking to you/);
+});
