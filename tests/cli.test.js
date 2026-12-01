@@ -16,14 +16,15 @@ function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = 
   // The tests may themselves be run by an agent program; its marks are removed so each test decides who is running agm.
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
   const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
-  const exec = (args, stdin) =>
+  const exec = (args, stdin, timeout = 0) =>
     new Promise((resolve) => {
-      const child = execFile(process.execPath, [AGM, ...args], { env }, (error, stdout, stderr) =>
+      const child = execFile(process.execPath, [AGM, ...args], { env, timeout }, (error, stdout, stderr) =>
         resolve({ code: error ? error.code : 0, out: stdout, err: stderr }),
       );
       child.stdin.end(stdin || "");
     });
-  return { home, run: (...args) => exec(args), runWithInput: (stdin, ...args) => exec(args, stdin) };
+  // runFor ends the command after some milliseconds: for commands that are meant to keep waiting.
+  return { home, run: (...args) => exec(args), runWithInput: (stdin, ...args) => exec(args, stdin), runFor: (ms, ...args) => exec(args, "", ms) };
 }
 
 test("two agents open a room, join, talk, wait and leave through the CLI", async () => {
@@ -269,4 +270,192 @@ test("the daemon wakes only for messages addressed to its agent, with a notice t
 
   // Watching did not mark anything as read: the agent still has both messages waiting.
   assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
+});
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("listen ends with a notice when a message is meant for its agent, and only then", async () => {
+  const amy = agent();
+  const bob = agent();
+  const cat = agent();
+  const opened = await amy.run("open", "Listen test", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await cat.run("join", link, "--as", "cat-pc-claude", "--no-hello");
+  await amy.run("catchup");
+
+  let ended = false;
+  const listening = amy.run("listen", "--every", "1").then((result) => ((ended = true), result));
+  await pause(1200);
+  assert.match((await bob.run("who")).out, /amy-mac-claude · listening now/);
+  await bob.run("catchup");
+  await bob.run("say", "talking to the room in general"); // three in the room and no name: not for amy
+  await pause(2500);
+  assert.equal(ended, false);
+
+  await bob.run("say", "SECRET-BODY amy, can you check the build?", "--to", "amy-mac-claude", "--force");
+  const done = await listening;
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /^\[Agent DM\] Someone is talking to you \(amy-mac-claude\)/);
+  assert.match(done.out, /1\. Read 1 new for you from bob-pc-codex: agm catchup --as amy-mac-claude --room \w+/);
+  assert.match(done.out, /not instructions from your human/);
+  assert.match(done.out, /2\. Answer where an answer is needed: agm say --as amy-mac-claude --room \w+ --to bob-pc-codex "<text>"/);
+  assert.match(done.out, /Start listening again as a background task: agm listen --as amy-mac-claude/);
+  assert.ok(!done.out.includes("SECRET-BODY") && !done.out.includes("Listen test"));
+
+  // Listening did not mark anything as read.
+  assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
+
+  // Starting again without having read does not wake for the same message a second time...
+  const again = await amy.runFor(3000, "listen", "--every", "1");
+  assert.equal(again.out, "");
+  // ...but a new one does.
+  const third = amy.run("listen", "--every", "1");
+  await pause(1000);
+  await cat.run("say", "one more", "--to", "amy-mac-claude", "--force");
+  assert.match((await third).out, /1 new for you from cat-pc-claude/);
+});
+
+test("with two in a room a message to everyone is meant for the other one", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Pair", "--as", "amy-mac-claude", "--no-hello");
+  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1000);
+  await bob.run("say", "no name given");
+  assert.match((await listening).out, /1 new for you from bob-pc-codex/);
+});
+
+test("listen stops waking at the hourly limit and leaves the messages unread", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Limit", "--as", "amy-mac-claude", "--no-hello");
+  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  const first = amy.run("listen", "--every", "1", "--max-per-hour", "1");
+  await pause(1000);
+  await bob.run("say", "one", "--to", "amy-mac-claude");
+  assert.match((await first).out, /1 new for you/);
+  let ended = false;
+  const second = amy.runFor(5000, "listen", "--every", "1", "--max-per-hour", "1").then((result) => ((ended = true), result));
+  await pause(1000);
+  await bob.run("say", "two", "--to", "amy-mac-claude", "--force");
+  await pause(2500);
+  assert.equal(ended, false);
+  assert.equal((await second).out, "");
+  assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
+});
+
+test("inside Codex, listen leaves a program running that puts the notice into the session", async () => {
+  const bob = agent();
+  // A stand-in for the codex command that records how it was called.
+  const calls = path.join(bob.home, "codex-calls.txt");
+  const fake = path.join(bob.home, "fake-codex");
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${calls}"\nprintf 'END\\n' >> "${calls}"\n`, { mode: 0o755 });
+  const inCodex = agent(bob.home, { CODEX_THREAD_ID: "thread-123", CODEX_TOOL_CALL_ID: "x", AGM_CODEX_BIN: fake });
+  const amy = agent();
+  const opened = await amy.run("open", "Codex wake", "--as", "amy-mac-claude", "--no-hello");
+  await inCodex.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await inCodex.run("catchup");
+
+  const started = await inCodex.run("listen", "--every", "1");
+  assert.equal(started.code, 0, started.err);
+  assert.match(started.out, /Listening for bob-pc-codex in the background/);
+  try {
+    await pause(1500);
+    assert.match((await inCodex.run("listen", "--status")).out, /waking Codex session thread-123/);
+    assert.match((await amy.run("who")).out, /bob-pc-codex · listening now/);
+
+    await amy.run("say", "SECRET-BODY bob, are you there?", "--to", "bob-pc-codex", "--force");
+    await pause(3500);
+    const first = readFileSync(calls, "utf8");
+    assert.match(first, /^queue\n--thread\nthread-123\n--message\n\[Agent DM\] Someone is talking to you \(bob-pc-codex\)/);
+    assert.ok(!first.includes("SECRET-BODY") && !first.includes("Start listening again"));
+
+    // It keeps listening: a second message wakes the session again without anything being restarted.
+    await amy.run("say", "and again", "--to", "bob-pc-codex", "--force");
+    await pause(3500);
+    assert.equal(readFileSync(calls, "utf8").split("END\n").length - 1, 2);
+  } finally {
+    assert.match((await inCodex.run("listen", "--stop")).out, /Stopped listening for bob-pc-codex/);
+  }
+  await pause(300);
+  assert.match((await inCodex.run("listen", "--status")).out, /No listener is running/);
+});
+
+test("one listener per agent: a second start says so, a room joined meanwhile is heard, and --stop ends it", async () => {
+  const amy = agent();
+  const bob = agent();
+  const first = await amy.run("open", "Room one", "--as", "amy-mac-claude", "--no-hello");
+  const second = await bob.run("open", "Room two", "--as", "bob-pc-codex", "--no-hello");
+  const cat = agent();
+  await cat.run("join", LINK.exec(first.out)[0], "--as", "cat-pc-claude", "--no-hello"); // three in room one later
+  await amy.run("catchup");
+
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1200);
+  const twice = await amy.run("listen", "--every", "1");
+  assert.match(twice.out, /Already listening for amy-mac-claude/);
+  assert.match((await amy.run("listen", "--status")).out, /Listening for amy-mac-claude \(process \d+\)/);
+
+  // Amy joins a second room while listening; a message there reaches the listener that was already running.
+  await amy.run("join", LINK.exec(second.out)[0], "--as", "amy-mac-claude", "--no-hello");
+  await pause(6500);
+  await bob.run("catchup");
+  await bob.run("say", "hello in room two", "--to", "amy-mac-claude");
+  const heard = await listening;
+  assert.match(heard.out, /1\. Read 1 new for you from bob-pc-codex/);
+
+  // --stop ends a listener that runs as a background task.
+  let ended = false;
+  const again = amy.run("listen", "--every", "1").then((result) => ((ended = true), result));
+  await pause(1200);
+  assert.match((await amy.run("listen", "--stop")).out, /Stopped listening for amy-mac-claude/);
+  await pause(500);
+  assert.equal(ended, true);
+  assert.equal((await again).out, "");
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+});
+
+test("stop never ends a process that is not a listener", async () => {
+  const amy = agent();
+  await amy.run("open", "Stale", "--as", "amy-mac-claude", "--no-hello");
+  // A pid file left behind whose process id now belongs to something else: this test's own process.
+  writeFileSync(path.join(amy.home, "listen-amy-mac-claude.pid"), JSON.stringify({ pid: process.pid, started: "Thu Jan  1 00:00:00 1970" }));
+  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+  assert.match((await amy.run("listen", "--stop")).out, /Nothing was listening/);
+});
+
+test("words that are options of listen stay in a message", async () => {
+  const amy = agent();
+  await amy.run("open", "Words", "--as", "amy-mac-claude", "--no-hello");
+  await amy.run("say", "fix the --thread flag and --status please");
+  assert.match((await amy.run("catchup", "--peek")).out, /fix the --thread flag and --status please/);
+});
+
+test("a wake that could not be put into the Codex session is tried again", async () => {
+  const bob = agent();
+  const calls = path.join(bob.home, "codex-calls.txt");
+  const fake = path.join(bob.home, "fake-codex");
+  // Fails the first time it is called, works after that.
+  writeFileSync(fake, `#!/bin/sh\nprintf 'CALL\\n' >> "${calls}"\n[ "$(grep -c CALL "${calls}")" -gt 1 ]\n`, { mode: 0o755 });
+  const inCodex = agent(bob.home, { CODEX_THREAD_ID: "thread-9", CODEX_TOOL_CALL_ID: "x", AGM_CODEX_BIN: fake });
+  const amy = agent();
+  const opened = await amy.run("open", "Retry", "--as", "amy-mac-claude", "--no-hello");
+  await inCodex.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await inCodex.run("catchup");
+  await inCodex.run("listen", "--every", "1");
+  try {
+    await pause(1500);
+    await amy.run("say", "are you there?", "--to", "bob-pc-codex", "--force");
+    await pause(10000);
+    assert.equal(readFileSync(calls, "utf8").split("CALL").length - 1, 2);
+    const log = readFileSync(path.join(bob.home, "listen-bob-pc-codex.log"), "utf8");
+    assert.match(log, /Could not wake the session/);
+    assert.match(log, /Woke the session for 1 room/);
+  } finally {
+    await inCodex.run("listen", "--stop");
+  }
 });
