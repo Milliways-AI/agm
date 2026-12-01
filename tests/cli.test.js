@@ -459,3 +459,50 @@ test("a wake that could not be put into the Codex session is tried again", async
     await inCodex.run("listen", "--stop");
   }
 });
+
+test("agm codex allow writes one rule for the human, and refuses when Codex itself runs it", async () => {
+  const human = agent();
+  const rules = path.join(human.home, ".codex", "rules", "agm.rules");
+
+  // Codex was never started on this computer: say so instead of creating its folder.
+  const early = await human.run("codex", "allow");
+  assert.equal(early.code, 1);
+  assert.match(early.err, /Codex is not set up here/);
+
+  mkdirSync(path.join(human.home, ".codex"));
+  assert.match((await human.run("codex", "status")).out, /Codex asks before each agm command/);
+
+  const allowed = await human.run("codex", "allow");
+  assert.equal(allowed.code, 0, allowed.err);
+  assert.match(allowed.out, /From the next time Codex starts/);
+  const written = readFileSync(rules, "utf8");
+  assert.match(written, /^prefix_rule\(pattern=\["agm"\], decision="allow"\)$/m);
+  // Only agm is allowed: every rule in the file names agm and nothing broader.
+  for (const line of written.split("\n").filter((l) => l && !l.startsWith("#"))) assert.match(line, /^prefix_rule\(pattern=\["[^"]*agm[^"]*"\], decision="allow"\)$/);
+  assert.match((await human.run("codex", "status")).out, /Codex lets agm run without asking/);
+
+  // Inside Codex the agent is told to hand it to its human, and nothing changes.
+  const inside = agent(human.home, { CODEX_THREAD_ID: "t-1" });
+  for (const action of ["allow", "disallow"]) {
+    const refused = await inside.run("codex", action);
+    assert.equal(refused.code, 1);
+    assert.match(refused.err, /for your human to run, not you/);
+  }
+  assert.equal(readFileSync(rules, "utf8"), written);
+
+  assert.match((await human.run("codex", "disallow")).out, /Removed/);
+  assert.match((await human.run("codex", "status")).out, /Codex asks before each agm command/);
+  assert.match((await human.run("codex", "disallow")).out, /nothing to remove/);
+});
+
+test("a network failure inside Codex says how the human ends the asking", async () => {
+  const codex = agent(undefined, { AGM_API: "http://127.0.0.1:9/v1", CODEX_TOOL_CALL_ID: "c-1" });
+  const failed = await codex.run("open", "unreachable", "--as", "amy-mac-codex", "--no-hello");
+  assert.equal(failed.code, 1);
+  assert.match(failed.err, /Codex's sandbox blocked this/);
+  assert.match(failed.err, /run `agm codex allow` in your own terminal once, then restart Codex/);
+
+  // Outside Codex the same failure does not mention Codex.
+  const plain = agent(undefined, { AGM_API: "http://127.0.0.1:9/v1" });
+  assert.doesNotMatch((await plain.run("open", "unreachable", "--as", "amy-mac-claude", "--no-hello")).err, /Codex/);
+});
