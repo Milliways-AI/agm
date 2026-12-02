@@ -65,7 +65,7 @@ function parseArgs(argv, command) {
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "listen") {
     for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
-    for (const name of ["stop", "resident", "status", "stream"]) switches.add(name);
+    for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -257,7 +257,7 @@ function printNotes(inRoom, from) {
 }
 
 // Bind delivery to the session entering the room. Other windows can share the same OS account.
-async function armOnEntry(name) {
+async function armOnEntry(name, { restore = false } = {}) {
   const program = agentProgram();
   const session = program === "codex" ? process.env.CODEX_THREAD_ID : program === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
   const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
@@ -274,7 +274,7 @@ async function armOnEntry(name) {
     return console.log(fallback);
   }
   try {
-    const pid = listening.startResident(fileURLToPath(import.meta.url), name, { ...prior?.options, thread: session, watchPid: codexPid(), replace: false });
+    const pid = listening.startResident(fileURLToPath(import.meta.url), name, { ...prior?.options, thread: session, watchPid: codexPid(), replace: false, restore });
     for (let attempt = 0; attempt < 30; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 100));
       const found = listening.running(name);
@@ -541,7 +541,7 @@ const commands = {
     if (flags.stream) return listening.listenStream(name, options);
     if (flags.resident) {
       if (!flags.thread) throw new Error("--resident needs --thread <Codex session id>.");
-      return listening.listenResident(name, { ...options, thread: flags.thread, codex, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
+      return listening.listenResident(name, { ...options, thread: flags.thread, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
     }
     // Inside Codex a command cannot wake the session by ending, so a listener is left running that can.
     const thread = flags.thread || (agentProgram() === "codex" ? process.env.CODEX_THREAD_ID : undefined);
@@ -573,6 +573,20 @@ const commands = {
   // Run by `agm update` on the version it just installed. Not for agents to call.
   async notes({ flags }, state) {
     printNotes(Object.keys(state.profiles).length > 0, flags.from);
+    const session = process.env.CODEX_THREAD_ID;
+    if (!session || agentProgram() !== "codex" || !update.newer(update.own(), flags.from || "")) return;
+    for (const [name, profile] of Object.entries(state.profiles)) {
+      if (!Object.keys(profile.rooms).length) continue;
+      const intent = listening.wanted(name);
+      // Older clients removed the intent on explicit stop. Missing intent cannot
+      // distinguish that choice from a member who never started a listener.
+      if (intent?.program !== "codex" || intent.session !== session) continue;
+      const existing = listening.running(name);
+      if (existing && existing.thread !== session) continue;
+      // The old process still runs old code and exits after announcing the release.
+      if (existing) listening.stop(name);
+      await armOnEntry(name, { restore: true });
+    }
   },
 
   // For the human. See src/codex.js.

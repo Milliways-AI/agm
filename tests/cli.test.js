@@ -926,3 +926,26 @@ test("one stream emits two content-free JSON lines without restarting", async ()
     assert.doesNotMatch(notice, /private-one|private-two|Start listening again/);
   }
 });
+
+test("upgrade reconnects only this Codex session and respects a previous stop", async () => {
+  const thread = "01a23262-04e4-7e62-9e5b-a5c7703b1eba";
+  const amy = agent(undefined, { AGM_AGENT: "codex", CODEX_THREAD_ID: thread });
+  const opened = await amy.run("open", "--as", "amy-mac-codex", "--no-hello");
+  assert.equal(opened.code, 0, opened.err);
+  const status = async () => (await amy.run("listen", "--status")).out;
+  try {
+    const pid = Number(/process (\d+)/.exec(await status())[1]);
+    process.kill(pid, "SIGKILL");
+    await pause(300);
+    const other = agent(amy.home, { AGM_AGENT: "codex", CODEX_THREAD_ID: "another-session" });
+    await other.run("notes", "--from", "0.9.6");
+    assert.match(await status(), /No listener/);
+    await amy.run("notes", "--from", "0.9.6");
+    assert.match(await status(), new RegExp(thread));
+    await amy.run("listen", "--stop");
+    await amy.run("notes", "--from", "0.9.6");
+    assert.match(await status(), /No listener/);
+  } finally {
+    await amy.run("listen", "--stop");
+  }
+});

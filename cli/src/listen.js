@@ -456,12 +456,19 @@ export async function listenStream(name, options) {
 }
 
 // Codex: stay, and put each notice into the session we were started from.
-export async function listenResident(name, { thread, codex = "codex", watchPid, ...options }) {
+export async function listenResident(name, { thread, codex = "codex", watchPid, restore, ...options }) {
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
   const holder = claim(name, { thread });
   if (holder) return log(`Another listener is already running for ${name} (process ${holder.pid}). Stopping.`);
   const quit = onSignals(name);
-  want(name, { program: "codex", session: thread, options: keep(options) });
+  if (restore) {
+    // Stop may have cleared intent while the upgrade was launching this child.
+    // Leave the existing intent untouched so a concurrent stop always wins.
+    const intent = wanted(name);
+    if (intent?.program !== "codex" || intent.session !== thread) return quit();
+  } else {
+    want(name, { program: "codex", session: thread, options: keep(options) });
+  }
   log(`Listening for ${name}; waking Codex session ${thread}.`);
   // The listener ends with the Codex program it was started under. Where that program could not be told,
   // it ends after a day instead of staying for ever.
@@ -515,7 +522,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
-export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true }) {
+export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
   // A detached child cannot outlive Codex's per-command Linux PID namespace.
   // Check before touching a PID file: process IDs in this namespace are local.
   if (process.platform === "linux") {
@@ -534,6 +541,7 @@ export function startResident(script, name, { thread, all, every = 20, maxPerHou
   const out = fs.openSync(logFile(name), "a", 0o600);
   const args = [script, "listen", "--resident", "--as", name, "--thread", thread, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
   if (all) args.push("--all");
+  if (restore) args.push("--restore");
   if (watchPid) args.push("--watch-pid", String(watchPid));
   const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ["ignore", out, out], env: { ...process.env, AGM_AS: name } });
   child.unref();
