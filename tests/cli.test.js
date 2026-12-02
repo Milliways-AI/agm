@@ -895,3 +895,34 @@ test("Claude async hook wakes twice in the room owner's session and respects sto
   await receiver.run("listen", "--stop");
   assert.deepEqual(await hook("session-a"), { code: 0, out: "", err: "" });
 });
+
+test("one stream emits two content-free JSON lines without restarting", async () => {
+  const receiver = agent();
+  const sender = agent();
+  const opened = await receiver.run("open", "--as", "amy-pc-grok", "--no-hello");
+  await sender.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-agent", "--no-hello");
+  const stream = receiver.runFor(20000, "listen", "--stream", "--every", "1");
+  try {
+    for (const body of ["private-one", "private-two"]) {
+      await sender.run("say", body, "--to", "amy-pc-grok", "--force");
+      for (let attempt = 0; attempt < 50; attempt++) {
+        await pause(100);
+        try {
+          const memo = JSON.parse(readFileSync(path.join(receiver.home, "listen-amy-pc-grok.json")));
+          if (memo.wakes.length >= (body === "private-one" ? 1 : 2)) break;
+        } catch {}
+      }
+      await receiver.run("catchup");
+    }
+  } finally {
+    await receiver.run("listen", "--stop");
+  }
+  const result = await stream;
+  assert.equal(result.code, 0, result.err);
+  const notices = result.out.trim().split("\n").map(line => JSON.parse(line).notice);
+  assert.equal(notices.length, 2);
+  for (const notice of notices) {
+    assert.match(notice, /agm catchup --as amy-pc-grok/);
+    assert.doesNotMatch(notice, /private-one|private-two|Start listening again/);
+  }
+});
