@@ -18,6 +18,10 @@ const HOSTS = {
   claude: path.join(".claude", "settings.json"),
   codex: path.join(".codex", "hooks.json"),
 };
+function settingsFile(host) {
+  const override = host === "claude" ? process.env.CLAUDE_CONFIG_DIR : process.env.CODEX_HOME;
+  return override ? path.join(override, path.basename(HOSTS[host])) : path.join(os.homedir(), HOSTS[host]);
+}
 const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop" };
 const MARK = "agm.js\" hook";
 
@@ -40,7 +44,7 @@ function writeSettings(file, data) {
 }
 
 function pickHosts(names) {
-  const hosts = names.length ? names : Object.keys(HOSTS).filter((host) => fs.existsSync(path.join(os.homedir(), path.dirname(HOSTS[host]))));
+  const hosts = names.length ? names : Object.keys(HOSTS).filter((host) => fs.existsSync(path.dirname(settingsFile(host))));
   for (const host of hosts) if (!HOSTS[host]) throw new Error(`Unknown agent "${host}". Known: ${Object.keys(HOSTS).join(", ")}.`);
   if (!hosts.length) throw new Error("Neither ~/.claude nor ~/.codex exists here. Name the agent: agm hooks install claude");
   return hosts;
@@ -49,7 +53,7 @@ function pickHosts(names) {
 export function install(names, as) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
-    const file = path.join(os.homedir(), HOSTS[host]);
+    const file = settingsFile(host);
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
     const version = host === "claude" && /^(\d+)\.(\d+)\.(\d+)/.exec(spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "");
@@ -69,7 +73,7 @@ export function install(names, as) {
 
 export function uninstall(names) {
   for (const host of pickHosts(names)) {
-    const file = path.join(os.homedir(), HOSTS[host]);
+    const file = settingsFile(host);
     if (!fs.existsSync(file)) continue;
     const data = readSettings(file);
     if (!data.hooks || typeof data.hooks !== "object") continue;

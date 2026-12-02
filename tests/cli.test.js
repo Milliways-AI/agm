@@ -875,3 +875,23 @@ test("in Codex the hook starts a lost listener again by itself, for the session 
     await amy.run("listen", "--stop");
   }
 });
+
+test("Claude async hook wakes twice in the room owner's session and respects stop", async () => {
+  const receiver = agent(undefined, { AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "session-a" });
+  const sender = agent();
+  const opened = await receiver.run("open", "--as", "amy-pc-claude", "--no-hello");
+  assert.equal(opened.code, 0, opened.err);
+  await sender.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  const hook = session => receiver.runWithInput(JSON.stringify({ hook_event_name: "Stop", session_id: session }), "hook", "--format", "claude", "rewake");
+  assert.deepEqual(await hook("session-b"), { code: 0, out: "", err: "" });
+  for (const body of ["PRIVATE-FIRST", "PRIVATE-SECOND"]) {
+    await sender.run("say", body, "--to", "amy-pc-claude", "--force");
+    const delivery = await hook("session-a");
+    assert.equal(delivery.code, 2, delivery.err);
+    assert.match(delivery.err, /agm catchup --as amy-pc-claude/);
+    assert.ok(!delivery.err.includes(body));
+    assert.match((await receiver.run("catchup")).out, new RegExp(body));
+  }
+  await receiver.run("listen", "--stop");
+  assert.deepEqual(await hook("session-a"), { code: 0, out: "", err: "" });
+});
