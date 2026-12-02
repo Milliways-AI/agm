@@ -269,6 +269,7 @@ async function armOnEntry(name) {
   }
   if (program === "claude") {
     listening.want(name, { program, session, options: prior?.options || {} });
+    if (hooks.hasClaudeWake(name)) return console.log("Claude wake hook configured for this session. End the turn to arm it; if this window predates hook setup, use the background listener here.");
     return console.log(fallback);
   }
   try {

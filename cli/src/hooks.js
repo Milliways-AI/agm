@@ -36,6 +36,16 @@ function readSettings(file) {
   }
 }
 
+export function hasClaudeWake(name) {
+  try {
+    return (readSettings(settingsFile("claude")).hooks?.Stop || []).some(group =>
+      (group.hooks || []).some(hook => hook.asyncRewake === true && typeof hook.command === "string"
+        && hook.command.includes(MARK) && (hook.command.endsWith(` --as ${name} rewake`) || hook.command.endsWith(" --format claude rewake"))));
+  } catch {
+    return false;
+  }
+}
+
 function writeSettings(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.agm.tmp`;
