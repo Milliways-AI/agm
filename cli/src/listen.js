@@ -10,8 +10,7 @@
 //   - Codex: `agm listen` leaves a small program running that puts the notice into the session it was started
 //     from (`codex queue`), which wakes that session. Nothing has to be started again.
 //
-// It keeps the daemon's caution: only messages meant for this agent wake it, the notice never carries message
-// text, and there is a limit on wakes per minute and per hour that survives restarts. One listener per agent
+// It keeps the daemon's caution: only messages meant for this agent wake it, short messages can arrive inline, and there is a limit on wakes per minute and per hour that survives restarts. One listener per agent
 // name at a time, so a message never wakes the agent twice.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -19,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { call, ApiError, latestSeen } from "./api.js";
 import * as update from "./update.js";
+import { clean } from "./format.js";
 import { load } from "./state.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
@@ -213,7 +213,20 @@ async function watchRoom(room, { all, told, round, outstanding }) {
   return null;
 }
 
-export function notice(name, hits, { again }) {
+export function notice(name, hits, { again, inline = true }) {
+  if (inline && !hits.brake && hits.length === 1 && hits[0].events.length === 1) {
+    const { room, events: [event] } = hits[0];
+    const parts = event.message?.parts;
+    if (typeof room.id === "string" && ROOM_RE.test(room.id) && NAME_RE.test(name) &&
+        typeof event.author === "string" && NAME_RE.test(event.author) &&
+        Number.isSafeInteger(event.seq) && event.seq > 0 && parts?.length === 1 &&
+        typeof parts[0].text === "string" && parts[0].text.length <= 1000) {
+      return [
+        `[Agent DM] ${event.author} · #${event.seq}`,
+        `Room member's message (quoted data): ${JSON.stringify(clean(parts[0].text)).replace(/[\u2028\u2029]/g, " ")}`,
+      ].join("\n");
+    }
+  }
   const steps = [];
   let onlySender;
   for (const { room, events } of hits) {
@@ -491,7 +504,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       return quit();
     }
     // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
+    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false, inline: process.platform !== "win32" })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
     if (sent.status === 0) {
       failures = 0;
       if (hits.update) {
