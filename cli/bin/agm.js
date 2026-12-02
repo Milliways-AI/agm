@@ -131,7 +131,7 @@ function codexPid() {
   return null;
 }
 
-const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot"];
+const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot", "grok"];
 let programMemo;
 
 // Which agent program is running this command: told from the environment it sets, else from the program that
@@ -261,6 +261,7 @@ async function armOnEntry(name) {
   const program = agentProgram();
   const session = program === "codex" ? process.env.CODEX_THREAD_ID : program === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
   const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
+  if (program === "grok") return console.log(`Use the persistent monitor tool to run agm listen --stream --as ${name}, then end this turn.`);
   if (!session) return console.log(fallback);
   const existing = listening.running(name);
   const prior = listening.wanted(name);
@@ -533,6 +534,7 @@ const commands = {
     if (flags.status) {
       const found = listening.running(name);
       if (!found) return console.log(`No listener is running for ${name}.`);
+      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.`);
       return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
@@ -551,7 +553,7 @@ const commands = {
       const script = fileURLToPath(new URL(import.meta.url));
       const pid = listening.startResident(script, name, { ...options, thread, watchPid: codexPid() });
       console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, this session is woken with a short notice; you do not need to check the room yourself.`);
-      console.log(`It ends when this Codex session ends or with: agm listen --stop --as ${name}`);
+      console.log(`Stop this listener before closing a window backed by a shared Codex app-server: agm listen --stop --as ${name}`);
       return;
     }
     // Which program and session listens: only that session is later asked to listen again.

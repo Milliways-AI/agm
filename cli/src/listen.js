@@ -402,7 +402,7 @@ function onSignals(name) {
 export async function listenOnce(name, options) {
   const holder = claim(name);
   if (holder) {
-    console.log(`Already listening for ${name} (process ${holder.pid}). There is nothing to start: you will be told when someone talks to you. To end it: agm listen --stop --as ${name}`);
+    console.log(`Already listening for ${name} (process ${holder.pid}). No new room message. The existing listener will wake you. End this turn now without calling listen, catchup or status again. To end it: agm listen --stop --as ${name}`);
     return;
   }
   onSignals(name);
@@ -438,7 +438,7 @@ export async function listenHook(name, session) {
 
 // A host with an output monitor can keep one command and start a turn per output line.
 export async function listenStream(name, options) {
-  if (claim(name)) throw new Error(`A listener is already running for ${name}.`);
+  if (claim(name, { stream: true })) throw new Error(`A listener is already running for ${name}.`);
   onSignals(name);
   endWithParent(name);
   want(name, { program: "stream", options: keep(options) });
