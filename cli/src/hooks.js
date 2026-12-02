@@ -115,7 +115,13 @@ export async function run(state, as, { format, restart, rewake } = {}) {
   const eventName = event?.hook_event_name || event?.hookEventName || "";
   const kind = EVENTS[eventName];
   if (rewake) {
-    if (kind && format === "claude" && name && rooms.length) await listenHook(name, event.session_id);
+    if (kind && format === "claude" && event.session_id) {
+      const candidates = name ? [name] : names.filter(profile => wanted(profile)?.session === event.session_id);
+      if (candidates.length !== 1) return;
+      for (const profile of candidates) {
+        if (Object.keys(state.profiles?.[profile]?.rooms || {}).length) await listenHook(profile, event.session_id);
+      }
+    }
     return;
   }
   // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
