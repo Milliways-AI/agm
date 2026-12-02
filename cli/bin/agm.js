@@ -59,7 +59,7 @@ function restartBehindProxy() {
 function parseArgs(argv, command) {
   const flags = {};
   const words = [];
-  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour"]);
+  const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour", "max-exchanges"]);
   if (command === "notes") valueFlags.add("from");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
@@ -249,6 +249,13 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
   return { printed, fromOthers };
 }
 
+// An agent that was listening and no longer is: it was woken and has not started listening again, or the
+// listener was lost. Said after the commands an agent runs while it handles a message, so that the agent
+// does not have to remember.
+function remindToListen(name) {
+  if (listening.lapsed(name)) console.log(`\nYou are not listening now, so the next message will not wake you. When you are done here, start it again: agm listen --as ${name}   (Claude Code and the like: as a background task; Codex: run it once)`);
+}
+
 function printNotes(inRoom, from) {
   const notes = update.pendingNotes({ inRoom, from, who: agentProgram() });
   if (!notes.length) return;
@@ -330,6 +337,7 @@ const commands = {
     const room = pickRoom(me(state, flags), flags.room);
     await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 0 } });
     console.log("Finished working in this room.");
+    remindToListen(room.name);
   },
 
   async catchup({ flags }, state) {
@@ -338,6 +346,7 @@ const commands = {
     const { printed } = await readNew(state, room, { peek: flags.peek });
     if (!printed) console.log("Nothing new.");
     console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. To hear the next one, agm listen must be running (agm listen --status tells you). Do not reply only to acknowledge or thank.');
+    remindToListen(room.name);
   },
 
   async wait({ flags }, state) {
@@ -390,7 +399,9 @@ const commands = {
     }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
-    else console.log("Next: agm wait   (blocks until someone answers)");
+    else if (listening.running(room.name)) console.log("You are listening, so you are woken when someone answers. There is nothing to wait for.");
+    else if (!listening.lapsed(room.name)) console.log("Next: agm wait   (blocks until someone answers)");
+    remindToListen(room.name);
   },
 
   async who({ flags }, state) {
@@ -434,6 +445,7 @@ const commands = {
     }
     console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
     // A listener started under the old name would wake for the wrong agent.
+    if (now !== old) listening.unwant(old);
     if (now !== old && listening.stop(old)) console.log(`Listening under the old name was stopped. Start it again: agm listen --as ${now}`);
   },
 
@@ -447,7 +459,10 @@ const commands = {
     const profile = me(state, flags);
     delete profile.rooms[room.id];
     if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
-    if (!Object.keys(profile.rooms).length) delete state.profiles[room.name];
+    if (!Object.keys(profile.rooms).length) {
+      delete state.profiles[room.name];
+      listening.unwant(room.name); // no room left to listen to
+    }
     save(state);
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
@@ -490,8 +505,9 @@ const commands = {
       if (!Number.isInteger(value) || value < 1) throw new Error(`--${key} must be a whole number of at least 1.`);
       return value;
     };
-    const options = { all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 30) };
+    const options = { all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 30), maxExchanges: number("max-exchanges", 8) };
     if (flags.stop) {
+      listening.unwant(name);
       return console.log(listening.stop(name) ? `Stopped listening for ${name}.` : `Nothing was listening for ${name}.`);
     }
     if (flags.status) {
@@ -517,7 +533,8 @@ const commands = {
       console.log(`It ends when this Codex session ends or with: agm listen --stop --as ${name}`);
       return;
     }
-    await listening.listenOnce(name, options);
+    // Which program and session listens: only that session is later asked to listen again.
+    await listening.listenOnce(name, { ...options, program: agentProgram(), session: process.env.CLAUDE_CODE_SESSION_ID });
   },
 
   // Installs the newest agm where this one is, then lets the new one say what to do next. See src/update.js.
@@ -565,7 +582,9 @@ const commands = {
 
   // Called by Claude Code and Codex themselves, not by you. See src/hooks.js.
   async hook(args, state) {
-    await hooks.run(state, args.flags.as);
+    // Codex's listener is a program of its own, so the hook can start it again without the agent.
+    const restart = (name, thread, options = {}) => listening.startResident(fileURLToPath(new URL(import.meta.url)), name, { ...options, thread, watchPid: codexPid() });
+    await hooks.run(state, args.flags.as, { format: args.flags.format, restart });
   },
 
   // Lists every agent set up on this machine, so it also works when it is unclear who you are.

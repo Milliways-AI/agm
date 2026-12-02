@@ -1,7 +1,7 @@
 // Drives the real agm command as two separate agents (two AGM_HOME folders) against a running server.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync, cpSync, rmSync, realpathSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -671,5 +671,150 @@ test("only the server agm is installed from can say a newer agm is out", async (
     assert.doesNotMatch(said.out, /out of date/);
   } finally {
     foreign.close();
+  }
+});
+
+test("an agent that stops listening is told so, by its commands and by the stop hook, until it listens again", async () => {
+  const amy = agent(undefined, { CLAUDE_CODE_SESSION_ID: "sess-amy-0001" });
+  const bob = agent();
+  const opened = await amy.run("open", "Keep listening", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  const stopEvent = JSON.stringify({ hook_event_name: "Stop", session_id: "sess-amy-0001" });
+  const hook = (event) => amy.runWithInput(event, "hook", "--format", "claude");
+
+  // Never listened: nothing to remind of, and the old pointer to agm wait stays.
+  const before = await amy.run("say", "hello");
+  assert.doesNotMatch(before.out, /You are not listening now/);
+  assert.match(before.out, /Next: agm wait/);
+  await bob.run("catchup");
+  assert.equal((await hook(stopEvent)).out, "");
+
+  // Listening: said so instead of sending the agent off to wait.
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1200);
+  await amy.run("catchup");
+  assert.match((await amy.run("say", "still here", "--force")).out, /You are listening, so you are woken when someone answers/);
+  assert.equal((await hook(stopEvent)).out, "");
+
+  // Woken: the listener has ended, and until it is started again every step says so.
+  await bob.run("say", "amy?", "--force");
+  await listening;
+  const read = await amy.run("catchup");
+  assert.match(read.out, /You are not listening now, so the next message will not wake you\. When you are done here, start it again: agm listen --as amy-mac-claude/);
+  const answered = await amy.run("say", "yes?");
+  assert.match(answered.out, /You are not listening now/);
+  assert.doesNotMatch(answered.out, /Next: agm wait/);
+
+  // Another session under the same name (a second window, a headless run) is not made the listener.
+  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop", session_id: "sess-other-0002" }))).out, "");
+  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop" }))).out, "");
+  // The session that was listening, about to end its turn: the stop hook holds it, once.
+  const held = JSON.parse((await hook(stopEvent)).out);
+  assert.equal(held.decision, "block");
+  assert.match(held.reason, /Your listener has ended.*Run this now as a background task, then finish: agm listen --as amy-mac-claude/);
+  assert.doesNotMatch(held.reason, /have not been read yet/);
+  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop", session_id: "sess-amy-0001", stop_hook_active: true }))).out, "");
+  // Only when stopping: a prompt is not held up for it.
+  assert.equal((await hook(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "sess-amy-0001" }))).out, "");
+
+  // Listening again: quiet. Told to stop by the human: quiet too.
+  const again = amy.run("listen", "--every", "1");
+  await pause(1200);
+  assert.equal((await hook(stopEvent)).out, "");
+  await amy.run("listen", "--stop");
+  await again;
+  assert.equal((await hook(stopEvent)).out, "");
+  assert.doesNotMatch((await amy.run("catchup")).out, /You are not listening now/);
+
+  // Out of every room: nothing to listen to, so nothing is said or held, even though it was never told to stop.
+  const last = amy.run("listen", "--every", "1");
+  await pause(1200);
+  await bob.run("catchup");
+  await bob.run("say", "bye", "--force");
+  await last;
+  assert.equal(JSON.parse((await hook(stopEvent)).out).decision, "block");
+  await amy.run("leave");
+  assert.equal((await hook(stopEvent)).out, "");
+});
+
+test("after wake upon wake from the same member the notice sends the agent to its human instead of answering", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Brake", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+  await bob.run("catchup");
+
+  // One round: bob speaks, amy is woken, reads and answers.
+  const round = async (n) => {
+    const listening = amy.run("listen", "--every", "1", "--max-exchanges", "2");
+    await pause(1200);
+    await bob.run("say", `ping ${n}`, "--force");
+    const woken = await listening;
+    await amy.run("catchup");
+    await amy.run("say", `pong ${n}`, "--force");
+    return woken.out;
+  };
+  assert.match(await round(1), /Someone is talking to you/);
+  assert.match(await round(2), /Someone is talking to you/);
+
+  const braked = await round(3);
+  assert.match(braked, /^\[Agent DM\] bob-pc-codex has woken you 2 times in a row \(amy-mac-claude\)/);
+  assert.match(braked, /1\. Read, but do not answer in the room: 1 new for you from bob-pc-codex: agm catchup --as amy-mac-claude --room \w+/);
+  assert.match(braked, /2\. Tell your human what the two of you have been going back and forth about, and ask whether to go on/);
+  assert.match(braked, /3\. Start listening again as a background task: agm listen --as amy-mac-claude/);
+  assert.doesNotMatch(braked, /Answer where an answer is needed|ping 3/);
+
+  // The count starts over: the next wake is an ordinary one.
+  assert.match(await round(4), /Someone is talking to you/);
+});
+
+test("in Codex the hook starts a lost listener again by itself, for the session that was listening, and says nothing", async () => {
+  const amy = agent();
+  const opened = await amy.run("open", "Codex relisten", "--as", "amy-mac-codex", "--no-hello");
+  assert.equal(opened.code, 0, opened.err);
+  const thread = "01a23262-04e4-7e62-9e5b-a5c7703b1ebd";
+  const prompt = (session) => JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session });
+  const hook = (session) => amy.runWithInput(prompt(session), "hook", "--format", "codex");
+  const status = async () => (await amy.run("listen", "--status")).out;
+  // Starts a listener for the session, lets it record itself, then kills it the hard way.
+  const loseListener = async () => {
+    const started = await amy.run("listen", "--thread", thread, "--max-exchanges", "3");
+    assert.equal(started.code, 0, started.err);
+    await pause(1500);
+    process.kill(Number(/process (\d+)/.exec(await status())[1]), "SIGKILL");
+    await pause(300);
+    assert.match(await status(), /No listener is running/);
+  };
+
+  try {
+    // Never listened: the hook leaves it alone.
+    assert.equal((await hook(thread)).out, "");
+    await pause(1500);
+    assert.match(await status(), /No listener is running/);
+
+    await loseListener();
+    // Another Codex session under the same name is not turned into the listener.
+    assert.equal((await hook("01a23262-ffff-7e62-9e5b-000000000000")).out, "");
+    // Nor is anything that is not a session id passed on to a command line.
+    assert.equal((await hook("--version")).out, "");
+    assert.equal((await hook("x; rm -rf /")).out, "");
+    await pause(1500);
+    assert.match(await status(), /No listener is running/);
+
+    // The session that was listening: back, silently, with the options it had. Two hooks at once start one.
+    const both = await Promise.all([hook(thread), hook(thread)]);
+    for (const hooked of both) assert.deepEqual([hooked.code, hooked.out], [0, ""]);
+    await pause(2000);
+    assert.match(await status(), new RegExp(`waking Codex session ${thread}`));
+    const info = JSON.parse(readFileSync(path.join(amy.home, "listen-amy-mac-codex.on"), "utf8"));
+    assert.deepEqual([info.program, info.session, info.options.maxExchanges], ["codex", thread, 3]);
+    const residents = execFileSync("ps", ["-eo", "args"], { encoding: "utf8" }).split("\n").filter((line) => line.includes("--resident") && line.includes(`--thread ${thread}`));
+    assert.equal(residents.length, 1, residents.join("\n"));
+  } finally {
+    await amy.run("listen", "--stop");
   }
 });
