@@ -26,9 +26,7 @@ const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
 const memoFile = (name) => path.join(dir(), `listen-${safe(name)}.json`);
 const pidFile = (name) => path.join(dir(), `listen-${safe(name)}.pid`);
-// Present from the first `agm listen` until `agm listen --stop`: the agent is meant to be listening. Other
-// commands and the session hooks use it to say so when the listener is gone (the agent was woken and did not
-// start it again, or lost track of it).
+// Remember listener intent until an explicit stop, including across unexpected exits.
 const wantFile = (name) => path.join(dir(), `listen-${safe(name)}.on`);
 // It records which program and which session listened, so that only that session is asked to listen again
 // (several sessions, and several agent programs, can share one name), and the options it listened with.

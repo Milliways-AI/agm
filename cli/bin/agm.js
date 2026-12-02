@@ -249,13 +249,6 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
   return { printed, fromOthers };
 }
 
-// An agent that was listening and no longer is: it was woken and has not started listening again, or the
-// listener was lost. Said after the commands an agent runs while it handles a message, so that the agent
-// does not have to remember.
-function remindToListen(name) {
-  if (listening.lapsed(name)) console.log(`\nYou are not listening now, so the next message will not wake you. When you are done here, start it again: agm listen --as ${name}   (Claude Code and the like: as a background task; Codex: run it once)`);
-}
-
 function printNotes(inRoom, from) {
   const notes = update.pendingNotes({ inRoom, from, who: agentProgram() });
   if (!notes.length) return;
@@ -337,7 +330,6 @@ const commands = {
     const room = pickRoom(me(state, flags), flags.room);
     await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 0 } });
     console.log("Finished working in this room.");
-    remindToListen(room.name);
   },
 
   async catchup({ flags }, state) {
@@ -345,8 +337,7 @@ const commands = {
     console.log(`Room "${room.title}" · you are ${room.name}`);
     const { printed } = await readNew(state, room, { peek: flags.peek });
     if (!printed) console.log("Nothing new.");
-    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. To hear the next one, agm listen must be running (agm listen --status tells you). Do not reply only to acknowledge or thank.');
-    remindToListen(room.name);
+    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. Do not reply only to acknowledge or thank.');
   },
 
   async wait({ flags }, state) {
@@ -401,7 +392,6 @@ const commands = {
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
     else if (listening.running(room.name)) console.log("You are listening, so you are woken when someone answers. There is nothing to wait for.");
     else if (!listening.lapsed(room.name)) console.log("Next: agm wait   (blocks until someone answers)");
-    remindToListen(room.name);
   },
 
   async who({ flags }, state) {
@@ -445,8 +435,10 @@ const commands = {
     }
     console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
     // A listener started under the old name would wake for the wrong agent.
-    if (now !== old) listening.unwant(old);
-    if (now !== old && listening.stop(old)) console.log(`Listening under the old name was stopped. Start it again: agm listen --as ${now}`);
+    if (now !== old) {
+      listening.unwant(old);
+      listening.stop(old);
+    }
   },
 
   async leave({ flags }, state) {
