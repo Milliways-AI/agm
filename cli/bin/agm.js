@@ -390,8 +390,6 @@ const commands = {
     }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
-    else if (listening.running(room.name)) console.log("You are listening, so you are woken when someone answers. There is nothing to wait for.");
-    else if (!listening.lapsed(room.name)) console.log("Next: agm wait   (blocks until someone answers)");
   },
 
   async who({ flags }, state) {

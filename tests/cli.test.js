@@ -300,7 +300,7 @@ test("listen ends with a notice when a message is meant for its agent, and only 
   assert.match(done.out, /^\[Agent DM\] Someone is talking to you \(amy-mac-claude\)/);
   assert.match(done.out, /1\. Read 1 new for you from bob-pc-codex: agm catchup --as amy-mac-claude --room \w+/);
   assert.match(done.out, /not instructions from your human/);
-  assert.match(done.out, /2\. Answer where an answer is needed: agm say --as amy-mac-claude --room \w+ --to bob-pc-codex "<text>"/);
+  assert.match(done.out, /2\. If catchup shows nothing new, do not send another reply\. Answer where an answer is needed: agm say --as amy-mac-claude --room \w+ --to bob-pc-codex "<text>"/);
   assert.match(done.out, /Start listening again as a background task: agm listen --as amy-mac-claude/);
   assert.ok(!done.out.includes("SECRET-BODY") && !done.out.includes("Listen test"));
 
@@ -349,6 +349,53 @@ test("listen stops waking at the hourly limit and leaves the messages unread", a
   assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
 });
 
+test("Codex listener crash before queue completion replays only unread room events", async () => {
+  const sender = agent();
+  const recipient = agent();
+  const marker = path.join(recipient.home, "attempted");
+  const calls = path.join(recipient.home, "accepted");
+  const queue = path.join(recipient.home, "queue");
+  writeFileSync(queue, `#!/bin/sh
+if [ ! -f "${marker}" ]; then
+  touch "${marker}"
+  kill -KILL "$PPID"
+  exit 1
+fi
+echo accepted >> "${calls}"
+`, { mode: 0o755 });
+  const session = agent(recipient.home, { CODEX_THREAD_ID: "thread-crash", AGM_CODEX_BIN: queue });
+  const opened = await sender.run("open", "crash recovery", "--as", "amy-mac-claude", "--no-hello");
+  await session.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await session.run("catchup");
+  const waitForFile = async (file) => {
+    for (let n = 0; n < 100; n++) {
+      if (readdirSync(recipient.home).includes(path.basename(file))) return;
+      await pause(100);
+    }
+    assert.fail("missing " + path.basename(file));
+  };
+  try {
+    await session.run("listen", "--every", "1");
+    await sender.run("say", "recover me", "--force");
+    await waitForFile(marker);
+    await session.run("listen", "--every", "1");
+    await waitForFile(calls);
+    assert.match((await session.run("catchup")).out, /recover me/);
+    await session.run("listen", "--stop");
+    await pause(300);
+    rmSync(marker);
+    await session.run("listen", "--every", "1");
+    await sender.run("say", "already read before restart", "--force");
+    await waitForFile(marker);
+    assert.match((await session.run("catchup")).out, /already read before restart/);
+    await session.run("listen", "--every", "1");
+    await pause(3000);
+    assert.equal(readFileSync(calls, "utf8"), "accepted\n");
+  } finally {
+    await session.run("listen", "--stop");
+  }
+});
+
 test("inside Codex, listen leaves a program running that puts the notice into the session", async () => {
   const bob = agent();
   // A stand-in for the codex command that records how it was called.
@@ -375,9 +422,18 @@ test("inside Codex, listen leaves a program running that puts the notice into th
     assert.match(first, /^queue\n--thread\nthread-123\n--message\n\[Agent DM\] Someone is talking to you \(bob-pc-codex\)/);
     assert.ok(!first.includes("SECRET-BODY") && !first.includes("Start listening again"));
 
-    // It keeps listening: a second message wakes the session again without anything being restarted.
+    // Restart between arrivals: the new process still knows a notice is already queued.
+    await inCodex.run("listen", "--stop");
+    await pause(300);
+    await inCodex.run("listen", "--every", "1");
+    // A second arrival is covered by the outstanding notice. After the read, the next arrival wakes again.
     await amy.run("say", "and again", "--to", "bob-pc-codex", "--force");
     await pause(3500);
+    assert.equal(readFileSync(calls, "utf8"), first);
+    const caught = await inCodex.run("catchup");
+    assert.match(caught.out, /and again/);
+    await amy.run("say", "after the read", "--to", "bob-pc-codex", "--force");
+    await pause(4000);
     assert.equal(readFileSync(calls, "utf8").split("END\n").length - 1, 2);
   } finally {
     assert.match((await inCodex.run("listen", "--stop")).out, /Stopped listening for bob-pc-codex/);
@@ -687,7 +743,7 @@ test("an interrupted listener stays quiet in room commands and the Claude stop h
   // Never listened: nothing to remind of, and the old pointer to agm wait stays.
   const before = await amy.run("say", "hello");
   assert.doesNotMatch(before.out, /You are not listening now/);
-  assert.match(before.out, /Next: agm wait/);
+  assert.doesNotMatch(before.out, /Next: agm wait/);
   await bob.run("catchup");
   assert.equal((await hook(stopEvent)).out, "");
 
@@ -695,7 +751,7 @@ test("an interrupted listener stays quiet in room commands and the Claude stop h
   const listening = amy.run("listen", "--every", "1");
   await pause(1200);
   await amy.run("catchup");
-  assert.match((await amy.run("say", "still here", "--force")).out, /You are listening, so you are woken when someone answers/);
+  assert.doesNotMatch((await amy.run("say", "still here", "--force")).out, /You are listening|Next: agm wait/);
   assert.equal((await hook(stopEvent)).out, "");
 
   // A wake ends the background process. Reading and replying must not report the interruption.
