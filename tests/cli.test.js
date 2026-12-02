@@ -522,7 +522,7 @@ test("a wake that could not be put into the Codex session is tried again", async
     assert.equal(readFileSync(calls, "utf8").split("CALL").length - 1, 2);
     const log = readFileSync(path.join(bob.home, "listen-bob-pc-codex.log"), "utf8");
     assert.match(log, /Could not wake the session/);
-    assert.match(log, /Woke the session for 1 room/);
+    assert.match(log, /Queued a notice for 1 room/);
   } finally {
     await inCodex.run("listen", "--stop");
   }

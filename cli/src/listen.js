@@ -500,7 +500,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       }
       hits.memo.roomHold = { thread, rooms: Object.fromEntries(outstanding) };
       writeMemo(name, hits.memo);
-      log(`Woke the session for ${hits.length} room(s).`);
+      log(`Queued a notice for ${hits.length} room(s).`);
     } else {
       failures++;
       // Not delivered: forget having said it, so it is tried again.
