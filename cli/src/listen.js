@@ -69,7 +69,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function readMemo(name) {
   try {
     const memo = JSON.parse(fs.readFileSync(memoFile(name), "utf8"));
-    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold, streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null };
+    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold, roomHold: memo.roomHold, streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null };
   } catch {
     return { wakes: [], told: {} };
   }
@@ -156,7 +156,7 @@ const ROOM_RE = /^[a-z0-9]{6,32}$/;
 
 // Waits on one room until it has messages meant for this agent. Resolves with them, or with { left } when
 // this agent is no longer in the room, or with null when the round was called off.
-async function watchRoom(room, { all, told, round }) {
+async function watchRoom(room, { all, told, round, outstanding }) {
   let after = Math.max(room.cursor || 0, told || 0);
   let pairMemo;
   // Is a message to everyone meant for me? Only when there are two of us, where "everyone" can mean nobody
@@ -194,7 +194,21 @@ async function watchRoom(room, { all, told, round }) {
       if (event.type !== "message" || event.author === room.name) continue;
       if (all || (Array.isArray(event.to) ? event.to.includes(room.name) : await pair())) mine.push(event);
     }
-    if (mine.length) return { room, events: mine, upTo: after };
+    if (mine.length) {
+      // The previous notice already asks this session to read the whole room. Let that read cover
+      // newer arrivals. Bound the hold in case the session abandoned its previous turn.
+      const previous = outstanding?.get(room.id);
+      let cursor = current.cursor || 0;
+      while (previous && cursor < previous.seq && Date.now() < previous.until) {
+        await Promise.race([sleep(1000), round.ended]);
+        if (round.over) return null;
+        const latest = load().profiles?.[room.name]?.rooms?.[room.id];
+        if (!latest) return { room, left: true };
+        cursor = latest.cursor || 0;
+      }
+      const unread = mine.filter(event => event.seq > cursor);
+      if (unread.length) return { room, events: unread, upTo: after };
+    }
   }
   return null;
 }
@@ -212,7 +226,7 @@ export function notice(name, hits, { again }) {
   }
   // With one room and one sender the answer command is complete but for the text.
   const where = hits.length === 1 && ROOM_RE.test(String(hits[0].room.id)) ? hits[0].room.id : "<room>";
-  steps.push(`Answer where an answer is needed: agm say --as ${name} --room ${where} --to ${onlySender || "<sender>"} "<text>"`);
+  steps.push(`If catchup shows nothing new, do not send another reply. Answer where an answer is needed: agm say --as ${name} --room ${where} --to ${onlySender || "<sender>"} "<text>"`);
   steps.push("Tell your human in a line or two what came in and what you answered.");
   if (again) steps.push(`Start listening again as a background task: agm listen --as ${name}`);
   if (hits.brake) {
@@ -248,10 +262,8 @@ export function updateNotice(name, latest) {
   ].join("\n");
 }
 
-// Blocks until there is something to tell this agent, respecting the limits. Returns the rooms with news
-// (each with `before`, what the agent had been told up to, so a failed delivery can be undone), or null
-// when the agent is in no room any more.
-export async function nextWake(name, { all = false, every = 20, maxPerHour = 30, maxExchanges = 8, log = () => {} } = {}) {
+// Wait for room events the agent has not read or been notified about.
+export async function nextWake(name, { all = false, every = 20, maxPerHour = 30, maxExchanges = 8, log = () => {}, outstanding } = {}) {
   const gone = new Set(); // rooms that refused this agent: not asked again by this process
   for (;;) {
     const profile = () => Object.values(load().profiles?.[name]?.rooms || {}).filter((room) => !gone.has(room.id));
@@ -280,7 +292,7 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
       }
       return null;
     })();
-    const pending = rooms.map((room) => watchRoom(room, { all, told: memo.told[room.id], round }));
+    const pending = rooms.map((room) => watchRoom(room, { all, told: memo.told[room.id], round, outstanding }));
     // An agent that only listens runs no command that could tell it agm is out of date, so the listener
     // does, once for each new version. The server names the newest version on every answer.
     const outdated = (async () => {
@@ -323,7 +335,6 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
     if (!hits.length) continue;
     fresh.wakes = fresh.wakes.filter((at) => at > now - 3600 * 1000);
     for (const hit of hits) {
-      hit.before = fresh.told[hit.room.id] || 0;
       fresh.told[hit.room.id] = hit.upTo;
     }
     if (fresh.wakes.length >= maxPerHour) {
@@ -335,13 +346,20 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
     }
     const sinceLast = fresh.wakes.length ? now - fresh.wakes[fresh.wakes.length - 1] : Infinity;
     if (sinceLast < every * 1000) await sleep(every * 1000 - sinceLast);
+    const currentRooms = load().profiles?.[name]?.rooms || {};
+    hits = hits.filter(hit => {
+      const current = currentRooms[hit.room.id];
+      if (!current) return false;
+      hit.events = hit.events.filter(event => event.seq > current.cursor);
+      return hit.events.length > 0;
+    });
+    if (!hits.length) continue;
     fresh.wakes.push(Date.now());
     // The brake on two agents answering each other without end: wake after wake from the same single member
     // of the same room, each within ten minutes of the last. Past the limit the agent is told to stop
     // answering and go to its human, and the count starts over.
     const senders = hits.length === 1 ? [...new Set(hits[0].events.map((e) => e.author))] : [];
     const streak = fresh.streak;
-    hits.streakBefore = streak;
     if (senders.length !== 1) fresh.streak = null;
     else if (streak && streak.room === hits[0].room.id && streak.sender === senders[0] && now - streak.at < 10 * 60 * 1000) fresh.streak = { ...streak, count: streak.count + 1, at: now };
     else fresh.streak = { room: hits[0].room.id, sender: senders[0], count: 1, at: now };
@@ -350,18 +368,12 @@ export async function nextWake(name, { all = false, every = 20, maxPerHour = 30,
       fresh.streak = null;
       log(`Brake: ${maxExchanges} wakes in a row from one member. Sending the agent to its human.`);
     }
-    writeMemo(name, fresh);
+    // In resident mode the durable room history and the last confirmed cursor are the retry
+    // queue. Commit the new position only after Codex accepts the wake.
+    if (outstanding) hits.memo = fresh;
+    else writeMemo(name, fresh);
     return hits;
   }
-}
-
-// A wake that did not reach the agent: forget having told it, so the next listener tries again.
-function untell(name, hits) {
-  const memo = readMemo(name);
-  for (const hit of hits) if (memo.told[hit.room.id] === hit.upTo) memo.told[hit.room.id] = hit.before;
-  // The wake did not happen, so it does not count toward the brake either.
-  if ("streakBefore" in hits) memo.streak = hits.streakBefore || null;
-  writeMemo(name, memo);
 }
 
 // Ends this process when the program that started it is gone, so a listener never outlives its session
@@ -426,9 +438,12 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
     }
   }, 30000);
   guard.unref?.();
+  const priorHold = readMemo(name).roomHold;
+  const outstanding = new Map(Object.entries(priorHold?.thread === thread ? priorHold.rooms || {} : {}));
+
   let failures = 0;
   for (;;) {
-    const hits = await nextWake(name, { ...options, log });
+    const hits = await nextWake(name, { ...options, log, outstanding });
     if (!hits) {
       log("Not in a room to listen to any more. Stopping.");
       return quit();
@@ -442,12 +457,20 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
         log(`Told the session agm ${hits.update} is out. Stopping.`);
         return quit();
       }
+      for (const [id, prior] of outstanding) {
+        if (prior.until <= Date.now()) outstanding.delete(id);
+      }
+      for (const hit of hits) {
+        outstanding.set(hit.room.id, { seq: hit.events.at(-1).seq, until: Date.now() + 120000 });
+      }
+      hits.memo.roomHold = { thread, rooms: Object.fromEntries(outstanding) };
+      writeMemo(name, hits.memo);
       log(`Woke the session for ${hits.length} room(s).`);
     } else {
       failures++;
       // Not delivered: forget having said it, so it is tried again.
       if (hits.update) writeMemo(name, { ...readMemo(name), updateTold: undefined });
-      else untell(name, hits);
+
       log(`Could not wake the session (${(sent.stderr || sent.error?.message || "").trim().slice(0, 200)}).`);
       if (failures >= 3) {
         log("Giving up after three failures.");
@@ -462,6 +485,19 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
 export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid }) {
+  // A detached child cannot outlive Codex's per-command Linux PID namespace.
+  // Check before touching a PID file: process IDs in this namespace are local.
+  if (process.platform === "linux") {
+    let sandboxInit = [];
+    try {
+      sandboxInit = fs.readFileSync("/proc/1/cmdline", "utf8").split("\0");
+    } catch {
+      // procfs is optional.
+    }
+    if (sandboxInit.includes("--apply-seccomp-then-exec")) {
+      throw new Error("This Codex command runs in a temporary process namespace. A background listener started here would end with the command. Ask your human to approve agm listen outside the sandbox, or use agm codex allow in their own terminal and restart Codex.");
+    }
+  }
   stop(name);
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   const out = fs.openSync(logFile(name), "a", 0o600);
