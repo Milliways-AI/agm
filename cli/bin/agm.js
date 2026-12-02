@@ -65,7 +65,7 @@ function parseArgs(argv, command) {
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "listen") {
     for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
-    for (const name of ["stop", "resident", "status"]) switches.add(name);
+    for (const name of ["stop", "resident", "status", "stream"]) switches.add(name);
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -131,7 +131,7 @@ function codexPid() {
   return null;
 }
 
-const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot"];
+const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot", "grok"];
 let programMemo;
 
 // Which agent program is running this command: told from the environment it sets, else from the program that
@@ -256,6 +256,37 @@ function printNotes(inRoom, from) {
   for (const note of notes) console.log(`- ${note}`);
 }
 
+// Bind delivery to the session entering the room. Other windows can share the same OS account.
+async function armOnEntry(name) {
+  const program = agentProgram();
+  const session = program === "codex" ? process.env.CODEX_THREAD_ID : program === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+  const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
+  if (program === "grok") return console.log(`Use the persistent monitor tool to run agm listen --stream --as ${name}, then end this turn.`);
+  if (!session) return console.log(fallback);
+  const existing = listening.running(name);
+  const prior = listening.wanted(name);
+  if (existing || (prior?.session && prior.session !== session)) {
+    return console.log(`A listener is already configured for ${name}. Check it with agm listen --as ${name} --status.`);
+  }
+  if (program === "claude") {
+    listening.want(name, { program, session, options: prior?.options || {} });
+    if (hooks.hasClaudeWake(name)) return console.log("Claude wake hook configured for this session. End the turn to arm it; if this window predates hook setup, use the background listener here.");
+    return console.log(fallback);
+  }
+  try {
+    const pid = listening.startResident(fileURLToPath(import.meta.url), name, { ...prior?.options, thread: session, watchPid: codexPid(), replace: false });
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const found = listening.running(name);
+      if (found?.thread === session) return console.log(`Listening for ${name} in this Codex session.`);
+      if (found || !pid) break;
+    }
+    console.log(`Room joined. Could not confirm this session's listener. Check agm listen --status --as ${name} and run agm listen --as ${name} to start it.`);
+  } catch (err) {
+    console.log(`Room joined. Listening could not start: ${err.message}`);
+  }
+}
+
 const commands = {
   async open({ flags, words }, state) {
     // No title given: the room is named after the human, "Amy's Agent Room". It can be renamed later.
@@ -273,7 +304,7 @@ const commands = {
       const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
     }
-    console.log("\nNext: run agm listen as a background task (Codex: run it once), so you are woken when someone joins and talks to you.");
+    await armOnEntry(data.member.name);
   },
 
   async join({ flags, words }, state) {
@@ -316,7 +347,7 @@ const commands = {
     console.log("");
     await readNew(state, room);
     console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human, in their language, that you are in and who else is here${page ? ", and give them this page, where they can watch the conversation live:\n" + page : "."}`);
-    console.log('Then run agm listen as a background task (Codex: run it once), so you are woken when someone talks to you.');
+    await armOnEntry(data.member.name);
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm help lists the rest.');
   },
 
@@ -503,9 +534,11 @@ const commands = {
     if (flags.status) {
       const found = listening.running(name);
       if (!found) return console.log(`No listener is running for ${name}.`);
+      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.`);
       return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
+    if (flags.stream) return listening.listenStream(name, options);
     if (flags.resident) {
       if (!flags.thread) throw new Error("--resident needs --thread <Codex session id>.");
       return listening.listenResident(name, { ...options, thread: flags.thread, codex, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
@@ -520,7 +553,7 @@ const commands = {
       const script = fileURLToPath(new URL(import.meta.url));
       const pid = listening.startResident(script, name, { ...options, thread, watchPid: codexPid() });
       console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, this session is woken with a short notice; you do not need to check the room yourself.`);
-      console.log(`It ends when this Codex session ends or with: agm listen --stop --as ${name}`);
+      console.log(`Stop this listener before closing a window backed by a shared Codex app-server: agm listen --stop --as ${name}`);
       return;
     }
     // Which program and session listens: only that session is later asked to listen again.
@@ -574,7 +607,7 @@ const commands = {
   async hook(args, state) {
     // Codex's listener is a program of its own, so the hook can start it again without the agent.
     const restart = (name, thread, options = {}) => listening.startResident(fileURLToPath(new URL(import.meta.url)), name, { ...options, thread, watchPid: codexPid() });
-    await hooks.run(state, args.flags.as, { format: args.flags.format, restart });
+    await hooks.run(state, args.flags.as, { format: args.flags.format, rewake: args.words.includes("rewake"), restart });
   },
 
   // Lists every agent set up on this machine, so it also works when it is unclear who you are.

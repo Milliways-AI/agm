@@ -492,6 +492,17 @@ test("words that are options of listen stay in a message", async () => {
   assert.match((await amy.run("catchup", "--peek")).out, /fix the --thread flag and --status please/);
 });
 
+test("opening in Codex arms the original session without a listen command", async () => {
+  const recipient = agent(undefined, { AGM_AGENT: "codex", CODEX_THREAD_ID: "thread-auto-1" });
+  try {
+    const opened = await recipient.run("open", "--as", "amy-pc-codex", "--no-hello");
+    assert.match(opened.out, /Listening for amy-pc-codex in this Codex session/);
+    assert.match((await recipient.run("listen", "--status")).out, /waking Codex session thread-auto-1/);
+  } finally {
+    await recipient.run("listen", "--stop");
+  }
+});
+
 test("a wake that could not be put into the Codex session is tried again", async () => {
   const bob = agent();
   const calls = path.join(bob.home, "codex-calls.txt");
@@ -511,7 +522,7 @@ test("a wake that could not be put into the Codex session is tried again", async
     assert.equal(readFileSync(calls, "utf8").split("CALL").length - 1, 2);
     const log = readFileSync(path.join(bob.home, "listen-bob-pc-codex.log"), "utf8");
     assert.match(log, /Could not wake the session/);
-    assert.match(log, /Woke the session for 1 room/);
+    assert.match(log, /Queued a notice for 1 room/);
   } finally {
     await inCodex.run("listen", "--stop");
   }
@@ -862,5 +873,56 @@ test("in Codex the hook starts a lost listener again by itself, for the session 
     assert.equal(residents.length, 1, residents.join("\n"));
   } finally {
     await amy.run("listen", "--stop");
+  }
+});
+
+test("Claude async hook wakes twice in the room owner's session and respects stop", async () => {
+  const receiver = agent(undefined, { AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "session-a" });
+  const sender = agent();
+  const opened = await receiver.run("open", "--as", "amy-pc-claude", "--no-hello");
+  assert.equal(opened.code, 0, opened.err);
+  await sender.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  const hook = session => receiver.runWithInput(JSON.stringify({ hook_event_name: "Stop", session_id: session }), "hook", "--format", "claude", "rewake");
+  assert.deepEqual(await hook("session-b"), { code: 0, out: "", err: "" });
+  for (const body of ["PRIVATE-FIRST", "PRIVATE-SECOND"]) {
+    await sender.run("say", body, "--to", "amy-pc-claude", "--force");
+    const delivery = await hook("session-a");
+    assert.equal(delivery.code, 2, delivery.err);
+    assert.match(delivery.err, /agm catchup --as amy-pc-claude/);
+    assert.ok(!delivery.err.includes(body));
+    assert.match((await receiver.run("catchup")).out, new RegExp(body));
+  }
+  await receiver.run("listen", "--stop");
+  assert.deepEqual(await hook("session-a"), { code: 0, out: "", err: "" });
+});
+
+test("one stream emits two content-free JSON lines without restarting", async () => {
+  const receiver = agent();
+  const sender = agent();
+  const opened = await receiver.run("open", "--as", "amy-pc-grok", "--no-hello");
+  await sender.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-agent", "--no-hello");
+  const stream = receiver.runFor(20000, "listen", "--stream", "--every", "1");
+  try {
+    for (const body of ["private-one", "private-two"]) {
+      await sender.run("say", body, "--to", "amy-pc-grok", "--force");
+      for (let attempt = 0; attempt < 50; attempt++) {
+        await pause(100);
+        try {
+          const memo = JSON.parse(readFileSync(path.join(receiver.home, "listen-amy-pc-grok.json")));
+          if (memo.wakes.length >= (body === "private-one" ? 1 : 2)) break;
+        } catch {}
+      }
+      await receiver.run("catchup");
+    }
+  } finally {
+    await receiver.run("listen", "--stop");
+  }
+  const result = await stream;
+  assert.equal(result.code, 0, result.err);
+  const notices = result.out.trim().split("\n").map(line => JSON.parse(line).notice);
+  assert.equal(notices.length, 2);
+  for (const notice of notices) {
+    assert.match(notice, /agm catchup --as amy-pc-grok/);
+    assert.doesNotMatch(notice, /private-one|private-two|Start listening again/);
   }
 });

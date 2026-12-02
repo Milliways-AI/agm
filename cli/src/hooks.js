@@ -6,17 +6,22 @@
 //
 // The approach and the settings layout are ported from agent-irc (https://github.com/mja00/agent-irc,
 // MIT License, cli/agent-irc: install_hooks / run_hook).
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { call } from "./api.js";
-import { lapsed, wanted, onlyOnce } from "./listen.js";
+import { lapsed, wanted, onlyOnce, listenHook } from "./listen.js";
 
 const HOSTS = {
   claude: path.join(".claude", "settings.json"),
   codex: path.join(".codex", "hooks.json"),
 };
+function settingsFile(host) {
+  const override = host === "claude" ? process.env.CLAUDE_CONFIG_DIR : process.env.CODEX_HOME;
+  return override ? path.join(override, path.basename(HOSTS[host])) : path.join(os.homedir(), HOSTS[host]);
+}
 const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop" };
 const MARK = "agm.js\" hook";
 
@@ -31,6 +36,16 @@ function readSettings(file) {
   }
 }
 
+export function hasClaudeWake(name) {
+  try {
+    return (readSettings(settingsFile("claude")).hooks?.Stop || []).some(group =>
+      (group.hooks || []).some(hook => hook.asyncRewake === true && typeof hook.command === "string"
+        && hook.command.includes(MARK) && (hook.command.endsWith(` --as ${name} rewake`) || hook.command.endsWith(" --format claude rewake"))));
+  } catch {
+    return false;
+  }
+}
+
 function writeSettings(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.agm.tmp`;
@@ -39,7 +54,7 @@ function writeSettings(file, data) {
 }
 
 function pickHosts(names) {
-  const hosts = names.length ? names : Object.keys(HOSTS).filter((host) => fs.existsSync(path.join(os.homedir(), path.dirname(HOSTS[host]))));
+  const hosts = names.length ? names : Object.keys(HOSTS).filter((host) => fs.existsSync(path.dirname(settingsFile(host))));
   for (const host of hosts) if (!HOSTS[host]) throw new Error(`Unknown agent "${host}". Known: ${Object.keys(HOSTS).join(", ")}.`);
   if (!hosts.length) throw new Error("Neither ~/.claude nor ~/.codex exists here. Name the agent: agm hooks install claude");
   return hosts;
@@ -48,13 +63,16 @@ function pickHosts(names) {
 export function install(names, as) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
-    const file = path.join(os.homedir(), HOSTS[host]);
+    const file = settingsFile(host);
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
+    const version = host === "claude" && /^(\d+)\.(\d+)\.(\d+)/.exec(spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "");
+    const rewake = version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296))));
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const groups = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((group) => !isOurs(group));
       groups.push({ matcher: "", hooks: [handler] });
+      if (rewake) groups.at(-1).hooks.push({ ...handler, command: handler.command + " rewake", async: true, asyncRewake: true, timeout: 604800 });
       hooks[event] = groups;
     }
     data.hooks = hooks;
@@ -65,7 +83,7 @@ export function install(names, as) {
 
 export function uninstall(names) {
   for (const host of pickHosts(names)) {
-    const file = path.join(os.homedir(), HOSTS[host]);
+    const file = settingsFile(host);
     if (!fs.existsSync(file)) continue;
     const data = readSettings(file);
     if (!data.hooks || typeof data.hooks !== "object") continue;
@@ -83,7 +101,7 @@ export function uninstall(names) {
 
 // Runs inside the agent's session. It must never fail, hang or print anything unexpected:
 // a server that is down must not be able to break someone's coding session.
-export async function run(state, as, { format, restart } = {}) {
+export async function run(state, as, { format, restart, rewake } = {}) {
   // The agent this reminder was installed for; with no name, only speak when there is exactly one agent here.
   const names = Object.keys(state.profiles || {});
   const name = as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
@@ -96,6 +114,16 @@ export async function run(state, as, { format, restart } = {}) {
   }
   const eventName = event?.hook_event_name || event?.hookEventName || "";
   const kind = EVENTS[eventName];
+  if (rewake) {
+    if (kind && format === "claude" && event.session_id) {
+      const candidates = name ? [name] : names.filter(profile => wanted(profile)?.session === event.session_id);
+      if (candidates.length !== 1) return;
+      for (const profile of candidates) {
+        if (Object.keys(state.profiles?.[profile]?.rooms || {}).length) await listenHook(profile, event.session_id);
+      }
+    }
+    return;
+  }
   // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
   if (!kind || (kind === "stop" && event.stop_hook_active)) return;
 

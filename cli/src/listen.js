@@ -402,7 +402,7 @@ function onSignals(name) {
 export async function listenOnce(name, options) {
   const holder = claim(name);
   if (holder) {
-    console.log(`Already listening for ${name} (process ${holder.pid}). There is nothing to start: you will be told when someone talks to you. To end it: agm listen --stop --as ${name}`);
+    console.log(`Already listening for ${name} (process ${holder.pid}). No new room message. The existing listener will wake you. End this turn now without calling listen, catchup or status again. To end it: agm listen --stop --as ${name}`);
     return;
   }
   onSignals(name);
@@ -418,6 +418,41 @@ export async function listenOnce(name, options) {
   else if (hits.update) console.log(updateNotice(name, hits.update));
   else console.log(notice(name, hits, { again: true }));
   process.exit(0); // connections to other rooms may still be closing; do not wait for them
+}
+
+// Hooks run inside a specific Claude session. Duplicate events and unrelated sessions exit quietly.
+export async function listenHook(name, session) {
+  const intent = wanted(name);
+  if (!session || intent?.program !== "claude" || intent.session !== session || claim(name)) return;
+  onSignals(name);
+  try {
+    const hits = await nextWake(name, intent.options);
+    if (hits && wanted(name)?.session === session) {
+      fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");
+      process.exitCode = 2; // asyncRewake starts a turn in the hook's owning Claude session.
+    }
+  } finally {
+    release(name);
+  }
+}
+
+// A host with an output monitor can keep one command and start a turn per output line.
+export async function listenStream(name, options) {
+  if (claim(name, { stream: true })) throw new Error(`A listener is already running for ${name}.`);
+  onSignals(name);
+  endWithParent(name);
+  want(name, { program: "stream", options: keep(options) });
+  try {
+    for (;;) {
+      const hits = await nextWake(name, options);
+      if (!hits) return;
+      const message = hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false });
+      console.log(JSON.stringify({ notice: message }));
+      if (hits.update) return;
+    }
+  } finally {
+    release(name);
+  }
 }
 
 // Codex: stay, and put each notice into the session we were started from.
@@ -465,18 +500,14 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       }
       hits.memo.roomHold = { thread, rooms: Object.fromEntries(outstanding) };
       writeMemo(name, hits.memo);
-      log(`Woke the session for ${hits.length} room(s).`);
+      log(`Queued a notice for ${hits.length} room(s).`);
     } else {
       failures++;
       // Not delivered: forget having said it, so it is tried again.
       if (hits.update) writeMemo(name, { ...readMemo(name), updateTold: undefined });
 
       log(`Could not wake the session (${(sent.stderr || sent.error?.message || "").trim().slice(0, 200)}).`);
-      if (failures >= 3) {
-        log("Giving up after three failures.");
-        return quit();
-      }
-      await sleep(5000);
+      await sleep(Math.min(60000, 5000 * failures));
     }
   }
 }
@@ -484,7 +515,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
-export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid }) {
+export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true }) {
   // A detached child cannot outlive Codex's per-command Linux PID namespace.
   // Check before touching a PID file: process IDs in this namespace are local.
   if (process.platform === "linux") {
@@ -498,7 +529,7 @@ export function startResident(script, name, { thread, all, every = 20, maxPerHou
       throw new Error("This Codex command runs in a temporary process namespace. A background listener started here would end with the command. Ask your human to approve agm listen outside the sandbox, or use agm codex allow in their own terminal and restart Codex.");
     }
   }
-  stop(name);
+  if (replace) stop(name);
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   const out = fs.openSync(logFile(name), "a", 0o600);
   const args = [script, "listen", "--resident", "--as", name, "--thread", thread, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
