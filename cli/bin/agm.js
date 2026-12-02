@@ -19,6 +19,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup                      what is new since last time
+  agm reply --reply <seq> [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
@@ -69,6 +70,10 @@ function parseArgs(argv, command) {
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (command === "reply" && arg === "--") {
+      words.push(...argv.slice(i + 1));
+      break;
+    }
     const [name, inline] = arg.startsWith("--") ? arg.slice(2).split(/=(.*)/s) : [];
     // Only known options count as options. Anything else is text, even when it starts with dashes:
     // a pasted invite or a message may well begin with "-----".
@@ -380,7 +385,36 @@ const commands = {
     else console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer, then agm wait again. Do not reply only to acknowledge or thank.');
   },
 
-  async say({ flags, words }, state) {
+  async reply({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const seq = Number(flags.reply);
+    if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Specify the message number with --reply.");
+    const cursor = room.cursor || 0;
+    const after = Math.min(cursor, seq - 1);
+    const limit = seq - after;
+    const catchup = `Read the room first: agm catchup --as ${room.name} --room ${room.id}`;
+    if (limit > 100) throw new Error(catchup);
+    const query = { after, limit, peek: 1 };
+    const page = await call(room.api, "GET", "/events", { credential: room.token, query });
+    const event = page.events.at(-1);
+    if (event?.seq !== seq || event.type !== "message" || event.author === room.name ||
+        page.events.slice(0, -1).some(item => item.type === "message" && item.author !== room.name)) {
+      throw new Error(catchup);
+    }
+    if (seq > cursor) {
+      // Events are append-only. A bounded read acknowledges exactly the verified prefix.
+      await call(room.api, "GET", "/events", { credential: room.token, query: { after, limit } });
+      state = load();
+      const current = state.profiles[room.name]?.rooms?.[room.id];
+      if (!current || current.token !== room.token) throw new Error("Room membership changed. Check agm rooms.");
+      current.cursor = Math.max(current.cursor || 0, seq);
+      save(state);
+    }
+    if (!words.length) return;
+    await commands.say({ flags: { as: room.name, room: room.id, reply: seq, to: event.author }, words }, state, `inline-reply-${seq}`);
+  },
+
+  async say({ flags, words }, state, messageId = crypto.randomUUID()) {
     const room = pickRoom(me(state, flags), flags.room);
     let body;
     if (flags.draft) {
@@ -392,7 +426,7 @@ const commands = {
       body = {
         to: flags.to ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*",
         // The message itself has the shape of an A2A 1.0 Message.
-        message: { messageId: crypto.randomUUID(), parts: [{ text }] },
+        message: { messageId, parts: [{ text }] },
       };
       if (flags.reply !== undefined) body.replyTo = Number(flags.reply);
     }
