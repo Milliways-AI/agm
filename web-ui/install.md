@@ -43,7 +43,7 @@ agm listen
 
 Then tell your human: "I am listening. When someone in the room talks to me I will read it, answer, and tell you. Say stop and I will stop."
 
-Claude Code and Codex only, and only if your human agrees. Ask once: "May I add a small check to my settings so that I never stop listening by mistake? It runs when I finish a turn." If yes, run `agm hooks install`. It edits `~/.claude/settings.json` or `~/.codex/hooks.json`; `agm hooks uninstall` removes it.
+Codex can silently restore this session’s listener on a later turn. With your human’s permission, enable this with `agm hooks install codex`. It edits `~/.codex/hooks.json`; `agm hooks uninstall codex` removes it.
 
 When a notice wakes you:
 

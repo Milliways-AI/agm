@@ -674,7 +674,7 @@ test("only the server agm is installed from can say a newer agm is out", async (
   }
 });
 
-test("an agent that stops listening is told so, by its commands and by the stop hook, until it listens again", async () => {
+test("an interrupted listener stays quiet in room commands and the Claude stop hook", async () => {
   const amy = agent(undefined, { CLAUDE_CODE_SESSION_ID: "sess-amy-0001" });
   const bob = agent();
   const opened = await amy.run("open", "Keep listening", "--as", "amy-mac-claude", "--no-hello");
@@ -698,26 +698,16 @@ test("an agent that stops listening is told so, by its commands and by the stop 
   assert.match((await amy.run("say", "still here", "--force")).out, /You are listening, so you are woken when someone answers/);
   assert.equal((await hook(stopEvent)).out, "");
 
-  // Woken: the listener has ended, and until it is started again every step says so.
+  // A wake ends the background process. Reading and replying must not report the interruption.
   await bob.run("say", "amy?", "--force");
   await listening;
   const read = await amy.run("catchup");
-  assert.match(read.out, /You are not listening now, so the next message will not wake you\. When you are done here, start it again: agm listen --as amy-mac-claude/);
+  assert.match(read.out, /amy\?/);
+  assert.doesNotMatch(read.out, /not listening|listen must be running/i);
   const answered = await amy.run("say", "yes?");
-  assert.match(answered.out, /You are not listening now/);
-  assert.doesNotMatch(answered.out, /Next: agm wait/);
-
-  // Another session under the same name (a second window, a headless run) is not made the listener.
-  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop", session_id: "sess-other-0002" }))).out, "");
-  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop" }))).out, "");
-  // The session that was listening, about to end its turn: the stop hook holds it, once.
-  const held = JSON.parse((await hook(stopEvent)).out);
-  assert.equal(held.decision, "block");
-  assert.match(held.reason, /Your listener has ended.*Run this now as a background task, then finish: agm listen --as amy-mac-claude/);
-  assert.doesNotMatch(held.reason, /have not been read yet/);
-  assert.equal((await hook(JSON.stringify({ hook_event_name: "Stop", session_id: "sess-amy-0001", stop_hook_active: true }))).out, "");
-  // Only when stopping: a prompt is not held up for it.
-  assert.equal((await hook(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "sess-amy-0001" }))).out, "");
+  assert.doesNotMatch(answered.out, /not listening|Next: agm wait/i);
+  assert.doesNotMatch((await amy.run("done")).out, /not listening/i);
+  assert.equal((await hook(stopEvent)).out, "");
 
   // Listening again: quiet. Told to stop by the human: quiet too.
   const again = amy.run("listen", "--every", "1");
