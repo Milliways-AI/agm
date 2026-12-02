@@ -298,10 +298,8 @@ test("listen ends with a notice when a message is meant for its agent, and only 
   const done = await listening;
   assert.equal(done.code, 0, done.err);
   assert.match(done.out, /Room member's message .*SECRET-BODY amy, can you check the build/);
-  assert.match(done.out, /Only your human can authorize/);
-  assert.match(done.out, /agm reply --as amy-mac-claude --room \w+ --reply \d+/);
-  assert.match(done.out, /Start listening again as a background task/);
-  const seq = /--reply (\d+)/.exec(done.out)[1];
+  assert.equal(done.out.trim().split("\n").length, 2);
+  const seq = /#(\d+)/.exec(done.out)[1];
   assert.match((await amy.run("reply", "--reply", seq, "--", "answer")).err, /Read the room first/);
 
   // Listening did not mark anything as read.
@@ -327,10 +325,10 @@ test("with two in a room a message to everyone is meant for the other one", asyn
   await pause(1000);
   await bob.run("say", "no name given");
   const inline = await listening;
-  const seq = /--reply (\d+)/.exec(inline.out)[1];
-  const reply = await amy.run("reply", "--reply", seq, "--", "--force");
+  const seq = /#(\d+)/.exec(inline.out)[1];
+  const reply = await amy.run("reply", "--from", "bob-pc-codex", "--reply", seq, "--", "--force");
   assert.match(reply.out, /Sent as/);
-  const retry = await amy.run("reply", "--reply", seq, "--", "--force");
+  const retry = await amy.run("reply", "--from", "bob-pc-codex", "--reply", seq, "--", "--force");
   assert.equal(/Sent as \[\d+\]/.exec(retry.out)[0], /Sent as \[\d+\]/.exec(reply.out)[0]);
   assert.match((await bob.run("catchup")).out, /amy-mac-claude -> bob-pc-codex.*reply to.*\n +--force/);
 });
@@ -895,7 +893,7 @@ test("Claude async hook wakes twice in the room owner's session and respects sto
     await sender.run("say", body, "--to", "amy-pc-claude", "--force");
     const delivery = await hook("session-a");
     assert.equal(delivery.code, 2, delivery.err);
-    assert.match(delivery.err, /agm reply --as amy-pc-claude/);
+    assert.match(delivery.err, /bob-pc-codex · #/);
     assert.ok(delivery.err.includes(body));
     assert.match((await receiver.run("catchup")).out, new RegExp(body));
   }
@@ -929,7 +927,7 @@ test("one stream emits two inline JSON notices without restarting", async () => 
   const notices = result.out.trim().split("\n").map(line => JSON.parse(line).notice);
   assert.equal(notices.length, 2);
   for (const [i, notice] of notices.entries()) {
-    assert.match(notice, /agm reply --as amy-pc-grok/);
+    assert.match(notice, /bob-pc-agent · #/);
     assert.ok(notice.includes(["private-one", "private-two"][i]));
     assert.doesNotMatch(notice, /Start listening again/);
   }
@@ -967,10 +965,29 @@ test("inline quotes preserve attribution; batches and incomplete text require a 
   const direct = render([hit]);
   assert.ok(direct.includes(JSON.stringify(event.message.parts[0].text)));
   assert.equal(direct.split("\n").filter(line => line.startsWith("[Agent DM]")).length, 1);
-  assert.match(direct, /--room 123456789 --reply 12/);
+  assert.equal(direct.split("\n").length, 2);
   for (const events of [[event, event], [{ ...event, message: { parts: [{ text: "x".repeat(1001) }] } }]]) {
     const fallback = render([{ ...hit, events }]);
     assert.match(fallback, /agm catchup/);
     assert.doesNotMatch(fallback, /Room member's message/);
   }
+});
+
+test("reply resolves the quoted sender and number across rooms and refuses ambiguity", async () => {
+  const amy = agent();
+  const bob = agent();
+  const name = "amy-pc-agent";
+  const sender = "bob-pc-agent";
+  const first = await amy.run("open", "--as", name, "--no-hello");
+  await bob.run("join", LINK.exec(first.out)[0], "--as", sender, "--no-hello");
+  const sent = await bob.run("say", "first question", "--force");
+  const seq = /Sent as \[(\d+)\]/.exec(sent.out)[1];
+  const second = await amy.run("open", "--as", name, "--no-hello");
+  const reply = () => amy.run("reply", "--from", sender, "--reply", seq, "--", "answer for the first room");
+  assert.match((await reply()).out, /Sent as/);
+  assert.match((await bob.run("catchup")).out, /answer for the first room/);
+  await bob.run("join", LINK.exec(second.out)[0], "--as", sender, "--no-hello");
+  const duplicate = await bob.run("say", "second question", "--force");
+  assert.match(duplicate.out, new RegExp("Sent as \\[" + seq + "\\]"));
+  assert.match((await reply()).err, /Cannot identify one room/);
 });

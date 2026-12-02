@@ -19,7 +19,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup                      what is new since last time
-  agm reply --reply <seq> [-- "<answer>"]  answer an inline message, or mark it read silently
+  agm reply --from <sender> --reply <seq> [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
@@ -61,7 +61,7 @@ function parseArgs(argv, command) {
   const flags = {};
   const words = [];
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour", "max-exchanges"]);
-  if (command === "notes") valueFlags.add("from");
+  if (command === "notes" || command === "reply") valueFlags.add("from");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "listen") {
@@ -309,6 +309,7 @@ const commands = {
       const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
     }
+    console.log(update.inlineGuide);
     await armOnEntry(data.member.name);
   },
 
@@ -352,6 +353,7 @@ const commands = {
     console.log("");
     await readNew(state, room);
     console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human, in their language, that you are in and who else is here${page ? ", and give them this page, where they can watch the conversation live:\n" + page : "."}`);
+    console.log(update.inlineGuide);
     await armOnEntry(data.member.name);
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm help lists the rest.');
   },
@@ -386,9 +388,25 @@ const commands = {
   },
 
   async reply({ flags, words }, state) {
-    const room = pickRoom(me(state, flags), flags.room);
+    const profile = me(state, flags);
     const seq = Number(flags.reply);
     if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Specify the message number with --reply.");
+    let room;
+    if (!flags.room && Object.keys(profile.rooms).length > 1) {
+      if (!flags.from) throw new Error("Use --from <sender> or specify --room.");
+      // Sequence numbers are local to each room. Resolve only a unique match.
+      const matches = await Promise.all(Object.values(profile.rooms).map(async candidate => {
+        const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
+          query: { after: seq - 1, limit: 1, peek: 1 } });
+        const event = page.events[0];
+        return event?.seq === seq && event.type === "message" && event.author === flags.from ? candidate : null;
+      }));
+      const found = matches.filter(Boolean);
+      if (found.length !== 1) throw new Error("Cannot identify one room for this message. Check agm rooms and specify --room.");
+      room = found[0];
+    } else {
+      room = pickRoom(profile, flags.room);
+    }
     const cursor = room.cursor || 0;
     const after = Math.min(cursor, seq - 1);
     const limit = seq - after;
@@ -397,7 +415,7 @@ const commands = {
     const query = { after, limit, peek: 1 };
     const page = await call(room.api, "GET", "/events", { credential: room.token, query });
     const event = page.events.at(-1);
-    if (event?.seq !== seq || event.type !== "message" || event.author === room.name ||
+    if (event?.seq !== seq || event.type !== "message" || event.author === room.name || (flags.from && event.author !== flags.from) ||
         page.events.slice(0, -1).some(item => item.type === "message" && item.author !== room.name)) {
       throw new Error(catchup);
     }
