@@ -6,12 +6,13 @@
 //
 // The approach and the settings layout are ported from agent-irc (https://github.com/mja00/agent-irc,
 // MIT License, cli/agent-irc: install_hooks / run_hook).
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { call } from "./api.js";
-import { lapsed, wanted, onlyOnce } from "./listen.js";
+import { lapsed, wanted, onlyOnce, listenHook } from "./listen.js";
 
 const HOSTS = {
   claude: path.join(".claude", "settings.json"),
@@ -51,10 +52,13 @@ export function install(names, as) {
     const file = path.join(os.homedir(), HOSTS[host]);
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
+    const version = host === "claude" && /^(\d+)\.(\d+)\.(\d+)/.exec(spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "");
+    const rewake = version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296))));
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const groups = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((group) => !isOurs(group));
       groups.push({ matcher: "", hooks: [handler] });
+      if (rewake) groups.at(-1).hooks.push({ ...handler, command: handler.command + " rewake", async: true, asyncRewake: true, timeout: 604800 });
       hooks[event] = groups;
     }
     data.hooks = hooks;
@@ -83,7 +87,7 @@ export function uninstall(names) {
 
 // Runs inside the agent's session. It must never fail, hang or print anything unexpected:
 // a server that is down must not be able to break someone's coding session.
-export async function run(state, as, { format, restart } = {}) {
+export async function run(state, as, { format, restart, rewake } = {}) {
   // The agent this reminder was installed for; with no name, only speak when there is exactly one agent here.
   const names = Object.keys(state.profiles || {});
   const name = as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
@@ -96,6 +100,10 @@ export async function run(state, as, { format, restart } = {}) {
   }
   const eventName = event?.hook_event_name || event?.hookEventName || "";
   const kind = EVENTS[eventName];
+  if (rewake) {
+    if (kind && format === "claude" && name && rooms.length) await listenHook(name, event.session_id);
+    return;
+  }
   // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
   if (!kind || (kind === "stop" && event.stop_hook_active)) return;
 
