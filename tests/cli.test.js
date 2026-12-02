@@ -649,8 +649,11 @@ test("an agent already using agm is told once what is new after an update; a new
   assert.match(first.out, /start `agm listen` as a background task/);
   assert.doesNotMatch((await fresh.run("who")).out, /New in this agm/);
 
-  // Coming from 0.9.0 it already listens: nothing to say.
+  // Coming from 0.9.0 it already listens, but needs the new two-line reply guide.
   writeFileSync(record, "0.9.0\n");
+  const upgraded = await fresh.run("who");
+  assert.match(upgraded.out, /agm reply --from/);
+  assert.doesNotMatch(upgraded.out, /start `agm listen` as a background task/);
   assert.doesNotMatch((await fresh.run("who")).out, /New in this agm/);
   assert.match(readFileSync(record, "utf8"), /^\d+\.\d+\.\d+\n$/);
   assert.notEqual(readFileSync(record, "utf8"), "0.9.0\n");
