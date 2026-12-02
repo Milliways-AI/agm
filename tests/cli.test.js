@@ -492,6 +492,17 @@ test("words that are options of listen stay in a message", async () => {
   assert.match((await amy.run("catchup", "--peek")).out, /fix the --thread flag and --status please/);
 });
 
+test("opening in Codex arms the original session without a listen command", async () => {
+  const recipient = agent(undefined, { AGM_AGENT: "codex", CODEX_THREAD_ID: "thread-auto-1" });
+  try {
+    const opened = await recipient.run("open", "--as", "amy-pc-codex", "--no-hello");
+    assert.match(opened.out, /Listening for amy-pc-codex in this Codex session/);
+    assert.match((await recipient.run("listen", "--status")).out, /waking Codex session thread-auto-1/);
+  } finally {
+    await recipient.run("listen", "--stop");
+  }
+});
+
 test("a wake that could not be put into the Codex session is tried again", async () => {
   const bob = agent();
   const calls = path.join(bob.home, "codex-calls.txt");
