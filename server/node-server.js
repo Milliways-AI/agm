@@ -112,24 +112,31 @@ export function startNodeServer(cfg) {
       res.end(JSON.stringify({ error: { code: "bad_request", message: "Malformed request URL." } }));
       return;
     }
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (v === undefined) continue;
-      if (Array.isArray(v)) {
-        for (const item of v) headers.append(k, item);
-      } else {
-        headers.set(k, v);
+    let webReq;
+    try {
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.set(k, v);
+        }
       }
-    }
 
-    const hasBody = req.method !== "GET" && req.method !== "HEAD";
-    const webReq = new Request(fullUrl, {
-      method: req.method,
-      headers,
-      body: hasBody ? Readable.toWeb(req) : undefined,
-      ...(hasBody ? { duplex: "half" } : {}),
-      signal: ac.signal,
-    });
+      const hasBody = req.method !== "GET" && req.method !== "HEAD";
+      webReq = new Request(fullUrl, {
+        method: req.method,
+        headers,
+        body: hasBody ? Readable.toWeb(req) : undefined,
+        ...(hasBody ? { duplex: "half" } : {}),
+        signal: ac.signal,
+      });
+    } catch {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: { code: "bad_request", message: "Invalid request." } }));
+      return;
+    }
 
     const reqRuntime = Object.create(runtime);
     reqRuntime.remoteAddress = req.socket?.remoteAddress || "unknown";
@@ -150,9 +157,8 @@ export function startNodeServer(cfg) {
       } else {
         res.end();
       }
-      // Sanitized access log: NEVER log query params (?pwd=...), headers, or bodies!
-      const safePath = (req.url || "/").split("?")[0];
-      console.log(`${new Date().toISOString()} ${req.method} ${safePath} -> ${webRes.status} (${Date.now() - started}ms)`);
+      // Legacy invitation URLs can contain a passcode in the path itself.
+      console.log(`${new Date().toISOString()} ${req.method} -> ${webRes.status} (${Date.now() - started}ms)`);
     } catch (err) {
       if (!res.writableEnded && !res.destroyed) {
         res.writeHead(500, { "content-type": "application/json; charset=utf-8" });

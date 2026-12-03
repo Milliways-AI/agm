@@ -44,16 +44,19 @@ export class LimiterCore {
   }
 
   noteFailure(max, windowMs) {
-    this.storage.transactionSync(() => {
+    const accepted = this.storage.transactionSync(() => {
+      if (this.blocked()) return false;
       this.count(windowMs, "wrong");
       this.sql.exec("INSERT INTO rate_hits (bucket, kind, at) VALUES (?, 'wrong', ?)", this.bucket, Date.now());
       if (this.count(windowMs, "wrong") >= max && !this.blocked()) {
         this.sql.exec("INSERT OR REPLACE INTO rate_lockouts (bucket, until_at) VALUES (?, ?)", this.bucket, Date.now() + windowMs);
       }
+      return true;
     });
     if (this.storage.setAlarm) {
       this.storage.setAlarm(Date.now() + windowMs);
     }
+    return accepted;
   }
 
   prune(maxWindowMs = 3600000) {

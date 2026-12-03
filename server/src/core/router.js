@@ -32,13 +32,8 @@ const SAFE_HOST_RE = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/;
 const PRIVACY_HEADERS = { "x-robots-tag": "noindex", "referrer-policy": "no-referrer", "cache-control": "no-store" };
 const PUBLIC_HEADERS = { "x-robots-tag": "index", "cache-control": "no-store" };
 
-function clientIp(request, runtime) {
-  return (
-    request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    runtime.remoteAddress ||
-    "unknown"
-  );
+function clientIp(runtime) {
+  return runtime.remoteAddress || "unknown";
 }
 
 function resolveOrigin(request, url, runtime) {
@@ -203,7 +198,7 @@ async function createSpace(request, runtime, origin) {
     deny(400, "bad_request", "links must be an array of at most 50 link definitions.");
   }
   const maxRooms = Number(runtime.roomsPerHour) || LIMITS.roomsPerHour;
-  if (!(await runtime.limiter(`v1:${clientIp(request, runtime)}`).allow(maxRooms, HOUR, "create"))) {
+  if (!(await runtime.limiter(`v1:${clientIp(runtime)}`).allow(maxRooms, HOUR, "create"))) {
     return ok(
       { error: { code: "rate_limited", message: `At most ${maxRooms} spaces can be created per hour from one address.` } },
       429,
@@ -298,7 +293,7 @@ async function spaceRequest(request, runtime, url, origin, match) {
       return invoke("deleteSpace");
     case "POST /spaces": {
       const maxSub = Number(runtime.subspacesPerHour) || LIMITS.subspacesPerHour;
-      if (!(await runtime.limiter(`v1:${clientIp(request, runtime)}`).allow(maxSub, HOUR, "subspace"))) {
+      if (!(await runtime.limiter(`v1:${clientIp(runtime)}`).allow(maxSub, HOUR, "subspace"))) {
         return ok(
           { error: { code: "rate_limited", message: `At most ${maxSub} mailbox drops per hour from one address.` } },
           429,
@@ -386,7 +381,7 @@ async function multiWait(request, runtime) {
   }
   const spaces = [];
   const failed = [];
-  const lim = runtime.limiter(`v1:${clientIp(request, runtime)}`);
+  const lim = runtime.limiter(`v1:${clientIp(runtime)}`);
   const wrongMax = Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour;
 
   for (const item of input.spaces) {
@@ -415,7 +410,7 @@ async function multiWait(request, runtime) {
     } catch (error) {
       result = failure(error);
     }
-    if (result.status === 401) await lim.noteFailure(wrongMax, HOUR);
+    if (result.status === 401 && !(await lim.noteFailure(wrongMax, HOUR))) result = blocked();
     if (result.status !== 200) failed.push({ space: id, status: result.status, error: result.body.error });
   }
   return ok({ spaces, failed });
@@ -434,7 +429,7 @@ async function legacyCreateRoom(request, runtime, origin) {
   const bad = checkLegacyName(body.name);
   if (bad) return bad;
   const maxRooms = Number(runtime.roomsPerHour) || LIMITS.roomsPerHour;
-  if (!(await runtime.limiter(`v09:${clientIp(request, runtime)}`).allow(maxRooms, HOUR, "create"))) {
+  if (!(await runtime.limiter(`v09:${clientIp(runtime)}`).allow(maxRooms, HOUR, "create"))) {
     return ok({ error: { code: "rate_limited", message: `At most ${maxRooms} rooms per hour.` } }, 429, { "retry-after": "3600" });
   }
   for (let attempt = 0; ; attempt++) {
@@ -826,9 +821,11 @@ export async function handleRequest(request, runtime) {
       return send(ok({ error: { code: "not_found", message: "No such route. See /v1/info or /llms.txt." } }, 404), runtime);
     }
 
-    const lim = runtime.limiter(`v1:${clientIp(request, runtime)}`);
+    const lim = runtime.limiter(`v1:${clientIp(runtime)}`);
     const wrongMax = Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour;
-    if (await lim.blocked()) return send(blocked(), runtime);
+    const legacy = !path.startsWith("/v1/spaces") && path !== "/v1/wait";
+    const limitBeforeAuth = !legacy || bearer(request)?.startsWith("agm_p_");
+    if (limitBeforeAuth && await lim.blocked()) return send(blocked(), runtime);
 
     const route = `${request.method} ${path}`;
     if (route === "POST /v1/spaces") {
@@ -860,13 +857,13 @@ export async function handleRequest(request, runtime) {
       deny(404, "not_found", "No such API route. Use /v1/spaces/* (v1.0) or /v1/rooms (v0.9).");
     }
 
-    if (result.status === 401) await lim.noteFailure(wrongMax, HOUR);
+    if (result.status === 401 && !(await lim.noteFailure(wrongMax, HOUR))) result = blocked();
   } catch (error) {
     if (error instanceof ProtocolError) {
       result = failure(error);
       if (result.status === 401) {
-        const lim = runtime.limiter(`v1:${clientIp(request, runtime)}`);
-        await lim.noteFailure(Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour, HOUR);
+        const lim = runtime.limiter(`v1:${clientIp(runtime)}`);
+        if (!(await lim.noteFailure(Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour, HOUR))) result = blocked();
       }
     } else {
       console.error("Agent DM request failed:", error?.name || "Error", error?.message || "");

@@ -53,8 +53,8 @@ export function createNodeSqliteRuntime(options = {}) {
     sql,
     transactionSync(fn) {
       if (txDepth > 0) return fn();
-      txDepth++;
       db.exec("BEGIN IMMEDIATE");
+      txDepth++;
       try {
         const res = fn();
         db.exec("COMMIT");
