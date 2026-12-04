@@ -17,6 +17,14 @@ class_name = "Room"
 name = "LIMITER"
 class_name = "Limiter"
 
+[[durable_objects.bindings]]
+name = "MCP_AUTH"
+class_name = "McpAuth"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room", "Limiter"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["McpAuth"]

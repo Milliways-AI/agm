@@ -2,10 +2,13 @@
 // reads the credential, finds the room it belongs to and hands the request to that room.
 // Paths outside /v1 that match a file in web-ui/ never reach this code; they are served as static assets.
 import { Room, Limiter, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
+import { McpAuth } from "./mcp-auth-do.js";
+import { handleWellKnown, handleRegister, handleAuthorize, handleToken } from "./oauth.js";
+import { handleMcp } from "./mcp.js";
 // The version of agm this server hands out at /agm.tgz. Every answer carries it, so an older agm can say it is out of date.
 import cli from "../../cli/package.json";
 
-export { Room, Limiter };
+export { Room, Limiter, McpAuth };
 
 const MAX_BODY_BYTES = 256 * 1024;
 const HOUR = 60 * 60 * 1000;
@@ -306,8 +309,19 @@ async function memberRequest(request, env, url, route) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const route = `${request.method} ${url.pathname.replace(/\/+$/, "")}`;
+    const pathname = url.pathname.replace(/\/+$/, "");
+    const route = `${request.method} ${pathname}`;
     try {
+      // OAuth 2.1 + MCP Events routes
+      if (pathname.startsWith("/.well-known/")) {
+        const res = handleWellKnown(request, url);
+        if (res) return res;
+      }
+      if (pathname === "/oauth/register") return await handleRegister(request, env);
+      if (pathname === "/oauth/authorize") return await handleAuthorize(request, env, url);
+      if (pathname === "/oauth/token") return await handleToken(request, env);
+      if (pathname === "/mcp") return await handleMcp(request, env, url);
+
       switch (route) {
         case "GET /v1/info":
           return json({ protocol: PROTOCOL, cli: cli.version, limits: LIMITS });

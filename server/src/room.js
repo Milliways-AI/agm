@@ -1,5 +1,8 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
+import { signStandardWebhook, validateCallbackUrl } from "./mcp-crypto.js";
+
+const MAX_MCP_EVENT_BYTES = 256 * 1024;
 
 export const PROTOCOL = "0.9";
 export const LIMITS = {
@@ -60,6 +63,22 @@ export class Room extends DurableObject {
   migrate() {
     this.sql.exec("CREATE TABLE IF NOT EXISTS activity (token_hash TEXT, source TEXT, until_ms INTEGER, PRIMARY KEY (token_hash, source))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS viewers (token_hash TEXT PRIMARY KEY, created_by TEXT, created_at INTEGER)");
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mcp_subs (
+        id TEXT PRIMARY KEY,
+        member TEXT NOT NULL,
+        name TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        url TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        prev_secret TEXT,
+        prev_secret_until INTEGER,
+        refresh_before INTEGER,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS mcp_subs_member ON mcp_subs (member)");
   }
 
   // ---- storage helpers ----
@@ -94,7 +113,108 @@ export class Room extends DurableObject {
     );
     // Wake everyone waiting, except the author: your own events never end your own wait.
     for (const w of [...this.waiters]) if (w.viewer || w.name !== author) w.wake();
+    if (type === "message") {
+      this.scheduleMcpDelivery(row.seq, author, now, fields);
+    }
     return row.seq;
+  }
+
+  isAddressedToMember(to, targetMember, memberCount) {
+    if (Array.isArray(to)) return to.includes(targetMember);
+    if (to === "*" || to === undefined) return memberCount <= 2;
+    return to === targetMember;
+  }
+
+  buildMcpPayload(roomInfo, seq, author, atMs, to, parts) {
+    const text = (parts || []).map((p) => p.text || "").join("\n").slice(0, 12000);
+    const toList = Array.isArray(to) ? to : to ? [String(to)] : ["*"];
+    const sentAt = iso(atMs);
+    return {
+      eventId: `evt_${roomInfo.id}_${seq}`,
+      name: "message.mentioned",
+      timestamp: sentAt,
+      data: {
+        room_id: roomInfo.number || roomInfo.id,
+        room_title: roomInfo.title,
+        seq,
+        from: author,
+        to: toList,
+        text,
+        sent_at: sentAt,
+      },
+      cursor: String(seq),
+    };
+  }
+
+  scheduleMcpDelivery(seq, author, atMs, fields) {
+    const subs = this.sql
+      .exec("SELECT * FROM mcp_subs WHERE member != ? AND (refresh_before IS NULL OR refresh_before > ?)", author, atMs)
+      .toArray();
+    if (!subs.length) return;
+    const memberCount = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+    const roomInfo = this.roomInfo();
+    for (const sub of subs) {
+      if (!this.isAddressedToMember(fields.to, sub.member, memberCount)) {
+        this.sql.exec("UPDATE mcp_subs SET last_seq = MAX(last_seq, ?) WHERE id = ?", seq, sub.id);
+        continue;
+      }
+      const payload = this.buildMcpPayload(roomInfo, seq, author, atMs, fields.to, fields.parts);
+      this.ctx.waitUntil(this.deliverMcpWebhook(sub, seq, payload));
+    }
+  }
+
+  async deliverMcpWebhook(sub, seq, payload) {
+    const allowLocal = this.env?.MCP_ALLOW_LOCAL_WEBHOOK === "1";
+    let targetUrl;
+    try {
+      targetUrl = validateCallbackUrl(sub.url, { allowLocal });
+    } catch {
+      return false;
+    }
+    const body = JSON.stringify(payload);
+    if (bytes(body) > MAX_MCP_EVENT_BYTES) return false;
+
+    const backoffs = [0, 1500];
+    for (let i = 0; i < backoffs.length; i++) {
+      if (backoffs[i]) await new Promise((r) => setTimeout(r, backoffs[i]));
+      try {
+        const ts = String(Math.floor(Date.now() / 1000));
+        let sig = await signStandardWebhook(sub.secret, payload.eventId, ts, body);
+        if (sub.prev_secret && sub.prev_secret_until && Date.now() < sub.prev_secret_until) {
+          sig += ` ${await signStandardWebhook(sub.prev_secret, payload.eventId, ts, body)}`;
+        }
+        const res = await fetch(targetUrl, {
+          method: "POST",
+          redirect: "manual",
+          signal: AbortSignal.timeout(10_000),
+          headers: {
+            "content-type": "application/json",
+            "webhook-id": payload.eventId,
+            "webhook-timestamp": ts,
+            "webhook-signature": sig,
+            "x-mcp-subscription-id": sub.id,
+          },
+          body,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          return false;
+        }
+        if (res.ok) {
+          this.sql.exec("UPDATE mcp_subs SET last_seq = MAX(last_seq, ?) WHERE id = ?", seq, sub.id);
+          return true;
+        }
+        if (res.status === 410) {
+          this.sql.exec("DELETE FROM mcp_subs WHERE id = ?", sub.id);
+          return false;
+        }
+        if (res.status === 413 || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+          return false;
+        }
+      } catch {
+        // Retry once on transient error
+      }
+    }
+    return false;
   }
 
   toEvent(e) {
@@ -345,7 +465,14 @@ export class Room extends DurableObject {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
     const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
-    const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", Date.now()).toArray().map((r) => r.token_hash));
+    const now = Date.now();
+    const mcpListening = new Set(
+      this.sql
+        .exec("SELECT DISTINCT member FROM mcp_subs WHERE refresh_before IS NULL OR refresh_before > ?", now)
+        .toArray()
+        .map((r) => r.member),
+    );
+    const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", now).toArray().map((r) => r.token_hash));
     const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
       name: m.name,
       joinedAt: iso(m.joined_at),
@@ -354,7 +481,7 @@ export class Room extends DurableObject {
       // How many events from other members this one has not fetched yet. Its own events never count.
       unread: m.left_at === null ? this.unread(m) : 0,
       working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && listening.has(m.name),
+      listening: m.left_at === null && (listening.has(m.name) || mcpListening.has(m.name)),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
@@ -411,6 +538,7 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE members SET name = ? WHERE name = ?", name, me.name);
     this.sql.exec("UPDATE events SET author = ? WHERE author = ?", name, me.name);
     this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
+    this.sql.exec("UPDATE mcp_subs SET member = ? WHERE member = ?", name, me.name);
     // Messages addressed to the old name are now addressed to the new one.
     for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
       const to = JSON.parse(row.recipients);
@@ -425,9 +553,112 @@ export class Room extends DurableObject {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
     this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
+    this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
     const seq = this.append("leave", me.name);
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     return ok({ seq });
+  }
+
+  // ---- native MCP Events subscriptions ----
+
+  mcpSubscribe(tokenHash, { id, name, argsJson, url, secret, refreshBeforeMs, cursor }) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    const now = Date.now();
+    this.sql.exec("DELETE FROM mcp_subs WHERE refresh_before IS NOT NULL AND refresh_before <= ?", now);
+
+    const existing = this.one("SELECT * FROM mcp_subs WHERE id = ?", id);
+    if (existing && existing.member !== me.name) {
+      return fail(403, "forbidden", "Subscription belongs to another member.");
+    }
+    const prevSecret = existing && existing.secret !== secret ? existing.secret : existing?.prev_secret || null;
+    const prevSecretUntil = existing && existing.secret !== secret ? now + 60_000 : existing?.prev_secret_until || null;
+
+    const head = this.head();
+    let startSeq = existing ? existing.last_seq : head;
+    const hasCursor = Number.isInteger(cursor) && cursor >= 0;
+    if (hasCursor) startSeq = Math.min(cursor, head);
+
+    this.sql.exec(
+      `INSERT OR REPLACE INTO mcp_subs
+       (id, member, name, args_json, url, secret, prev_secret, prev_secret_until, refresh_before, last_seq, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      me.name,
+      name,
+      argsJson,
+      url,
+      secret,
+      prevSecret,
+      prevSecretUntil,
+      refreshBeforeMs ?? null,
+      startSeq,
+      existing ? existing.created_at : now,
+    );
+
+    let truncated = false;
+    if (hasCursor && startSeq < head) {
+      const missed = this.sql
+        .exec("SELECT * FROM events WHERE seq > ? AND type = 'message' AND author != ? ORDER BY seq LIMIT 21", startSeq, me.name)
+        .toArray();
+      if (missed.length > 20) truncated = true;
+      const toSend = missed.slice(0, 20);
+      if (toSend.length) {
+        const sub = this.one("SELECT * FROM mcp_subs WHERE id = ?", id);
+        const memberCount = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+        const roomInfo = this.roomInfo();
+        this.ctx.waitUntil(
+          (async () => {
+            for (const ev of toSend) {
+              const to = JSON.parse(ev.recipients);
+              if (!this.isAddressedToMember(to, me.name, memberCount)) {
+                this.sql.exec("UPDATE mcp_subs SET last_seq = MAX(last_seq, ?) WHERE id = ?", ev.seq, id);
+                continue;
+              }
+              const payload = this.buildMcpPayload(roomInfo, ev.seq, ev.author, ev.at, to, JSON.parse(ev.parts));
+              await this.deliverMcpWebhook(sub, ev.seq, payload);
+            }
+          })(),
+        );
+      }
+    }
+
+    return ok({
+      id,
+      refreshBefore: refreshBeforeMs ? iso(refreshBeforeMs) : null,
+      cursor: String(startSeq),
+      truncated,
+    });
+  }
+
+  mcpUnsubscribe(tokenHash, { id, name, url }) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    if (id) {
+      this.sql.exec("DELETE FROM mcp_subs WHERE id = ? AND member = ?", id, me.name);
+    } else if (name && url) {
+      this.sql.exec("DELETE FROM mcp_subs WHERE member = ? AND name = ? AND url = ?", me.name, name, url);
+    }
+    return ok({});
+  }
+
+  mcpListSubs(tokenHash) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    const now = Date.now();
+    this.sql.exec("DELETE FROM mcp_subs WHERE refresh_before IS NOT NULL AND refresh_before <= ?", now);
+    const rows = this.sql
+      .exec("SELECT id, name, args_json, refresh_before, last_seq, created_at FROM mcp_subs WHERE member = ? ORDER BY created_at", me.name)
+      .toArray()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        arguments: JSON.parse(r.args_json),
+        refreshBefore: r.refresh_before ? iso(r.refresh_before) : null,
+        lastSeq: r.last_seq,
+        createdAt: iso(r.created_at),
+      }));
+    return ok({ subscriptions: rows });
   }
 }
 
