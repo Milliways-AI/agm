@@ -3,21 +3,29 @@
 
 const enc = new TextEncoder();
 
-export function toBase64(bytes) {
+function toBase64(bytes) {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
 }
 
-export function fromBase64(str) {
+function fromBase64(str) {
   const bin = atob(str);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-export function toBase64Url(bytes) {
+function toBase64Url(bytes) {
   return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function requestOrigin(request, url) {
+  const host = request.headers.get("host");
+  if (host && /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) {
+    return `${url.protocol}//${host}`;
+  }
+  return url.origin;
 }
 
 export function randomBase64Url(byteCount = 32) {
@@ -99,7 +107,7 @@ function inCidr4(ip, base, bits) {
   return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base) & mask);
 }
 
-export function isPublicLiteralIp(host) {
+function isPublicLiteralIp(host) {
   let ip = String(host || "").trim().toLowerCase();
   if (ip.startsWith("::ffff:")) {
     const mapped = ip.slice(7);

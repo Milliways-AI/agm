@@ -9,6 +9,7 @@ import {
   parseRoomLink,
   randomBase64Url,
   randomHex,
+  requestOrigin,
   sha256Hex,
   signStandardWebhook,
   validateCallbackUrl,
@@ -548,14 +549,6 @@ async function dispatchRpc(env, grant, msg) {
     if (err.reason) error.data = { reason: err.reason, ...(err.status ? { status: err.status } : {}) };
     return { jsonrpc: "2.0", id: msg.id, error };
   }
-}
-
-function requestOrigin(request, url) {
-  const host = request.headers.get("host");
-  if (host && /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) {
-    return `${url.protocol}//${host}`;
-  }
-  return url.origin;
 }
 
 export async function handleMcp(request, env, url) {

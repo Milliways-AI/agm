@@ -258,9 +258,4 @@ export class McpAuth extends DurableObject {
     }
     return { ok: true };
   }
-
-  removeRoomFromGrant(grantId, roomId) {
-    this.sql.exec("DELETE FROM grant_rooms WHERE grant_id = ? AND room_id = ?", grantId, roomId);
-    return { ok: true };
-  }
 }

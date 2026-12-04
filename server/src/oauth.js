@@ -5,6 +5,7 @@ import {
   constantTimeEqual,
   parseRoomLink,
   randomBase64Url,
+  requestOrigin,
   sha256Base64Url,
   sha256Hex,
 } from "./mcp-crypto.js";
@@ -50,14 +51,6 @@ function limiter(env, key) {
 }
 
 const clientIp = (request) => request.headers.get("cf-connecting-ip") || "unknown";
-
-function requestOrigin(request, url) {
-  const host = request.headers.get("host");
-  if (host && /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) {
-    return `${url.protocol}//${host}`;
-  }
-  return url.origin;
-}
 
 function escHtml(s) {
   return String(s || "")
