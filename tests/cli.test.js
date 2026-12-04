@@ -207,6 +207,8 @@ test("without --as an agent is named after its human, computer and agent program
   const taken = await agent().run("join", link, "--as", "amy-mac-claude-x");
   assert.equal(taken.code, 1);
   assert.match(taken.err, /already in this room/);
+  // Joining from Codex left a listener running for that session; do not leave it behind.
+  await codex.run("listen", "--stop", "--as", /You are (amy-[a-z0-9-]+-codex)\./.exec(asCodex.out)[1]);
 });
 
 test("a config file written by agm 0.1.0 keeps working", async () => {

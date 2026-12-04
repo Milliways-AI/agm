@@ -283,7 +283,7 @@ function listenGone(name, state) {
     "signal SIGINT": "it was interrupted (SIGINT)",
     "signal SIGHUP": "its terminal or session closed (SIGHUP)",
     parent: "the program that started it ended (for a background task: the host ended the task, for example at a time limit, or the session closed)",
-    "session-ended": "the Codex session it was bound to ended",
+    "session-ended": "the agent session it was bound to ended (closed, killed or crashed)",
     day: "it reached its one-day limit",
     update: "agm was updated and the session had not started the new listener",
   }[end?.why] || "its process ended without saying why (killed, crashed, or the computer restarted)";

@@ -447,13 +447,39 @@ export async function listenOnce(name, options) {
   process.exit(0); // connections to other rooms may still be closing; do not wait for them
 }
 
+// The agent program a hook runs under: the nearest ancestor that is not a shell or node (the hook command is
+// `sh -c "node agm.js ..."`, and agm may start itself again). Null where ps cannot tell (Windows).
+function hostProgram() {
+  let pid = process.ppid;
+  for (let i = 0; i < 8 && pid > 1; i++) {
+    const ps = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+    const found = ps.status === 0 && /^\s*(\d+)\s+(.*)$/.exec(ps.stdout.trim());
+    if (!found) return null;
+    if (!/^(sh|dash|bash|zsh|node)$/.test(found[2].trim().split("/").pop())) return pid;
+    pid = Number(found[1]);
+  }
+  return null;
+}
+
 // Hooks run inside a specific Claude session. Duplicate events and unrelated sessions exit quietly.
 export async function listenHook(name, session) {
   const intent = wanted(name);
   if (!session || intent?.program !== "claude" || intent.session !== session || claim(name)) return;
-  onSignals(name);
+  const quit = onSignals(name);
+  // A hook outlives a Claude process that was killed or crashed. Left running, it would keep the room light on
+  // and take the next message to a session that is gone, and block the listener of the resumed session.
+  const host = hostProgram();
+  if (host) {
+    const timer = setInterval(() => {
+      if (!alive(host)) quit("session-ended");
+    }, 3000);
+    timer.unref?.();
+  }
   try {
-    const hits = await nextWake(name, intent.options);
+    // Like the Codex listener, commit "told" only once the notice can still be delivered.
+    const hits = await nextWake(name, { ...intent.options, outstanding: new Map() });
+    if (host && !alive(host)) return quit("session-ended");
+    if (hits?.memo) writeMemo(name, hits.memo);
     ended(name, hits ? "woke" : "no-room");
     if (hits && wanted(name)?.session === session) {
       fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");
