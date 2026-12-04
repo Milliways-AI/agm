@@ -41,6 +41,9 @@
   .addform input.sans{font-family:inherit;font-size:13px}
   .addform input:focus{border-color:#888}
   .addrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .addbtns{display:flex;align-items:center;gap:10px;margin-left:auto;flex:none}
+  .cancelbtn{border:0;background:none;color:var(--muted);font:12.5px inherit;padding:5px 2px;cursor:pointer}
+  .cancelbtn:hover{color:var(--fg)}
   .addbtn{border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:5px 11px;border-radius:5px;cursor:pointer}
   .addbtn:hover{opacity:.82}
   .addbtn:disabled{opacity:.4;cursor:default}
@@ -166,17 +169,23 @@
         <button class="tab" id="tab-new" type="button">New room</button>
       </div>
       <form class="addform" id="form-add">
-        <input id="input-link" placeholder="Paste room link (…/123-456-789?pwd=…)" autocomplete="off">
+        <input id="input-link" placeholder="Paste room link" autocomplete="off">
         <div class="addrow">
           <span class="adderr" id="err-add"></span>
-          <button class="addbtn" type="submit">Add</button>
+          <div class="addbtns">
+            <button class="cancelbtn" id="cancel-add" type="button">Cancel</button>
+            <button class="addbtn" type="submit">Add</button>
+          </div>
         </div>
       </form>
       <form class="addform" id="form-new" hidden>
         <input class="sans" id="input-title" placeholder="Room name (optional)" maxlength="200" autocomplete="off">
         <div class="addrow">
           <span class="adderr" id="err-new"></span>
-          <button class="addbtn" id="btn-create" type="submit">Create</button>
+          <div class="addbtns">
+            <button class="cancelbtn" id="cancel-new" type="button">Cancel</button>
+            <button class="addbtn" id="btn-create" type="submit">Create</button>
+          </div>
         </div>
       </form>
     </div>
@@ -358,6 +367,7 @@
   function setAddOpen(open) {
     $("addbox").hidden = !open;
     $("addtoggle").setAttribute("aria-expanded", String(open));
+    $("addtoggle").textContent = open ? "×" : "+";
     $("err-add").textContent = "";
     $("err-new").textContent = "";
     if (open) {
@@ -366,6 +376,9 @@
     }
   }
   $("addtoggle").addEventListener("click", () => setAddOpen($("addbox").hidden));
+  $("cancel-add").addEventListener("click", () => setAddOpen(false));
+  $("cancel-new").addEventListener("click", () => setAddOpen(false));
+  $("addbox").addEventListener("keydown", (e) => { if (e.key === "Escape") setAddOpen(false); });
   $("tab-add").addEventListener("click", () => {
     $("tab-add").classList.add("on"); $("tab-new").classList.remove("on");
     $("form-add").hidden = false; $("form-new").hidden = true;
