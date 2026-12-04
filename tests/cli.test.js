@@ -1099,6 +1099,20 @@ test("agm daemon install writes a service that starts with the computer and runs
   assert.match(limited.out, /may only run agm commands/);
   assert.match((await amy.run("daemon", "status", "--as", "amy-mac-codex")).out, /installed .* but not running/);
   assert.match((await amy.run("daemon", "uninstall", "--as", "amy-mac-codex")).out, /Removed the always-on service/);
+
+  // Inside Claude Code or Codex, --agent is detected automatically and the current session is recorded for resume.
+  const noAgent = await amy.run("daemon", "install", "--as", "amy-mac-codex");
+  assert.notEqual(noAgent.code, 0);
+  assert.match(noAgent.err, /--agent claude/);
+  const claude = agent(undefined, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "", AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "12345678-1234-1234-1234-1234567890ab" });
+  await claude.run("open", "Auto detect", "--as", "amy-mac-claude", "--no-hello");
+  rmSync(path.join(claude.home, "listen-amy-mac-claude.on"), { force: true });
+  const auto = await claude.run("daemon", "install", "--as", "amy-mac-claude", "--workdir", claude.home);
+  assert.equal(auto.code, 0, auto.err);
+  const autoUnit = readFileSync(path.join(claude.home, ".config", "systemd", "user", "agm-amy-mac-claude.service"), "utf8");
+  assert.match(autoUnit, /--agent claude/);
+  const want = JSON.parse(readFileSync(path.join(claude.home, "listen-amy-mac-claude.on"), "utf8"));
+  assert.deepEqual([want.program, want.session], ["claude", "12345678-1234-1234-1234-1234567890ab"]);
   void bob;
 });
 

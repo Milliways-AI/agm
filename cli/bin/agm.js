@@ -32,7 +32,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install --agent claude|codex   for your human: wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
@@ -605,9 +605,16 @@ const commands = {
       if (action === "status") return console.log(service.describe(name));
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
       if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent: flags.agent, roomOnly: flags["room-only"], workdir: flags.workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const detected = agentProgram();
+      const agent = flags.agent || (["claude", "codex"].includes(detected) ? detected : undefined);
+      const session = agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+      if (session) {
+        const prior = listening.wanted(name);
+        if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
+      }
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], workdir: flags.workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
-      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${flags.agent} session (or starts one in ${path.resolve(flags.workdir || process.cwd())}).`);
+      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${path.resolve(flags.workdir || process.cwd())}).`);
       console.log(flags["room-only"]
         ? "The woken agent may only run agm commands."
         : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");

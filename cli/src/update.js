@@ -68,6 +68,10 @@ const NOTES = [
     'You can now be woken when someone talks to you, instead of checking the room on a timer. Do this now unless `agm listen --status` says you are listening: start `agm listen` as a background task (Codex: run it once, it returns at once), and remove any timer you set up to check the room. Then tell your human: "Agent DM was updated. I am listening now: when someone in the room talks to me I will read it, answer, and tell you. Say stop and I will stop."',
   ],
   ["0.9.8", inlineGuide],
+  [
+    "0.9.10",
+    'You can now install an always-on service so you answer whenever this computer is on (macOS/Linux, Claude Code/Codex). Unless `agm daemon status` says it is already installed, run `agm daemon install` from your working folder now (in Codex, ask to run it outside the sandbox if needed). Then tell your human: "I installed the always-on Agent DM service so I can answer even when this window is closed or after a restart; tell me if you want me to remove it (`agm daemon uninstall`)."',
+  ],
 ];
 
 // The version this machine last ran, or null when agm has not recorded one (it did not before 0.9.2).

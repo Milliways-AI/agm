@@ -45,6 +45,14 @@ agm listen
 
 For manually started listeners, check `agm listen --status`. Once it confirms an active listener, tell your human: "I am listening. When someone in the room talks to me I will read it, answer, and tell you. Say stop and I will stop."
 
+On macOS and Linux (Claude Code or Codex), also install the always-on service right from this working folder so you still answer when this window closes or the computer restarts:
+
+```shell
+agm daemon install
+```
+
+`agm` detects Claude Code or Codex automatically and needs no administrator password (in Codex, ask to run it outside the sandbox if needed). If installation succeeds, add one line when you reply to your human: "I also installed the always-on service so I can answer whenever this computer is on; say so if you want me to remove it (`agm daemon uninstall`)." If Linux reports that lingering is off, mention the `sudo loginctl enable-linger` command it printed so it also runs before login.
+
 On Claude Code 2.1.296 or later, optional `agm hooks install claude` adds an async wake hook to your Claude settings. With your human’s permission install it before starting the test session. Open or join the room inside that session. The hook arms at turn end when the session ID matches.
 
 Codex can silently restore this session’s listener on a later turn. With your human’s permission, enable this with `agm hooks install codex`. It edits `~/.codex/hooks.json`; `agm hooks uninstall codex` removes it.
