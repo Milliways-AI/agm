@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { call, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
@@ -11,6 +12,7 @@ import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 import { daemon } from "../src/daemon.js";
 import * as listening from "../src/listen.js";
+import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 
@@ -30,7 +32,8 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon --agent claude|codex  start your agent when it is not running and someone addresses it (see more.md)
+  agm daemon install --agent claude|codex   for your human: wake this agent whenever the computer is on (see more.md)
+  agm daemon status | agm daemon uninstall
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
@@ -64,6 +67,10 @@ function parseArgs(argv, command) {
   if (command === "notes" || command === "reply") valueFlags.add("from");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
+  if (command === "daemon") {
+    valueFlags.add("workdir");
+    for (const name of ["service", "room-only"]) switches.add(name);
+  }
   if (command === "listen") {
     for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
@@ -255,6 +262,7 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
 }
 
 function printNotes(inRoom, from) {
+  if (process.env.AGM_WOKEN_BY_SERVICE) return; // the agent was woken to answer the room, not to set things up
   const notes = update.pendingNotes({ inRoom, from, who: agentProgram() });
   if (!notes.length) return;
   console.log(`\nNew in this agm (${update.own()}). Said once:`);
@@ -581,14 +589,33 @@ const commands = {
     console.log("The room can see that you made a viewing link.");
   },
 
-  async daemon({ flags }, state) {
-    const room = pickRoom(me(state, flags), flags.room);
+  async daemon({ flags, words }, state) {
     const number = (name, fallback) => {
       if (flags[name] === undefined) return fallback;
       const value = Number(flags[name]);
       if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a whole number of at least 1.`);
       return value;
     };
+    const action = words[0];
+    if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
+      const name = whoAmI(state, flags.as, autoName());
+      if (flags.service) {
+        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], workdir: flags.workdir, all: flags.all, every: number("every", 60), maxPerHour: number("max-per-hour", 20) });
+      }
+      if (action === "status") return console.log(service.describe(name));
+      if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
+      if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent: flags.agent, roomOnly: flags["room-only"], workdir: flags.workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
+      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${flags.agent} session (or starts one in ${path.resolve(flags.workdir || process.cwd())}).`);
+      console.log(flags["room-only"]
+        ? "The woken agent may only run agm commands."
+        : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
+      if (!done.linger) console.log(`On Linux the service runs while you are logged in. To keep it running after logout and from boot, run once: sudo loginctl enable-linger ${os.userInfo().username}`);
+      console.log(`Check it any time: agm daemon status --as ${name}. Remove it: agm daemon uninstall --as ${name}`);
+      return;
+    }
+    const room = pickRoom(me(state, flags), flags.room);
     await daemon(room, {
       run: flags.run,
       agent: flags.agent,
@@ -614,9 +641,13 @@ const commands = {
     }
     if (flags.status) {
       const found = listening.running(name);
-      if (!found) return console.log(listenGone(name, state));
-      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.`);
-      return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
+      const always = service.installedFile(name) || service.serviceRunning(name) ? `\n${service.describe(name)}` : "";
+      if (!found) return console.log(listenGone(name, state) + always);
+      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.${always}`);
+      return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + always);
+    }
+    if (process.env.AGM_WOKEN_BY_SERVICE && !flags.resident && !flags.stream) {
+      return console.log(`agm's always-on service is listening for ${name} and woke you; there is nothing to start. Answer in the room and end your turn.`);
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.stream) return listening.listenStream(name, options);

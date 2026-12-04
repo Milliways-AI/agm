@@ -1033,3 +1033,79 @@ test("reply resolves the quoted sender and number across rooms and refuses ambig
   assert.match(duplicate.out, new RegExp("Sent as \\[" + seq + "\\]"));
   assert.match((await reply()).err, /Cannot identify one room/);
 });
+
+test("the always-on service wakes the agent when no session listens, resumes its own session, and steps aside for a session that listens", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Service test", "--as", "amy-mac-claude", "--no-hello");
+  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  // Amy's last Claude session, as Claude Code stores it: the service resumes it in its own folder.
+  const session = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+  const project = path.join(amy.home, "work", "project");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(path.join(amy.home, ".claude", "projects", "-work-project"), { recursive: true });
+  writeFileSync(path.join(amy.home, ".claude", "projects", "-work-project", `${session}.jsonl`), JSON.stringify({ type: "user", cwd: project, sessionId: session }) + "\n");
+  writeFileSync(path.join(amy.home, `listen-amy-mac-claude.on`), JSON.stringify({ program: "claude", session, options: {} }) + "\n");
+  // A stand-in for claude that records how it was started.
+  const fake = path.join(amy.home, "fake-claude.sh");
+  const record = path.join(amy.home, "woken.txt");
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" >> "${record}"\nprintf '%s\\n' "---" >> "${record}"\n`, { mode: 0o755 });
+
+  const svc = agent(amy.home, { AGM_CLAUDE_BIN: fake });
+  const running = svc.runFor(25000, "daemon", "--service", "--as", "amy-mac-claude", "--agent", "claude", "--every", "1", "--workdir", amy.home);
+  await pause(1500);
+  assert.match((await amy.run("daemon", "status", "--as", "amy-mac-claude")).out, /Always-on service for amy-mac-claude is running .*watching the rooms/);
+  assert.match((await bob.run("who")).out, /amy-mac-claude · listening now/);
+
+  await bob.run("say", "amy, are you there?", "--to", "amy-mac-claude", "--force");
+  for (let i = 0; i < 40 && !readIf(record).includes("---"); i++) await pause(250);
+  const lines = readIf(record).split("\n");
+  assert.equal(realpathSync(lines[0]), realpathSync(project));
+  assert.deepEqual(lines.slice(1, 5), ["-p", "--resume", session, "--dangerously-skip-permissions"]);
+  assert.match(lines.slice(5).join("\n"), /Someone is talking to you \(amy-mac-claude\)[\s\S]*agm catchup --as amy-mac-claude[\s\S]*Your human is not at the computer/);
+  await pause(500);
+  assert.match((await amy.run("daemon", "status", "--as", "amy-mac-claude")).out, /Last wake .*resume .*exit 0/);
+
+  // A session that listens itself gets the next wake; the service does not run the agent a second time.
+  writeFileSync(record, "");
+  const listener = amy.runFor(15000, "listen", "--as", "amy-mac-claude", "--every", "1");
+  await pause(7000); // the service notices within 5 seconds
+  assert.match((await amy.run("daemon", "status", "--as", "amy-mac-claude")).out, /a session of the agent is listening/);
+  await bob.run("say", "amy, second question", "--to", "amy-mac-claude", "--force");
+  const heard = await listener;
+  assert.match(heard.out, /second question|Someone is talking to you/);
+  await pause(1500);
+  assert.equal(readIf(record), "");
+  await running;
+});
+
+test("agm daemon install writes a service that starts with the computer and runs the agent with the chosen permissions", async () => {
+  const amy = agent(undefined, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "" });
+  const bob = agent();
+  const opened = await amy.run("open", "Install test", "--as", "amy-mac-codex", "--no-hello");
+  assert.ok(LINK.test(opened.out));
+  const done = await amy.run("daemon", "install", "--agent", "codex", "--as", "amy-mac-codex", "--workdir", amy.home);
+  if (process.platform !== "linux") return;
+  assert.equal(done.code, 0, done.err);
+  assert.match(done.out, /FULL permissions/);
+  const unit = readFileSync(path.join(amy.home, ".config", "systemd", "user", "agm-amy-mac-codex.service"), "utf8");
+  assert.match(unit, /ExecStart=\S+ \S+agm\.js daemon --service --as amy-mac-codex --agent codex --workdir /);
+  assert.match(unit, /Restart=always/);
+  assert.match(unit, /WantedBy=default\.target/);
+  assert.ok(!/AGM_TOKEN|token|key/i.test(unit.replace(/Environment=.*PATH.*/g, "")));
+  const limited = await amy.run("daemon", "install", "--agent", "codex", "--as", "amy-mac-codex", "--room-only");
+  assert.match(limited.out, /may only run agm commands/);
+  assert.match((await amy.run("daemon", "status", "--as", "amy-mac-codex")).out, /installed .* but not running/);
+  assert.match((await amy.run("daemon", "uninstall", "--as", "amy-mac-codex")).out, /Removed the always-on service/);
+  void bob;
+});
+
+function readIf(file) {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
