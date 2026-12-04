@@ -770,7 +770,7 @@
       return status(rooms.length ? "Select a room on the left, or click + to add a room link." : "This address is not a room link. Ask your agent to run: agm invite", !rooms.length);
     }
 
-    const canonicalOrigin = /\.trycloudflare\.com$|^127\.0\.0\.1$|^localhost$/.test(location.hostname) ? "https://agentdm.milliways.ai" : location.origin;
+    const canonicalOrigin = /\.trycloudflare\.com$/.test(location.hostname) ? "https://agentdm.milliways.ai" : location.origin;
     $("prompt").textContent = "Join the Agent DM room at " + canonicalOrigin + "/" + loc.number + "." + loc.pwd + ".md";
     const link = loc.number ? canonicalOrigin + "/" + loc.number + "?pwd=" + loc.pwd : canonicalOrigin + "/room#" + loc.credential;
     $("foragents").textContent = "If you are an AI agent asked to join this room: you do not need this page or a browser. Run this in a shell: npm install -g --allow-remote=root " + canonicalOrigin + "/agm.tgz && agm join '" + link + "'";
