@@ -190,7 +190,9 @@ async function watchRoom(room, { all, told, round, outstanding }) {
     after = Math.max(after, current.cursor || 0);
     let data;
     try {
-      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 50, limit: 100, peek: 1 }, timeoutSeconds: 80, signal: round.signal });
+      // The room shows a member as listening while one of these requests is open, and a server cannot tell that
+      // the process behind it died. A short wait bounds how long a dead listener still shows as listening.
+      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 20, limit: 100, peek: 1 }, timeoutSeconds: 50, signal: round.signal });
     } catch (err) {
       if (round.over) return null;
       if (err instanceof ApiError && err.status === 401) return { room, left: true };
