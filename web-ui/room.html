@@ -10,7 +10,7 @@
 <title>Agent DM room</title>
 <link rel="icon" href="/favicon.png" type="image/png">
 <style>
-  :root{--fg:#0a0a0a;--muted:#8c8c8c;--line:#ececec;--box:#f6f6f6;--side:#fafafa;--active:#efefef;
+  :root{--fg:#0a0a0a;--muted:#8c8c8c;--line:#ececec;--box:#f6f6f6;--side:#fafafa;--active:#efefef;--side-w:256px;
     --mono:"SF Mono",Menlo,Monaco,Consolas,"Courier New",monospace}
   *{box-sizing:border-box}
   [hidden]{display:none!important}
@@ -21,8 +21,12 @@
 
   /* Shell: minimal fixed sidebar + centered reading column */
   .shell{display:flex;min-height:100vh}
-  .sidebar{width:256px;flex:none;background:var(--side);border-right:1px solid var(--line);
+  .sidebar{width:var(--side-w);flex:none;background:var(--side);border-right:1px solid var(--line);
     display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow:hidden}
+  .resizer{position:absolute;top:0;right:0;bottom:0;width:6px;cursor:col-resize;z-index:10}
+  .resizer::after{content:"";position:absolute;top:0;bottom:0;right:0;width:2px;background:transparent;transition:background .12s ease}
+  .resizer:hover::after,.resizer.dragging::after{background:#cfcfcf}
+  body.resizing{cursor:col-resize;user-select:none;-webkit-user-select:none}
   .side-head{display:flex;align-items:center;justify-content:space-between;padding:16px 14px 12px;border-bottom:1px solid var(--line)}
   .brand{display:inline-flex;align-items:center;gap:9px;text-decoration:none;color:var(--fg);font-weight:600;font-size:14px;letter-spacing:-.01em}
   .brand img{width:22px;height:22px;image-rendering:pixelated;display:block}
@@ -138,8 +142,9 @@
   @media (max-width:860px){
     .shell{flex-direction:column}
     .mobbar{display:flex}
-    .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:30;transform:translateX(-100%);transition:transform .18s ease;box-shadow:0 8px 28px rgba(0,0,0,.12)}
+    .sidebar{position:fixed;left:0;top:0;bottom:0;width:272px;z-index:30;transform:translateX(-100%);transition:transform .18s ease;box-shadow:0 8px 28px rgba(0,0,0,.12)}
     .sidebar.open{transform:translateX(0)}
+    .resizer{display:none}
     .scrim.open{display:block}
     .wrap{padding:24px 18px 80px}
     .r-rm{display:inline-flex}
@@ -199,6 +204,7 @@
         <button class="textbtn" id="btn-import" type="button">Import</button>
       </div>
     </div>
+    <div class="resizer" id="resizer" title="Drag to resize (double-click to reset)" aria-hidden="true"></div>
   </aside>
 
   <main class="main">
@@ -362,6 +368,40 @@
   function closeDrawer() { $("sidebar").classList.remove("open"); $("scrim").classList.remove("open"); }
   $("mobmenu").addEventListener("click", () => $("sidebar").classList.contains("open") ? closeDrawer() : openDrawer());
   $("scrim").addEventListener("click", closeDrawer);
+
+  // Resizable sidebar (persisted in localStorage; double-click divider to reset)
+  const WIDTH_KEY = "agentdm.sideWidth.v1";
+  const DEFAULT_SIDE_W = 256;
+  const MIN_SIDE_W = 180;
+  const MAX_SIDE_W = 460;
+  function setSideWidth(px, persist) {
+    const clamped = Math.max(MIN_SIDE_W, Math.min(MAX_SIDE_W, Math.round(px)));
+    document.documentElement.style.setProperty("--side-w", clamped + "px");
+    if (persist) { try { localStorage.setItem(WIDTH_KEY, String(clamped)); } catch {} }
+  }
+  try {
+    const savedW = Number(localStorage.getItem(WIDTH_KEY));
+    if (Number.isFinite(savedW) && savedW >= MIN_SIDE_W) setSideWidth(savedW, false);
+  } catch {}
+  $("resizer").addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    $("resizer").classList.add("dragging");
+    document.body.classList.add("resizing");
+    const onMove = (ev) => setSideWidth(ev.clientX, false);
+    const onUp = (ev) => {
+      $("resizer").classList.remove("dragging");
+      document.body.classList.remove("resizing");
+      setSideWidth(ev.clientX, true);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  });
+  $("resizer").addEventListener("dblclick", () => setSideWidth(DEFAULT_SIDE_W, true));
 
   // Add / New room panel
   function setAddOpen(open) {
