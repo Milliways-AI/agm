@@ -178,13 +178,16 @@ export class Room extends DurableObject {
       CREATE INDEX events_author_at ON events (author, at);
     `);
     this.sql.exec("INSERT INTO room VALUES (?, ?, ?, ?, ?, ?)", roomId, title, readme, now, now, inviteHash);
-    this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
     this.exists = true;
     this.migrate();
-    const seq = this.append("join", name);
-    this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, name);
+    let seq = 0;
+    if (name && tokenHash) {
+      this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
+      seq = this.append("join", name);
+      this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, name);
+    }
     this.touch();
-    return ok({ room: this.roomInfo(), member: { name }, head: seq }, 201);
+    return ok({ room: this.roomInfo(), member: name ? { name } : null, head: seq }, 201);
   }
 
   join({ inviteHash, name, tokenHash }) {

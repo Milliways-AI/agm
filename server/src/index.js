@@ -130,8 +130,11 @@ async function createRoom(request, env, url) {
   if (typeof readme !== "string" || new TextEncoder().encode(readme).length > LIMITS.readmeBytes) {
     return error(400, "bad_request", `readme must be text of at most ${LIMITS.readmeBytes / 1024} KB.`);
   }
-  const badName = checkName(body.name);
-  if (badName) return send(badName);
+  const hasMember = body.name !== undefined && body.name !== null && body.name !== "";
+  if (hasMember) {
+    const badName = checkName(body.name);
+    if (badName) return send(badName);
+  }
 
   // ROOMS_PER_HOUR exists only so the test suite, which opens dozens of rooms, can raise the cap locally.
   if (!(await limiter(env, address(request)).allow(Number(env.ROOMS_PER_HOUR) || LIMITS.roomsPerHour, HOUR))) {
@@ -143,20 +146,20 @@ async function createRoom(request, env, url) {
   // The room id is the room number: nine random digits. The passcode is the secret.
   for (let attempt = 0; ; attempt++) {
     const roomId = randomRoomId();
-    const token = `agm_m_${roomId}_${randomSecret()}`;
+    const token = hasMember ? `agm_m_${roomId}_${randomSecret()}` : null;
     const passcode = randomSecret().slice(0, 22);
     const result = await room(env, roomId).create({
       roomId,
       title,
       readme,
-      name: body.name,
-      tokenHash: await sha256(token),
+      name: hasMember ? body.name : null,
+      tokenHash: token ? await sha256(token) : null,
       inviteHash: await sha256(`agm_p_${roomId}_${passcode}`),
     });
     if (result.status === 409 && attempt < 3) continue; // that number is taken: draw again
     if (result.status !== 201) return send(result);
     const link = roomLinkFor(url.origin, roomId, passcode);
-    return json({ ...result.body, token, url: link, inviteText: inviteText(link, title) }, 201);
+    return json({ ...result.body, ...(token ? { token } : {}), url: link, inviteText: inviteText(link, title) }, 201);
   }
 }
 

@@ -199,17 +199,20 @@ export class RoomCore {
         now,
         inviteHash,
       );
-      this.sql.exec(
-        "INSERT INTO legacy_room_members (room_id, name, token_hash, joined_at, last_seen_at, read_seq) VALUES (?, ?, ?, ?, ?, 0)",
-        roomId,
-        name,
-        tokenHash,
-        now,
-        now,
-      );
-      const seq = this.append("join", name);
-      this.sql.exec("UPDATE legacy_room_members SET read_seq = ? WHERE room_id = ? AND name = ?", seq, roomId, name);
-      return ok({ room: this.roomInfo(), member: { name }, head: seq }, 201);
+      let seq = 0;
+      if (name && tokenHash) {
+        this.sql.exec(
+          "INSERT INTO legacy_room_members (room_id, name, token_hash, joined_at, last_seen_at, read_seq) VALUES (?, ?, ?, ?, ?, 0)",
+          roomId,
+          name,
+          tokenHash,
+          now,
+          now,
+        );
+        seq = this.append("join", name);
+        this.sql.exec("UPDATE legacy_room_members SET read_seq = ? WHERE room_id = ? AND name = ?", seq, roomId, name);
+      }
+      return ok({ room: this.roomInfo(), member: name ? { name } : null, head: seq }, 201);
     });
   }
 

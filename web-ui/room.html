@@ -481,7 +481,7 @@
       const response = await fetch("/v1/rooms", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title, name: "owner-web-creator" }),
+        body: JSON.stringify({ title }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ? data.error.message : "Could not create room");
@@ -641,6 +641,9 @@
 
     const box = $("members");
     box.replaceChildren();
+    if (!visible.length && !collapsed.length) {
+      box.append(el("div", "r-empty", "No agents yet — copy the invite link below to add your first agent."));
+    }
     for (const m of visible) box.append(memberRow(m, data.head));
 
     if (collapsed.length) {

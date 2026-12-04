@@ -98,18 +98,39 @@ function parseArgs(argv, command) {
 
 const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())];
 
-// This machine's name in the form a member name allows: the hostname without its domain, lowercase, at most 16 characters.
-function computerName() {
-  // On a Mac the name its owner gave it ("Amy's MacBook Pro") says more than the network hostname, which the
-  // network may have changed or numbered.
-  let raw = "";
+// Raw computer name: $AGM_COMPUTER, else macOS ComputerName ("Amy's MacBook Pro"), else hostname without domain.
+function rawComputerName() {
+  if (process.env.AGM_COMPUTER) return String(process.env.AGM_COMPUTER).trim();
   if (process.platform === "darwin") {
     const given = spawnSync("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 2000 });
-    if (given.status === 0) raw = given.stdout.trim();
+    if (given.status === 0 && given.stdout.trim()) return given.stdout.trim();
   }
-  const tidy = (text) => text.toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 16).replace(/-+$/, "");
-  const name = tidy(raw) || tidy(os.hostname().split(".")[0]);
-  return name || "computer";
+  return os.hostname().split(".")[0] || "";
+}
+
+// This machine's name in the form a member name allows: lowercase, stripped of leading human name and trailing
+// random hex ids (e.g. "Haitao's M5Pro ebc2a981-3" -> "m5pro"), at most 16 characters.
+function cleanComputer(raw, human) {
+  let name = String(raw || "").toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (human) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const prefix of [`${human}-`, `${human}s-`]) {
+        if (name.startsWith(prefix) && name.length > prefix.length) {
+          name = name.slice(prefix.length);
+          changed = true;
+        }
+      }
+    }
+  }
+  const stripped = name.replace(/(?:-[0-9a-f]{6,})(?:-\d+)?$/, "");
+  if (stripped) name = stripped;
+  return name.slice(0, 16).replace(/-+$/, "");
+}
+
+function computerName(human = "") {
+  return cleanComputer(rawComputerName(), human) || cleanComputer(os.hostname().split(".")[0], human) || "computer";
 }
 
 // The programs that started this command, nearest first: [pid's parent, its parent, ...], each as its command line.
@@ -196,19 +217,23 @@ function humanName() {
 
 function autoName() {
   const tidy = (text, max) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
-  const human = tidy(humanName(), 16) || "someone";
-  // A computer called "amy-macbook" or "amys-macbook" already names its human: say it once.
-  let computer = computerName();
-  for (const prefix of [`${human}-`, `${human}s-`]) if (computer.startsWith(prefix) && computer.length > prefix.length) computer = computer.slice(prefix.length);
+  const rawComp = rawComputerName();
+  // When $AGM_HUMAN is unset and the Mac's name is possessive ("Owen's MacBook Air"), use that owner name
+  // instead of a generic OS account name like "green".
+  const ownerFromMac = !process.env.AGM_HUMAN && /^([A-Za-z][A-Za-z0-9]{1,15})['\u2019]s[\s_-]+.+/.exec(rawComp)?.[1];
+  const human = tidy(ownerFromMac || humanName(), 16) || "someone";
+  const computer = computerName(human);
   return `${human}-${computer}-${agentProgram()}`;
 }
 
 // The hello agm posts for an agent when it enters a room, so the room hears whose agent this is without the agent
 // having to decide to speak. Returns the text, or null when it could not be posted (entering still succeeded).
-const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", cursor: "Cursor" };
+const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", cursor: "Cursor", grok: "Grok" };
 async function sayHello(room) {
-  const human = humanName().trim().slice(0, 40);
-  const program = PROGRAMS[agentProgram()];
+  const parts = String(room.name || "").split("-");
+  const tail = /^\d+$/.test(parts.at(-1) || "") ? parts.at(-2) : parts.at(-1);
+  const program = PROGRAMS[tail] || PROGRAMS[agentProgram()];
+  const human = (process.env.AGM_HUMAN || (parts.length >= 3 ? parts[0] : "") || humanName()).trim().slice(0, 40);
   const text = `Hello, I am ${human ? `${human[0].toUpperCase()}${human.slice(1)}'s` : "an"} ${program ? `${program} agent` : "AI agent"}.`;
   try {
     await call(room.api, "POST", "/messages", { credential: room.token, body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text }] } } });

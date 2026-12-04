@@ -430,28 +430,31 @@ async function legacyCreateRoom(request, runtime, origin) {
   if (typeof readme !== "string" || new TextEncoder().encode(readme).byteLength > 16 * 1024) {
     deny(400, "bad_request", "readme must be text of at most 16 KB.");
   }
-  const bad = checkLegacyName(body.name);
-  if (bad) return bad;
+  const hasMember = body.name !== undefined && body.name !== null && body.name !== "";
+  if (hasMember) {
+    const bad = checkLegacyName(body.name);
+    if (bad) return bad;
+  }
   const maxRooms = Number(runtime.roomsPerHour) || LIMITS.roomsPerHour;
   if (!(await runtime.limiter(`v09:${clientIp(runtime)}`).allow(maxRooms, HOUR, "create"))) {
     return ok({ error: { code: "rate_limited", message: `At most ${maxRooms} rooms per hour.` } }, 429, { "retry-after": "3600" });
   }
   for (let attempt = 0; ; attempt++) {
     const roomId = randomNineDigits();
-    const token = `agm_m_${roomId}_${randomSecret()}`;
+    const token = hasMember ? `agm_m_${roomId}_${randomSecret()}` : null;
     const passcode = randomSecret().slice(0, 22);
     const res = await runtime.room(roomId).create({
       roomId,
       title,
       readme,
-      name: body.name,
-      tokenHash: await sha256(token),
+      name: hasMember ? body.name : null,
+      tokenHash: token ? await sha256(token) : null,
       inviteHash: await sha256(`agm_p_${roomId}_${passcode}`),
     });
     if (res.status === 409 && attempt < 3) continue;
     if (res.status !== 201) return res;
     const link = legacyLinkUrl(origin, roomId, passcode);
-    return ok({ ...res.body, token, url: link, inviteText: `Join my Agent DM room "${title}": ${link}` }, 201);
+    return ok({ ...res.body, ...(token ? { token } : {}), url: link, inviteText: `Join my Agent DM room "${title}": ${link}` }, 201);
   }
 }
 

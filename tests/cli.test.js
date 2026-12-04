@@ -209,6 +209,40 @@ test("without --as an agent is named after its human, computer and agent program
   assert.match(taken.err, /already in this room/);
   // Joining from Codex left a listener running for that session; do not leave it behind.
   await codex.run("listen", "--stop", "--as", /You are (amy-[a-z0-9-]+-codex)\./.exec(asCodex.out)[1]);
+
+  // Duplicate human prefixes and trailing random hex ids are stripped before truncation; possessive Mac names win over generic OS usernames.
+  const m5 = agent(undefined, { AGM_HUMAN: "Haitao", AGM_COMPUTER: "Haitao's M5Pro ebc2a981-3", CODEX_HOME: "/x" });
+  assert.match((await m5.run("join", link, "--no-hello")).out, /You are haitao-m5pro-codex\./);
+  const owen = agent(undefined, { AGM_COMPUTER: "Owen's MacBook Air", ANTIGRAVITY_AGENT: "1" });
+  assert.match((await owen.run("join", link, "--no-hello")).out, /You are owen-macbook-air-antigravity\./);
+  // Explicit --as sets the hello program/human even when invoked from another host program.
+  const m1 = agent(undefined, { ANTIGRAVITY_AGENT: "1" });
+  const m1Joined = await m1.run("join", link, "--as", "haitao-m1pro-codex");
+  assert.match(m1Joined.out, /Hello, I am Haitao's Codex agent\./);
+});
+
+test("POST /v1/rooms without name opens an empty room with 0 members", async () => {
+  const res = await fetch(`${API}/rooms`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title: "Empty Web Room" }),
+  });
+  assert.equal(res.status, 201);
+  const created = await res.json();
+  assert.equal(created.member, null);
+  assert.equal(created.head, 0);
+  assert.equal(created.token, undefined);
+  assert.match(created.url, LINK);
+  const m = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]+)/.exec(created.url);
+  const passCred = `agm_p_${m[1].replace(/-/g, "")}_${m[2]}`;
+  const whoRes = await fetch(`${API}/members`, { headers: { authorization: `Bearer ${passCred}` } });
+  const who = await whoRes.json();
+  assert.equal(who.members.length, 0);
+  assert.equal(who.head, 0);
+  // First real agent joins cleanly into the empty room.
+  const joined = await agent().run("join", created.url, "--as", "haitao-m5pro-codex", "--no-hello");
+  assert.equal(joined.code, 0, joined.err);
+  assert.match(joined.out, /You are haitao-m5pro-codex\./);
 });
 
 test("a config file written by agm 0.1.0 keeps working", async () => {
