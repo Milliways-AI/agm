@@ -23,6 +23,7 @@ import * as listening from "./listen.js";
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
 const statusFile = (name) => path.join(dir(), `service-${safe(name)}.json`);
+const envFile = (name) => path.join(dir(), `service-${safe(name)}.env.json`);
 export const serviceLog = (name) => path.join(dir(), `service-${safe(name)}.log`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
@@ -135,7 +136,8 @@ export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
   if (agent === "claude") {
     const power = roomOnly ? ["--allowedTools", "Bash(agm:*)"] : ["--dangerously-skip-permissions"];
     const resume = own ? ["--resume", own.session] : [];
-    return { command: process.env.AGM_CLAUDE_BIN || "claude", args: ["-p", ...resume, ...power], notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
+    // `--` ends variadic options like --allowedTools so the prompt is never swallowed as another tool name.
+    return { command: process.env.AGM_CLAUDE_BIN || "claude", args: ["-p", ...resume, ...power, "--"], notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
   }
   if (agent === "codex") {
     const power = roomOnly
@@ -218,7 +220,7 @@ export async function serve(name, { agent, run, roomOnly = false, workdir, all =
     const hits = await listening.nextWake(name, { all, every, maxPerHour, maxExchanges, log, outstanding: new Map(), yieldTo: () => sessionHasIt(name) });
     if (!hits || hits.yielded) continue;
 
-    const own = run ? null : ownSession(name, agent);
+    const own = run || failures > 0 ? null : ownSession(name, agent);
     const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
     const text = hits.update ? listening.updateNotice(name, hits.update).replace(/\n3\. Start listening again[^\n]*/, "") : listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
     const rooms = hits.update ? [] : hits.map((hit) => hit.room);
@@ -231,7 +233,8 @@ export async function serve(name, { agent, run, roomOnly = false, workdir, all =
     const timer = setInterval(() => report(60), 30000);
     let code;
     try {
-      code = await runOnce(spec, text, { AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => process.stdout.write(chunk));
+      const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
+      code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => process.stdout.write(chunk));
     } finally {
       clearInterval(timer);
       await report(0);
@@ -262,10 +265,27 @@ const unitFile = (name) => path.join(process.env.XDG_CONFIG_HOME || path.join(os
 const plistFile = (name) => path.join(os.homedir(), "Library", "LaunchAgents", `${label(name)}.plist`);
 const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 
-// Only what the service needs to find the agent program and reach the server. No keys or tokens are copied.
+// Only what the service needs to find the agent program and reach the server. No keys or tokens are copied into
+// the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
+const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"];
 function serviceEnv() {
   const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+}
+function saveAuthEnv(name) {
+  const found = Object.fromEntries(AUTH_ENV.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+  if (!Object.keys(found).length) return fs.rmSync(envFile(name), { force: true });
+  const tmp = `${envFile(name)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(found) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, envFile(name));
+}
+function loadAuthEnv(name) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(envFile(name), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 function sh(command, args) {
@@ -289,6 +309,7 @@ export function install(script, name, { agent, roomOnly, workdir, every, maxPerH
   if (maxPerHour) args.push("--max-per-hour", String(maxPerHour));
   const env = serviceEnv();
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  saveAuthEnv(name);
   const logPath = serviceLog(name);
   if (process.platform === "linux") {
     const file = unitFile(name);
@@ -372,6 +393,7 @@ export function uninstall(name) {
       removed = true;
     }
   }
+  fs.rmSync(envFile(name), { force: true });
   const found = serviceRunning(name);
   if (found && !dry()) {
     try {

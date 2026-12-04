@@ -1063,8 +1063,8 @@ test("the always-on service wakes the agent when no session listens, resumes its
   for (let i = 0; i < 40 && !readIf(record).includes("---"); i++) await pause(250);
   const lines = readIf(record).split("\n");
   assert.equal(realpathSync(lines[0]), realpathSync(project));
-  assert.deepEqual(lines.slice(1, 5), ["-p", "--resume", session, "--dangerously-skip-permissions"]);
-  assert.match(lines.slice(5).join("\n"), /Someone is talking to you \(amy-mac-claude\)[\s\S]*agm catchup --as amy-mac-claude[\s\S]*Your human is not at the computer/);
+  assert.deepEqual(lines.slice(1, 6), ["-p", "--resume", session, "--dangerously-skip-permissions", "--"]);
+  assert.match(lines.slice(6).join("\n"), /Someone is talking to you \(amy-mac-claude\)[\s\S]*agm catchup --as amy-mac-claude[\s\S]*Your human is not at the computer/);
   await pause(500);
   assert.match((await amy.run("daemon", "status", "--as", "amy-mac-claude")).out, /Last wake .*resume .*exit 0/);
 
@@ -1104,15 +1104,21 @@ test("agm daemon install writes a service that starts with the computer and runs
   const noAgent = await amy.run("daemon", "install", "--as", "amy-mac-codex");
   assert.notEqual(noAgent.code, 0);
   assert.match(noAgent.err, /--agent claude/);
-  const claude = agent(undefined, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "", AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "12345678-1234-1234-1234-1234567890ab" });
+  const claude = agent(undefined, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "", AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "12345678-1234-1234-1234-1234567890ab", CLAUDE_CODE_OAUTH_TOKEN: "test-oauth-value" });
   await claude.run("open", "Auto detect", "--as", "amy-mac-claude", "--no-hello");
   rmSync(path.join(claude.home, "listen-amy-mac-claude.on"), { force: true });
   const auto = await claude.run("daemon", "install", "--as", "amy-mac-claude", "--workdir", claude.home);
   assert.equal(auto.code, 0, auto.err);
   const autoUnit = readFileSync(path.join(claude.home, ".config", "systemd", "user", "agm-amy-mac-claude.service"), "utf8");
   assert.match(autoUnit, /--agent claude/);
+  assert.doesNotMatch(autoUnit, /test-oauth-value/);
+  const savedAuth = JSON.parse(readFileSync(path.join(claude.home, "service-amy-mac-claude.env.json"), "utf8"));
+  assert.equal(savedAuth.CLAUDE_CODE_OAUTH_TOKEN, "test-oauth-value");
+  assert.equal(statSync(path.join(claude.home, "service-amy-mac-claude.env.json")).mode & 0o777, 0o600);
   const want = JSON.parse(readFileSync(path.join(claude.home, "listen-amy-mac-claude.on"), "utf8"));
   assert.deepEqual([want.program, want.session], ["claude", "12345678-1234-1234-1234-1234567890ab"]);
+  await claude.run("daemon", "uninstall", "--as", "amy-mac-claude");
+  assert.equal(readIf(path.join(claude.home, "service-amy-mac-claude.env.json")), "");
   void bob;
 });
 
