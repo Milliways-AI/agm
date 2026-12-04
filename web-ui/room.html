@@ -247,6 +247,8 @@
 <script>
 (() => {
   const STORAGE_KEY = "agentdm.rooms.v1";
+  const CACHE_PREFIX = "agentdm.cache.v1.";
+  const MAX_CACHED_EVENTS = 80;
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const status = (text, bad) => { $("status").textContent = text; $("status").hidden = !text; $("status").className = bad ? "status error" : "status"; };
@@ -296,6 +298,27 @@
   let activeToken = 0;
   let canRename = false;
   let offlineExpanded = {}; // key -> boolean
+  const memCache = new Map(); // key -> { cursor, events: [], members: null }
+
+  function getCache(key) {
+    if (memCache.has(key)) return memCache.get(key);
+    try {
+      const saved = JSON.parse(localStorage.getItem(CACHE_PREFIX + key) || "null");
+      if (saved && Array.isArray(saved.events)) {
+        const entry = { cursor: Number(saved.cursor) || 0, events: saved.events, members: saved.members || null };
+        memCache.set(key, entry);
+        return entry;
+      }
+    } catch {}
+    return null;
+  }
+  function saveCache(key, entry) {
+    memCache.set(key, entry);
+    try {
+      const trimmed = entry.events.slice(-MAX_CACHED_EVENTS);
+      localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ cursor: entry.cursor, events: trimmed, members: entry.members }));
+    } catch {}
+  }
 
   function upsertRoom(entry) {
     const idx = rooms.findIndex((r) => r.key === entry.key);
@@ -308,6 +331,8 @@
   function removeRoom(key) {
     rooms = rooms.filter((r) => r.key !== key);
     saveRooms(rooms);
+    memCache.delete(key);
+    try { localStorage.removeItem(CACHE_PREFIX + key); } catch {}
     renderSidebar();
   }
 
@@ -679,18 +704,30 @@
     $("events").prepend(row);
   }
 
-  async function runRoomLoop(roomRef, token, signal) {
-    let cursor = 0;
-    let first = true;
+  async function runRoomLoop(roomRef, token, signal, cacheEntry) {
+    let cursor = cacheEntry ? cacheEntry.cursor : 0;
+    let first = !cacheEntry;
+    const entry = cacheEntry || { cursor: 0, events: [], members: null };
     while (token === activeToken && !signal.aborted) {
       try {
         const data = await apiGet(roomRef.credential, "/events?after=" + cursor + "&limit=200" + (first ? "" : "&wait=4"), signal);
         if (token !== activeToken) return;
-        data.events.forEach(showEvent);
-        if (data.events.length) cursor = data.events[data.events.length - 1].seq;
+        if (data.events.length) {
+          for (const ev of data.events) {
+            if (ev.seq <= cursor) continue;
+            showEvent(ev);
+            entry.events.push(ev);
+            cursor = ev.seq;
+          }
+          entry.cursor = cursor;
+          if (entry.events.length > 400) entry.events = entry.events.slice(-400);
+          saveCache(roomRef.key, entry);
+        }
         if (data.hasMore) continue;
         const members = await apiGet(roomRef.credential, "/members", signal);
         if (token !== activeToken) return;
+        entry.members = members;
+        saveCache(roomRef.key, entry);
         showMembers(members);
         $("room").hidden = false;
         status("");
@@ -713,7 +750,6 @@
     $("events").replaceChildren();
     $("members").replaceChildren();
     $("members-summary").textContent = "";
-    $("room").hidden = true;
 
     const loc = parseRoomLocation(location);
     current = loc.valid ? loc : null;
@@ -721,10 +757,12 @@
     renderSidebar();
 
     if (loc.missingPwd) {
+      $("room").hidden = true;
       showTitle("Room " + loc.number);
       return status("This room needs its passcode. Ask for the full room link: it ends in ?pwd=…", true);
     }
     if (!loc.valid) {
+      $("room").hidden = true;
       showTitle("Agent DM");
       return status(rooms.length ? "Select a room on the left, or click + to add a room link." : "This address is not a room link. Ask your agent to run: agm invite", !rooms.length);
     }
@@ -742,9 +780,18 @@
       title: (rooms.find((r) => r.key === loc.key) || {}).title || (loc.number ? "Room " + loc.number : "Agent DM room"),
     });
 
-    status("Connecting…");
+    const cached = getCache(loc.key);
+    if (cached && cached.members) {
+      showMembers(cached.members);
+      for (const ev of cached.events) showEvent(ev);
+      $("room").hidden = false;
+      status("");
+    } else {
+      $("room").hidden = true;
+      status("Connecting…");
+    }
     activeAbort = new AbortController();
-    runRoomLoop(loc, token, activeAbort.signal);
+    runRoomLoop(loc, token, activeAbort.signal, cached);
   }
 
   // Background refresh for other saved rooms so green dots and unread counts stay live
