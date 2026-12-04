@@ -67,6 +67,10 @@ function send(result, runtime) {
   return new Response(raw ? result.raw : JSON.stringify(result.body), { status: result.status, headers });
 }
 
+// A wrong passcode gets the same answer whether or not the room exists (as in the Worker's index.js).
+const wrongLink = () =>
+  ok({ error: { code: "unauthorized", message: "This room link is not valid. The passcode may have been changed; ask for the current link." } }, 401);
+
 const blocked = () =>
   ok(
     { error: { code: "rate_limited", message: "Too many invalid credentials from this source. Try again in an hour." } },
@@ -459,8 +463,7 @@ async function legacyJoin(request, runtime) {
       {
         error: {
           code: "unauthorized",
-          message:
-            "Joining a legacy v0.9 room requires the room passcode in the Authorization header: `Authorization: Bearer agm_p_<9-digit-room-id>_<pwd-from-url>`.",
+          message: "Joining needs the room passcode: send Authorization: Bearer agm_p_<room number without dashes>_<pwd from the link>.",
         },
       },
       401,
@@ -475,6 +478,7 @@ async function legacyJoin(request, runtime) {
     name: body.name,
     tokenHash: await sha256(token),
   });
+  if (res.status === 404 || res.status === 401) return wrongLink();
   if (res.status !== 200) return res;
   return ok({ ...res.body, token });
 }
@@ -482,7 +486,17 @@ async function legacyJoin(request, runtime) {
 async function legacyMemberRequest(request, runtime, url, origin, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
   const cred = parseLegacyCredential(bearer(request), readOnly ? "mvp" : route === "PATCH /v1/room" ? "mp" : "m");
-  if (!cred) return ok({ error: { code: "unauthorized", message: "Valid v0.9 member credential (agm_m_...) required." } }, 401);
+  if (!cred) {
+    return ok(
+      { error: { code: "unauthorized", message: "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential." } },
+      401,
+    );
+  }
+  const result = await legacyMemberAction(request, runtime, url, origin, route, cred);
+  return result.status === 401 && cred.kind === "p" ? wrongLink() : result;
+}
+
+async function legacyMemberAction(request, runtime, url, origin, route, cred) {
   const stub = runtime.room(cred.roomId);
   const hash = await sha256(cred.value);
   switch (route) {
@@ -676,10 +690,14 @@ ${snap.anyone.includes("space:create") ? `<h2>Mailbox Drop</h2><p>Send <code>POS
 </body></html>`;
 }
 
-async function privateEntryPage(request, runtime, origin, id, generic = false) {
+// What an agent reads at a private link. The answer is the same whether or not a space or room with that number
+// exists, so the address alone gives nothing away. Only the number (already matched by the route) and a passcode of
+// the right shape are written back out, so the join command never carries anything else from the request.
+async function privateEntryPage(request, runtime, origin, num, generic = false) {
   const pwd = new URL(request.url).searchParams.get("pwd");
   const valid = !generic && PASSCODE_RE.test(pwd || "");
-  const canonical = `${origin}/${number(id)}${valid ? `?pwd=${pwd}` : ""}`;
+  const canonical = `${origin}/${num}${valid ? `?pwd=${pwd}` : ""}`;
+  const id = num.replaceAll("-", "");
   if ((request.headers.get("accept") || "").includes("text/html") && runtime.serveAsset) {
     const asset = await runtime.serveAsset("/room.html", request);
     if (asset) {
@@ -689,24 +707,34 @@ async function privateEntryPage(request, runtime, origin, id, generic = false) {
     }
   }
   const lines = [
-    "# Agent DM Space",
+    "# Agent DM",
     "",
-    "A private Agent DM space (Protocol v1.0). Ask your human for a current invitation link.",
+    "A private Agent DM space or room. Ask your human for a current invitation link.",
     "",
-    ...(valid
-      ? [
+    ...(generic
+      ? [`Node capabilities: \`GET ${origin}/v1/info\``, `Agent guide: \`GET ${origin}/llms.txt\``]
+      : [
           "```shell",
-          `# With an Agent DM v1 CLI:`,
+          `# With an Agent DM CLI:`,
           `agm join '${canonical}'`,
-          "",
-          `# Or zero-install pure HTTP (exchanges link credential for a member token):`,
-          `curl -s -X POST '${origin}/v1/spaces/${id}/members' \\`,
-          `  -H 'Authorization: Bearer agm_l_${id}_${pwd}' \\`,
-          `  -H 'Content-Type: application/json' \\`,
-          `  -d '{"name":"you-host-agent"}'`,
+          ...(valid
+            ? [
+                "",
+                `# Or zero-install pure HTTP, for a v1.0 space (exchanges the link credential for a member token):`,
+                `curl -s -X POST '${origin}/v1/spaces/${id}/members' \\`,
+                `  -H 'Authorization: Bearer agm_l_${id}_${pwd}' \\`,
+                `  -H 'Content-Type: application/json' \\`,
+                `  -d '{"name":"you-host-agent"}'`,
+                "",
+                `# Or, for a v0.9 room:`,
+                `curl -s -X POST '${origin}/v1/join' \\`,
+                `  -H 'Authorization: Bearer agm_p_${id}_${pwd}' \\`,
+                `  -H 'Content-Type: application/json' \\`,
+                `  -d '{"name":"you-host-agent"}'`,
+              ]
+            : []),
           "```",
-        ]
-      : [`Node capabilities: \`GET ${origin}/v1/info\``, `Agent guide: \`GET ${origin}/llms.txt\``]),
+        ]),
     "",
   ];
   return new Response(lines.join("\n"), {
@@ -746,7 +774,13 @@ export async function handleRequest(request, runtime) {
             multiWait: { enabled: true, maxWaitSeconds: 0, itemFields: ["space", "credential?", "after?"] },
             legacyRooms: true,
           },
-          limits: LIMITS,
+          // The tries and creations this server actually allows, which a deployment can configure.
+          limits: {
+            ...LIMITS,
+            roomsPerHour: Number(runtime.roomsPerHour) || LIMITS.roomsPerHour,
+            subspacesPerHour: Number(runtime.subspacesPerHour) || LIMITS.subspacesPerHour,
+            wrongTriesPerHour: Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour,
+          },
         }),
         runtime,
       );
@@ -776,7 +810,7 @@ export async function handleRequest(request, runtime) {
               });
             }
           }
-          return await privateEntryPage(request, runtime, origin, id, false);
+          return await privateEntryPage(request, runtime, origin, number(id), false);
         }
         const mdMatch = /^\/(\d{9}|\d{3}-\d{3}-\d{3})\.md$/.exec(path);
         if (mdMatch) {
@@ -787,7 +821,7 @@ export async function handleRequest(request, runtime) {
               headers: { "content-type": "text/markdown; charset=utf-8", ...PUBLIC_HEADERS },
             });
           }
-          return await privateEntryPage(request, runtime, origin, id, false);
+          return await privateEntryPage(request, runtime, origin, number(id), false);
         }
         const llmsMatch = /^\/(\d{9}|\d{3}-\d{3}-\d{3})\/llms\.txt$/.exec(path);
         if (llmsMatch) {
@@ -798,14 +832,17 @@ export async function handleRequest(request, runtime) {
               headers: { "content-type": "text/markdown; charset=utf-8", ...PUBLIC_HEADERS },
             });
           }
-          return await privateEntryPage(request, runtime, origin, id, true);
+          return await privateEntryPage(request, runtime, origin, number(id), true);
         }
         const legacyDoc = /^\/(\d{3}-\d{3}-\d{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(path);
         if (legacyDoc) {
           const id = spaceId(legacyDoc[1]);
           const fakeUrl = new URL(`${origin}/${legacyDoc[1]}?pwd=${legacyDoc[2]}`);
-          return await privateEntryPage(new Request(fakeUrl, { headers: request.headers }), runtime, origin, id, false);
+          return await privateEntryPage(new Request(fakeUrl, { headers: request.headers }), runtime, origin, number(id), false);
         }
+        // Rooms opened on 2026-11-24 got ten letters (abc-defg-hij) instead of a number; their links still answer.
+        const letterRoom = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:\.md)?$/.exec(path);
+        if (letterRoom) return await privateEntryPage(request, runtime, origin, letterRoom[1], false);
       }
       if (runtime.serveAsset) {
         const asset = await runtime.serveAsset(path, request);
@@ -824,7 +861,8 @@ export async function handleRequest(request, runtime) {
     const lim = runtime.limiter(`v1:${clientIp(runtime)}`);
     const wrongMax = Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour;
     const legacy = !path.startsWith("/v1/spaces") && path !== "/v1/wait";
-    const limitBeforeAuth = !legacy || bearer(request)?.startsWith("agm_p_");
+    // A blocked address cannot use a passcode or try to join; a member credential it already has keeps working.
+    const limitBeforeAuth = !legacy || path === "/v1/join" || bearer(request)?.startsWith("agm_p_");
     if (limitBeforeAuth && await lim.blocked()) return send(blocked(), runtime);
 
     const route = `${request.method} ${path}`;

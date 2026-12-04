@@ -137,7 +137,9 @@ test("private space: existence hiding, human anti-impersonation, @human addressi
   const p1 = await req("GET", `/${id}`);
   const p2 = await req("GET", "/999888777");
   assert.equal(p1.status, p2.status);
-  assert.equal(p1.text, p2.text);
+  // The page names the number that was asked for (in the join command), and nothing else differs.
+  const dashed = (n) => `${n.slice(0, 3)}-${n.slice(3, 6)}-${n.slice(6)}`;
+  assert.equal(p1.text.replaceAll(dashed(id), "<number>"), p2.text.replaceAll("999-888-777", "<number>"));
   const a1 = await req("GET", `/v1/spaces/${id}`);
   const a2 = await req("GET", "/v1/spaces/999888777");
   assert.equal(a1.status, 401);

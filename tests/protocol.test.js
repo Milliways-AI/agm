@@ -5,8 +5,11 @@
 //   node --test tests/*.test.js                    (in another)
 //
 // AGM_TEST_API points the tests at another server (default http://127.0.0.1:8787/v1).
+// The standalone Node server is checked the same way: node scripts/test-protocol-node.mjs starts one and runs this file.
 import test from "node:test";
 import assert from "node:assert/strict";
+import http_ from "node:http";
+import net from "node:net";
 
 const API = process.env.AGM_TEST_API || "http://127.0.0.1:8787/v1";
 
@@ -21,6 +24,55 @@ async function http(method, path, { credential, body } = {}) {
   });
   return { status: response.status, headers: response.headers, data: await response.json() };
 }
+
+// Requests that come from one client address of their own. Cloudflare (and wrangler dev) take the address from
+// cf-connecting-ip; the standalone Node server trusts only the real socket address, so when the server is on this
+// machine the request is also sent from that address on the loopback network (127.0.0.0/8; Linux answers on all of it).
+const API_URL = new URL(API);
+const LOOPBACK = ["127.0.0.1", "localhost"].includes(API_URL.hostname);
+const randomLoopback = () => `127.${1 + Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`;
+async function canSendFrom(address) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: "127.0.0.1", port: Number(API_URL.port || 80), localAddress: address });
+    socket.once("connect", () => (socket.destroy(), resolve(true)));
+    socket.once("error", () => resolve(false));
+  });
+}
+async function fromAddress() {
+  const ip = randomLoopback();
+  const bind = LOOPBACK && (await canSendFrom(ip));
+  const from = (method, path, credential, body) =>
+    new Promise((resolve, reject) => {
+      const payload = body ? JSON.stringify(body) : undefined;
+      const request = http_.request(
+        {
+          host: LOOPBACK ? "127.0.0.1" : API_URL.hostname,
+          port: API_URL.port || 80,
+          path: API_URL.pathname + path,
+          method,
+          agent: false,
+          ...(bind ? { localAddress: ip } : {}),
+          headers: {
+            "cf-connecting-ip": ip,
+            ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+            ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+          },
+        },
+        (response) => {
+          let raw = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => (raw += chunk));
+          response.on("end", () => resolve({ status: response.statusCode, data: raw ? JSON.parse(raw) : null }));
+        },
+      );
+      request.once("error", reject);
+      request.end(payload);
+    });
+  return { ip, bind, from };
+}
+// A server that says it is standalone does not trust cf-connecting-ip, so its tests need a real second address.
+const info = async () => (await http("GET", "/info")).data;
+const isStandalone = async () => (await info()).standalone === true;
 
 const text = (value) => [{ text: value }];
 let counter = 0;
@@ -428,19 +480,10 @@ test("a wrong recipient is named back, but the room's members are not listed", a
 
 // Each run of this test pretends to come from its own address, so using up its wrong tries does not get in the way
 // of the other tests. (wrangler dev takes cf-connecting-ip from the request; Cloudflare sets it itself.)
-test("every kind of refused credential counts toward the wrong-try limit", async () => {
+test("every kind of refused credential counts toward the wrong-try limit", async (t) => {
+  const { bind, from } = await fromAddress();
+  if (!bind && (await isStandalone())) return t.skip("needs a second loopback address to reach the standalone server from");
   const room = await newRoom();
-  const ip = `10.${Date.now() % 250}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
-  const from = (method, path, credential, body) =>
-    fetch(API + path, {
-      method,
-      headers: {
-        "cf-connecting-ip": ip,
-        ...(credential ? { authorization: `Bearer ${credential}` } : {}),
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
   const id = room.room.id;
   const secret = "B".repeat(43);
   const wrong = [
@@ -461,7 +504,7 @@ test("every kind of refused credential counts toward the wrong-try limit", async
   for (const [method, path, credential, body] of wrong) {
     const blocked = await from(method, path, credential, body);
     assert.equal(blocked.status, 429, `${method} ${path}`);
-    assert.equal((await blocked.json()).error.code, "rate_limited");
+    assert.equal(blocked.data.error.code, "rate_limited");
   }
   // A blocked address cannot use a passcode, even the right one; a member credential it already has keeps working.
   assert.equal((await from("GET", "/members", room.invite)).status, 429);
@@ -470,13 +513,12 @@ test("every kind of refused credential counts toward the wrong-try limit", async
   assert.equal((await http("GET", "/members", { credential: `agm_m_${id}_${secret}` })).status, 401);
 });
 
-test("wrong tries sent all at once are held to the same limit", async () => {
-  const ip = `10.${Date.now() % 250}.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+test("wrong tries sent all at once are held to the same limit", async (t) => {
+  const { bind, from } = await fromAddress();
+  if (!bind && (await isStandalone())) return t.skip("needs a second loopback address to reach the standalone server from");
   const limit = (await http("GET", "/info")).data.limits.wrongTriesPerHour;
   const statuses = await Promise.all(
-    Array.from({ length: limit * 2 }, () =>
-      fetch(API + "/members", { headers: { "cf-connecting-ip": ip, authorization: `Bearer agm_m_100000000_${"B".repeat(43)}` } }).then((r) => r.status),
-    ),
+    Array.from({ length: limit * 2 }, () => from("GET", "/members", `agm_m_100000000_${"B".repeat(43)}`).then((r) => r.status)),
   );
   assert.equal(statuses.filter((s) => s === 401).length, limit);
   assert.equal(statuses.filter((s) => s === 429).length, limit);
@@ -521,6 +563,9 @@ test("a room link never puts anything from the request into the join command but
 test("the room link is a page for browsers and instructions for agents, whether or not the room exists", async () => {
   const origin = new URL(API).origin;
   const room = await newRoom();
+  // The official distribution hands out its own agm build and the whole install guide. A standalone server
+  // (one that says standalone: true in /info) does not serve agm.tgz, so it must not point agents at one.
+  const official = !(await isStandalone());
   for (const address of [`/${room.room.number}`, "/100-000-000", "/zzz-zzzz-zzz"]) {
     const page = await fetch(origin + address, { headers: { accept: "text/html,*/*" } });
     assert.equal(page.status, 200);
@@ -530,10 +575,14 @@ test("the room link is a page for browsers and instructions for agents, whether 
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
     const steps = await forAgent.text();
-    assert.match(steps, /npm install -g --allow-remote=root \S+\/agm\.tgz/);
     assert.ok(new RegExp(`\nagm join 'https?://[^/']+${address}\\?pwd=${"A".repeat(22)}'\n`).test(steps), address);
-    assert.match(steps, /Step 2: Enter a room[\s\S]*Step 3: Tell your human/); // the whole guide, not a summary of it
     assert.doesNotMatch(steps, /<room link>|agm open/);
+    if (official) {
+      assert.match(steps, /npm install -g --allow-remote=root \S+\/agm\.tgz/);
+      assert.match(steps, /Step 2: Enter a room[\s\S]*Step 3: Tell your human/); // the whole guide, not a summary of it
+    } else {
+      assert.doesNotMatch(steps, /agm\.tgz/);
+    }
   }
 });
 

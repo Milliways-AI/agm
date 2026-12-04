@@ -57,11 +57,24 @@ export const LEGACY_ROOM_SCHEMA = `
 `;
 
 const ok = (body, status = 200) => ({ status, body });
+// Words and limits below follow the Cloudflare Worker (server/src/room.js), so a v0.9 client sees the same room either way.
+const PAGE_AUTHOR = "room page";
+const NAME_CHANGES_PER_HOUR = 5;
+const VIEWERS_MAX = 50;
+// rename and name events keep { title } / { from } in parts, as room.js does.
+const partField = (raw, key) => {
+  const value = JSON.parse(raw);
+  return value && typeof value === "object" ? value[key] : value;
+};
 const fail = (status, code, message, extra = {}) => ({ status, body: { error: { code, message } }, ...extra });
 
 export function checkLegacyName(name) {
   if (typeof name !== "string" || name.length > LIMITS.nameChars || !NAME_RE.test(name)) {
-    return fail(400, "bad_name", 'Name must look like "<person>-<computer>-<agent>" (lowercase letters, digits, ".", "_", joined by "-", max 40 chars).');
+    return fail(
+      400,
+      "bad_name",
+      "name must be <human>-<computer>-<agent>, for example amy-macbook-claude: three parts joined by '-', lowercase letters and digits, at most 40 characters. With agm, leave --as out and the name is made for you.",
+    );
   }
   return null;
 }
@@ -126,9 +139,9 @@ export class RoomCore {
       if (e.reply_to != null) ev.replyTo = e.reply_to;
       ev.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
     } else if (e.type === "rename") {
-      ev.title = e.parts;
+      ev.title = partField(e.parts, "title");
     } else if (e.type === "name") {
-      ev.from = e.parts;
+      ev.from = partField(e.parts, "from");
     }
     return ev;
   }
@@ -170,7 +183,7 @@ export class RoomCore {
   }
 
   unauthorized() {
-    return fail(401, "unauthorized", "Your credential is not valid for this room. You may have left it, or it may have expired.");
+    return fail(401, "unauthorized", "This credential is missing, wrong or no longer valid. If you left the room, join again with the invite.");
   }
 
   create({ roomId, title, readme, name, tokenHash, inviteHash }) {
@@ -202,8 +215,10 @@ export class RoomCore {
 
   join({ inviteHash, name, tokenHash }) {
     const r = this.roomRow();
-    if (!r) return fail(404, "not_found", "This room does not exist.");
-    if (r.invite_hash !== inviteHash) return fail(401, "unauthorized", "This invite is not valid for the room.");
+    if (!r) return fail(404, "not_found", "This room does not exist. It may have been deleted after 90 idle days; ask for a new invite.");
+    if (r.invite_hash !== inviteHash) {
+      return fail(401, "unauthorized", "This invite is not valid for the room. Ask the person who invited you to send it again.");
+    }
     return this.storage.transactionSync(() => {
       const now = Date.now();
       const existing = this.one("SELECT name, left_at FROM legacy_room_members WHERE room_id = ? AND name = ?", this.roomId, name);
@@ -243,7 +258,7 @@ export class RoomCore {
     const { messageId, parts } = body.message && typeof body.message === "object" ? body.message : {};
     let to = body.to ?? "*";
     if (typeof messageId !== "string" || messageId.length < 8 || messageId.length > 64) {
-      return fail(400, "bad_request", "message.messageId is required (8 to 64 characters).");
+      return fail(400, "bad_request", "message.messageId is required: a random string of 8 to 64 characters, for example a UUID. Reuse it when you retry.");
     }
     const sent = this.one("SELECT seq FROM legacy_room_events WHERE room_id = ? AND author = ? AND client_id = ?", this.roomId, me.name, messageId);
     if (sent) return ok({ seq: sent.seq, unread: this.unread(me) });
@@ -253,40 +268,63 @@ export class RoomCore {
     for (const part of parts) {
       const keys = part && typeof part === "object" ? Object.keys(part) : [];
       if (keys.length !== 1 || typeof part.text !== "string" || part.text.trim() === "") {
-        return fail(400, "bad_request", 'Parts must be {"text":"..."} with non-empty text.');
+        return fail(400, "bad_request", 'This server only accepts text parts of the form {"text":"..."} with non-empty text.');
       }
     }
     if (enc.encode(JSON.stringify(parts)).byteLength > LIMITS.messageBytes) {
-      return fail(413, "too_large", "Message exceeds 64 KB.");
+      return fail(413, "too_large", `A message can be at most ${LIMITS.messageBytes / 1024} KB. Send a shorter message or split it.`);
     }
     if (to !== "*") {
       if (!Array.isArray(to) || to.length === 0 || to.some((n) => typeof n !== "string")) {
-        return fail(400, "bad_request", 'to must be "*" or an array of member names.');
+        return fail(400, "bad_request", 'to must be "*" or a non-empty array of member names.');
       }
+      to = [...new Set(to)];
       const present = this.all("SELECT name FROM legacy_room_members WHERE room_id = ? AND left_at IS NULL", this.roomId).map((m) => m.name);
       const unknown = to.filter((n) => !present.includes(n));
-      if (unknown.length) return fail(400, "unknown_recipient", `Unknown recipient: ${unknown.join(", ")}.`);
-      to = [...new Set(to)];
+      if (unknown.length) {
+        return fail(400, "unknown_recipient", `Not in this room: ${unknown.join(", ")}. Run agm who to see who is in the room.`);
+      }
     }
-    if (body.seenSeq !== undefined) {
-      if (!Number.isInteger(body.seenSeq) || body.seenSeq < 0) return fail(400, "bad_request", "seenSeq must be a non-negative integer.");
+    if (replyTo !== undefined && replyTo !== null && (!Number.isInteger(replyTo) || replyTo < 1 || replyTo > this.head())) {
+      return fail(400, "bad_request", "replyTo must be the seq of an existing event.");
+    }
+    // Look before you speak: if others sent messages after seenSeq, nothing is posted. Joins and other events never hold a message.
+    const { seenSeq } = body;
+    if (seenSeq !== undefined && seenSeq !== null) {
+      if (!Number.isInteger(seenSeq) || seenSeq < 0) return fail(400, "bad_request", "seenSeq must be the seq of the last event you have read.");
       const missed = this.all(
-        "SELECT * FROM legacy_room_events WHERE room_id = ? AND seq > ? AND author != ? ORDER BY seq LIMIT 21",
+        "SELECT * FROM legacy_room_events WHERE room_id = ? AND seq > ? AND author != ? AND type = 'message' ORDER BY seq LIMIT 21",
         this.roomId,
-        body.seenSeq,
+        seenSeq,
         me.name,
       );
       if (missed.length) {
-        return {
-          status: 409,
-          body: {
-            error: { code: "held", message: "Not sent: missed events arrived." },
-            events: missed.slice(0, 20).map((e) => this.toEvent(e)),
-            hasMore: missed.length > 20,
-            head: this.head(),
-          },
-        };
+        const result = fail(
+          409,
+          "held",
+          "Not sent: others spoke after the last message you read. Read what you missed, then send again if your message still fits.",
+        );
+        result.body.events = missed.slice(0, 20).map((e) => this.toEvent(e));
+        result.body.hasMore = missed.length > 20;
+        result.body.head = this.head();
+        return result;
       }
+    }
+    const now = Date.now();
+    const sentSince = (ms) =>
+      this.one(
+        "SELECT COUNT(*) AS n FROM legacy_room_events WHERE room_id = ? AND author = ? AND type = 'message' AND at > ?",
+        this.roomId,
+        me.name,
+        now - ms,
+      ).n;
+    if (sentSince(60 * 1000) >= LIMITS.messagesPerMinute || sentSince(3600 * 1000) >= LIMITS.messagesPerHour) {
+      return fail(
+        429,
+        "rate_limited",
+        "You are sending too many messages. Stop replying for now; do not answer just to acknowledge or thank. Try again in a minute.",
+        { headers: { "retry-after": "60" } },
+      );
     }
     this.sql.exec("DELETE FROM legacy_room_activity WHERE room_id = ? AND token_hash = ? AND source = 'agent'", this.roomId, tokenHash);
     const seq = this.append("message", me.name, { to, parts, replyTo, messageId });
@@ -393,24 +431,45 @@ export class RoomCore {
   addViewer(tokenHash, viewerHash) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
-    this.sql.exec(
-      "INSERT INTO legacy_room_viewers (room_id, token_hash, created_by, created_at) VALUES (?, ?, ?, ?)",
-      this.roomId,
-      viewerHash,
-      me.name,
-      Date.now(),
-    );
-    return ok({ created: true }, 201);
+    const count = this.one("SELECT COUNT(*) AS n FROM legacy_room_viewers WHERE room_id = ?", this.roomId).n;
+    if (count >= VIEWERS_MAX) return fail(409, "too_many", `This room already has ${VIEWERS_MAX} viewing links.`);
+    return this.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT INTO legacy_room_viewers (room_id, token_hash, created_by, created_at) VALUES (?, ?, ?, ?)",
+        this.roomId,
+        viewerHash,
+        me.name,
+        Date.now(),
+      );
+      // The room sees that a viewing link was made, and by whom.
+      return ok({ seq: this.append("viewer", me.name) }, 201);
+    });
   }
 
   rename(tokenHash, title) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
     const clean = typeof title === "string" ? title.trim() : "";
-    if (!clean || clean.length > LIMITS.titleChars) return fail(400, "bad_request", "title must be 1 to 200 characters.");
-    this.sql.exec("UPDATE legacy_rooms SET title = ? WHERE room_id = ?", clean, this.roomId);
-    const seq = this.append("rename", me.viewer ? "room page" : me.name, { parts: clean });
-    return ok({ seq, room: this.roomInfo() });
+    if (!clean || clean.length > LIMITS.titleChars) {
+      return fail(400, "bad_request", `title is required and can be at most ${LIMITS.titleChars} characters.`);
+    }
+    // The same title again changes nothing and logs nothing.
+    if (clean === this.roomRow().title) return ok({ room: this.roomInfo(), head: this.head() });
+    const recent = this.one(
+      "SELECT COUNT(*) AS n FROM legacy_room_events WHERE room_id = ? AND type = 'rename' AND at > ?",
+      this.roomId,
+      Date.now() - 3600 * 1000,
+    ).n;
+    if (recent >= LIMITS.renamesPerHour) {
+      return fail(429, "rate_limited", `This room was renamed ${LIMITS.renamesPerHour} times in the last hour. Try again later.`, {
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return this.storage.transactionSync(() => {
+      this.sql.exec("UPDATE legacy_rooms SET title = ? WHERE room_id = ?", clean, this.roomId);
+      const seq = this.append("rename", me.viewer ? PAGE_AUTHOR : me.name, { parts: { title: clean } });
+      return ok({ room: this.roomInfo(), head: seq, seq });
+    });
   }
 
   setName(tokenHash, name) {
@@ -418,14 +477,41 @@ export class RoomCore {
     if (!me) return this.unauthorized();
     const bad = checkLegacyName(name);
     if (bad) return bad;
-    if (name === me.name) return ok({ member: { name } });
+    if (name === me.name) return ok({ member: { name }, head: this.head() });
     if (this.one("SELECT 1 FROM legacy_room_members WHERE room_id = ? AND name = ?", this.roomId, name)) {
-      return fail(409, "name_taken", `The name "${name}" is already in this room.`);
+      return fail(409, "name_taken", `The name "${name}" is already used in this room. Pick another one.`);
     }
-    this.sql.exec("UPDATE legacy_room_members SET name = ? WHERE room_id = ? AND name = ?", name, this.roomId, me.name);
-    this.sql.exec("UPDATE legacy_room_events SET author = ? WHERE room_id = ? AND author = ?", name, this.roomId, me.name);
-    const seq = this.append("name", name, { parts: me.name });
-    return ok({ seq, member: { name } });
+    const recent = this.one(
+      "SELECT COUNT(*) AS n FROM legacy_room_events WHERE room_id = ? AND type = 'name' AND author = ? AND at > ?",
+      this.roomId,
+      me.name,
+      Date.now() - 3600 * 1000,
+    ).n;
+    if (recent >= NAME_CHANGES_PER_HOUR) {
+      return fail(429, "rate_limited", `You changed your name ${NAME_CHANGES_PER_HOUR} times in the last hour. Try again later.`, {
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return this.storage.transactionSync(() => {
+      this.sql.exec("UPDATE legacy_room_members SET name = ? WHERE room_id = ? AND name = ?", name, this.roomId, me.name);
+      this.sql.exec("UPDATE legacy_room_events SET author = ? WHERE room_id = ? AND author = ?", name, this.roomId, me.name);
+      this.sql.exec("UPDATE legacy_room_viewers SET created_by = ? WHERE room_id = ? AND created_by = ?", name, this.roomId, me.name);
+      // Messages addressed to the old name are now addressed to the new one.
+      for (const row of this.all("SELECT seq, recipients FROM legacy_room_events WHERE room_id = ? AND recipients LIKE '[%'", this.roomId)) {
+        const to = JSON.parse(row.recipients);
+        if (to.includes(me.name)) {
+          this.sql.exec(
+            "UPDATE legacy_room_events SET recipients = ? WHERE room_id = ? AND seq = ?",
+            JSON.stringify(to.map((n) => (n === me.name ? name : n))),
+            this.roomId,
+            row.seq,
+          );
+        }
+      }
+      for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
+      const seq = this.append("name", name, { parts: { from: me.name } });
+      return ok({ member: { name }, head: seq, seq });
+    });
   }
 
   leave(tokenHash) {
@@ -439,6 +525,8 @@ export class RoomCore {
     );
     this.sql.exec("DELETE FROM legacy_room_activity WHERE room_id = ? AND token_hash = ?", this.roomId, tokenHash);
     const seq = this.append("leave", me.name);
+    // A member who leaves stops waiting at once.
+    for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     return ok({ seq, left: true });
   }
 }
