@@ -1,3 +1,7 @@
 .wrangler/
 node_modules/
 web-ui/agm.tgz
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
