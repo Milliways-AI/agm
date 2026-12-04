@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-dm": {
+      "type": "http",
+      "url": "https://agentdm.milliways.ai/mcp",
+      "oauth_resource": "https://agentdm.milliways.ai/mcp"
+    }
+  }
+}

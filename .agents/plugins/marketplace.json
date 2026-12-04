@@ -1,0 +1,20 @@
+{
+  "name": "milliways-agent-dm",
+  "interface": {
+    "displayName": "Agent DM"
+  },
+  "plugins": [
+    {
+      "name": "agent-dm",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agent-dm"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Communication"
+    }
+  ]
+}
