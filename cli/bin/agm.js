@@ -261,6 +261,35 @@ function printNotes(inRoom, from) {
   for (const note of notes) console.log(`- ${note}`);
 }
 
+// What `agm listen --status` says when no listener runs. Three cases the human must be able to tell apart:
+// listening was never turned on (or was stopped on purpose), it is between a wake and the agent listening
+// again, or it was interrupted (its process ended for another reason) and nothing will wake the agent now.
+function listenGone(name, state) {
+  const intent = listening.wanted(name);
+  if (!intent) return `Not listening for ${name}: it was never started here, or it was stopped with agm listen --stop.`;
+  if (!Object.keys(state.profiles?.[name]?.rooms || {}).length) return `Not listening for ${name}: not in any room.`;
+  const end = listening.lastEnd(name);
+  const bound = intent.program ? ` It is bound to ${intent.program}${intent.session ? ` session ${intent.session}` : ""}.` : "";
+  const when = end?.at ? ` at ${end.at}` : "";
+  const hooked = intent.program === "claude" && hooks.hasClaudeWake(name);
+  const how = intent.program === "codex"
+    ? `Restore it from that Codex session: agm listen --as ${name} (run it once).`
+    : hooked
+      ? "The Claude wake hook restores it when that session next starts or ends a turn."
+      : `Restore it from that session: agm listen --as ${name} as a background task.`;
+  if (end?.why === "woke") return `Not listening for ${name} right now: it woke the agent${when} and has not been started again yet.${bound} ${how}`;
+  const why = {
+    "signal SIGTERM": "it was stopped from outside (SIGTERM; a host time limit on background tasks does this)",
+    "signal SIGINT": "it was interrupted (SIGINT)",
+    "signal SIGHUP": "its terminal or session closed (SIGHUP)",
+    parent: "the program that started it ended (for a background task: the host ended the task, for example at a time limit, or the session closed)",
+    "session-ended": "the Codex session it was bound to ended",
+    day: "it reached its one-day limit",
+    update: "agm was updated and the session had not started the new listener",
+  }[end?.why] || "its process ended without saying why (killed, crashed, or the computer restarted)";
+  return `Listening was interrupted for ${name}${when}: ${why}. New messages will not wake the agent until it is restored.${bound} ${how}`;
+}
+
 // Bind delivery to the session entering the room. Other windows can share the same OS account.
 async function armOnEntry(name, { restore = false } = {}) {
   const program = agentProgram();
@@ -585,7 +614,7 @@ const commands = {
     }
     if (flags.status) {
       const found = listening.running(name);
-      if (!found) return console.log(`No listener is running for ${name}.`);
+      if (!found) return console.log(listenGone(name, state));
       if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.`);
       return console.log(found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`);
     }

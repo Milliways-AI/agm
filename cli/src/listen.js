@@ -69,7 +69,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function readMemo(name) {
   try {
     const memo = JSON.parse(fs.readFileSync(memoFile(name), "utf8"));
-    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold, roomHold: memo.roomHold, streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null };
+    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold, roomHold: memo.roomHold, streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null, ended: memo.ended && typeof memo.ended === "object" ? memo.ended : null };
   } catch {
     return { wakes: [], told: {} };
   }
@@ -129,6 +129,17 @@ function claim(name, extra = {}) {
   }
   return running(name) || { pid: 0 };
 }
+
+// Why the last listener for this name ended, so that `agm listen --status` can tell "never started" from
+// "interrupted". Kept apart from the intent file: writing that could undo a concurrent `agm listen --stop`.
+export function ended(name, why) {
+  try {
+    writeMemo(name, { ...readMemo(name), ended: { at: new Date().toISOString(), why, pid: process.pid } });
+  } catch {
+    // best effort: a missing record only makes the status less specific
+  }
+}
+export const lastEnd = (name) => readMemo(name).ended;
 
 function release(name) {
   try {
@@ -395,6 +406,7 @@ function endWithParent(name) {
   const parent = process.ppid;
   const timer = setInterval(() => {
     if (process.ppid !== parent) {
+      ended(name, "parent");
       release(name);
       process.exit(0);
     }
@@ -403,11 +415,12 @@ function endWithParent(name) {
 }
 
 function onSignals(name) {
-  const quit = () => {
+  const quit = (why) => {
+    if (why) ended(name, why);
     release(name);
     process.exit(0);
   };
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, quit);
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => quit(`signal ${signal}`));
   return quit;
 }
 
@@ -427,6 +440,7 @@ export async function listenOnce(name, options) {
   } finally {
     release(name);
   }
+  ended(name, hits ? "woke" : "no-room");
   if (!hits) console.log(`${name} is not in a room it can listen to. Run agm rooms to see where you are, or join one with: agm join "<room link>"`);
   else if (hits.update) console.log(updateNotice(name, hits.update));
   else console.log(notice(name, hits, { again: true }));
@@ -440,6 +454,7 @@ export async function listenHook(name, session) {
   onSignals(name);
   try {
     const hits = await nextWake(name, intent.options);
+    ended(name, hits ? "woke" : "no-room");
     if (hits && wanted(name)?.session === session) {
       fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");
       process.exitCode = 2; // asyncRewake starts a turn in the hook's owning Claude session.
@@ -458,10 +473,10 @@ export async function listenStream(name, options) {
   try {
     for (;;) {
       const hits = await nextWake(name, options);
-      if (!hits) return;
+      if (!hits) return ended(name, "no-room");
       const message = hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false });
       console.log(JSON.stringify({ notice: message }));
-      if (hits.update) return;
+      if (hits.update) return ended(name, "update");
     }
   } finally {
     release(name);
@@ -489,7 +504,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
   const guard = setInterval(() => {
     if (watchPid ? !alive(watchPid) : Date.now() - startedMs > 24 * 3600 * 1000) {
       log(watchPid ? "The Codex session ended. Stopping." : "Listened for a day. Stopping; run agm listen again to go on.");
-      quit();
+      quit(watchPid ? "session-ended" : "day");
     }
   }, 30000);
   guard.unref?.();
@@ -501,7 +516,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
     const hits = await nextWake(name, { ...options, log, outstanding });
     if (!hits) {
       log("Not in a room to listen to any more. Stopping.");
-      return quit();
+      return quit("no-room");
     }
     // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
     const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false, inline: process.platform !== "win32" })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
@@ -510,7 +525,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       if (hits.update) {
         // This process is the old agm; the session starts a new listener after updating.
         log(`Told the session agm ${hits.update} is out. Stopping.`);
-        return quit();
+        return quit("update");
       }
       for (const [id, prior] of outstanding) {
         if (prior.until <= Date.now()) outstanding.delete(id);

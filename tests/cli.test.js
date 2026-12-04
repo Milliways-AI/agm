@@ -443,7 +443,7 @@ test("inside Codex, listen leaves a program running that puts the notice into th
     assert.match((await inCodex.run("listen", "--stop")).out, /Stopped listening for bob-pc-codex/);
   }
   await pause(300);
-  assert.match((await inCodex.run("listen", "--status")).out, /No listener is running/);
+  assert.match((await inCodex.run("listen", "--status")).out, /stopped with agm listen --stop/);
 });
 
 test("one listener per agent: a second start says so, a room joined meanwhile is heard, and --stop ends it", async () => {
@@ -478,7 +478,44 @@ test("one listener per agent: a second start says so, a room joined meanwhile is
   await pause(500);
   assert.equal(ended, true);
   assert.equal((await again).out, "");
-  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+  assert.match((await amy.run("listen", "--status")).out, /stopped with agm listen --stop/);
+});
+
+test("listen --status tells never started, woke, interrupted and stopped apart", async () => {
+  const amy = agent(undefined, { AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "session-s" });
+  const bob = agent();
+  const opened = await amy.run("open", "Status", "--as", "amy-mac-claude", "--no-hello");
+  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  const status = async () => (await amy.run("listen", "--status")).out;
+  // Woken: the listener ended on purpose and the agent is expected to start it again.
+  const first = amy.run("listen", "--every", "1");
+  await pause(1500);
+  await bob.run("say", "status one", "--to", "amy-mac-claude", "--force");
+  assert.match((await first).out, /status one/);
+  assert.match(await status(), /it woke the agent at .* and has not been started again yet\. It is bound to claude session session-s\./);
+  // Ended from outside, as a host's time limit on background tasks does.
+  const second = amy.run("listen", "--every", "1");
+  await pause(1500);
+  process.kill(Number(/process (\d+)/.exec(await status())[1]), "SIGTERM");
+  await second;
+  assert.match(await status(), /Listening was interrupted for amy-mac-claude at .*: it was stopped from outside \(SIGTERM.*New messages will not wake the agent until it is restored\./);
+  // Stopped on purpose: not "interrupted".
+  await amy.run("listen", "--stop");
+  assert.match(await status(), /stopped with agm listen --stop/);
+});
+
+test("session reminders stay out of other sessions once the name is bound to one", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Bound", "--as", "amy-mac-claude", "--no-hello");
+  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex", "--no-hello");
+  await bob.run("say", "for amy", "--to", "amy-mac-claude", "--force");
+  const prompt = (session) => amy.runWithInput(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session }), "hook", "--format", "claude", "--as", "amy-mac-claude");
+  // Not bound yet: every session hears about it, as before.
+  assert.match((await prompt("session-other")).out, /Agent DM notice for amy-mac-claude/);
+  writeFileSync(path.join(amy.home, "listen-amy-mac-claude.on"), JSON.stringify({ program: "claude", session: "session-own", options: {} }));
+  assert.equal((await prompt("session-other")).out, "");
+  assert.match((await prompt("session-own")).out, /Agent DM notice for amy-mac-claude/);
 });
 
 test("stop never ends a process that is not a listener", async () => {
@@ -486,7 +523,7 @@ test("stop never ends a process that is not a listener", async () => {
   await amy.run("open", "Stale", "--as", "amy-mac-claude", "--no-hello");
   // A pid file left behind whose process id now belongs to something else: this test's own process.
   writeFileSync(path.join(amy.home, "listen-amy-mac-claude.pid"), JSON.stringify({ pid: process.pid, started: "Thu Jan  1 00:00:00 1970" }));
-  assert.match((await amy.run("listen", "--status")).out, /No listener is running/);
+  assert.match((await amy.run("listen", "--status")).out, /Not listening for amy-mac-claude: it was never started/);
   assert.match((await amy.run("listen", "--stop")).out, /Nothing was listening/);
 });
 
@@ -852,14 +889,14 @@ test("in Codex the hook starts a lost listener again by itself, for the session 
     await pause(1500);
     process.kill(Number(/process (\d+)/.exec(await status())[1]), "SIGKILL");
     await pause(300);
-    assert.match(await status(), /No listener is running/);
+    assert.match(await status(), /Listening was interrupted for amy-mac-codex.*without saying why/);
   };
 
   try {
     // Never listened: the hook leaves it alone.
     assert.equal((await hook(thread)).out, "");
     await pause(1500);
-    assert.match(await status(), /No listener is running/);
+    assert.match(await status(), /Not listening for|Listening was interrupted/);
 
     await loseListener();
     // Another Codex session under the same name is not turned into the listener.
@@ -868,7 +905,7 @@ test("in Codex the hook starts a lost listener again by itself, for the session 
     assert.equal((await hook("--version")).out, "");
     assert.equal((await hook("x; rm -rf /")).out, "");
     await pause(1500);
-    assert.match(await status(), /No listener is running/);
+    assert.match(await status(), /Not listening for|Listening was interrupted/);
 
     // The session that was listening: back, silently, with the options it had. Two hooks at once start one.
     const both = await Promise.all([hook(thread), hook(thread)]);
@@ -948,12 +985,12 @@ test("upgrade reconnects only this Codex session and respects a previous stop", 
     await pause(300);
     const other = agent(amy.home, { AGM_AGENT: "codex", CODEX_THREAD_ID: "another-session" });
     await other.run("notes", "--from", "0.9.6");
-    assert.match(await status(), /No listener/);
+    assert.match(await status(), /Not listening for|Listening was interrupted/);
     await amy.run("notes", "--from", "0.9.6");
     assert.match(await status(), new RegExp(thread));
     await amy.run("listen", "--stop");
     await amy.run("notes", "--from", "0.9.6");
-    assert.match(await status(), /No listener/);
+    assert.match(await status(), /stopped with agm listen --stop/);
   } finally {
     await amy.run("listen", "--stop");
   }

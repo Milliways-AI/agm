@@ -36,9 +36,16 @@ function readSettings(file) {
   }
 }
 
+// Claude Code also reads hooks from the project it runs in, so a wake hook may be set up there instead.
+const claudeSettingsFiles = () => [settingsFile("claude"), path.join(process.cwd(), ".claude", "settings.json"), path.join(process.cwd(), ".claude", "settings.local.json")];
+
 export function hasClaudeWake(name) {
+  return claudeSettingsFiles().some(file => hasWakeIn(file, name));
+}
+
+function hasWakeIn(file, name) {
   try {
-    return (readSettings(settingsFile("claude")).hooks?.Stop || []).some(group =>
+    return (readSettings(file).hooks?.Stop || []).some(group =>
       (group.hooks || []).some(hook => hook.asyncRewake === true && typeof hook.command === "string"
         && hook.command.includes(MARK) && (hook.command.endsWith(` --as ${name} rewake`) || hook.command.endsWith(" --format claude rewake"))));
   } catch {
@@ -126,6 +133,10 @@ export async function run(state, as, { format, restart, rewake } = {}) {
   }
   // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
   if (!kind || (kind === "stop" && event.stop_hook_active)) return;
+  // Hooks installed for the whole computer account run in every session of that program, including other
+  // agents' sessions. Once this name is bound to a session, only that session hears about its rooms.
+  const bound = name ? wanted(name) : null;
+  if (bound?.session && event.session_id && bound.session !== event.session_id) return;
 
   const waiting = [];
   await Promise.all(
