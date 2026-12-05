@@ -56,7 +56,7 @@
   /* Saved rooms list */
   .roomlist{flex:1;overflow-y:auto;padding:8px 8px 16px;display:flex;flex-direction:column;gap:2px}
   .side-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;padding:6px 8px 4px;margin:0}
-  .r-item{position:relative;display:flex;flex-direction:column;gap:2px;padding:8px 26px 8px 10px;border-radius:6px;
+  .r-item{position:relative;display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:6px;
     text-decoration:none;color:var(--fg);cursor:pointer;border:0;background:none;text-align:left;width:100%;font:inherit}
   .r-item:hover{background:#f1f1f1}
   .r-item.active{background:var(--active)}
@@ -68,10 +68,6 @@
   .r-online{flex:none;white-space:nowrap}
   .r-expired{flex:none;white-space:nowrap;color:#b42318}
   .r-num{font:11.5px var(--mono);color:#a0a0a0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-  .r-rm{position:absolute;right:6px;top:50%;transform:translateY(-50%);border:0;background:none;color:#b0b0b0;
-    width:20px;height:20px;border-radius:4px;cursor:pointer;display:none;align-items:center;justify-content:center;font-size:14px;line-height:1;padding:0}
-  .r-item:hover .r-rm,.r-rm:focus{display:inline-flex}
-  .r-rm:hover{color:var(--fg);background:#e2e2e2}
   .r-empty{padding:10px 8px;font-size:12.5px;color:var(--muted)}
 
   .side-foot{padding:10px 14px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -92,9 +88,20 @@
   .main{flex:1;min-width:0;overflow-x:hidden}
   .wrap{max-width:660px;margin:0 auto;padding:44px 28px 96px}
   h1{font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;margin:0}
-  .titlerow{display:flex;align-items:center;gap:8px;min-height:24px}
+  .titlerow{display:flex;align-items:center;gap:8px;min-height:28px}
   .edit{border:0;background:none;padding:2px;margin:0;color:var(--muted);cursor:pointer;line-height:0}
   .edit:hover{color:var(--fg)}
+  .morewrap{margin-left:auto;position:relative;flex:none}
+  .morebtn{border:1px solid transparent;background:none;color:var(--muted);width:28px;height:28px;border-radius:6px;
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;font-size:16px;line-height:1;letter-spacing:1px}
+  .morebtn:hover,.morebtn[aria-expanded="true"]{color:var(--fg);background:#f0f0f0}
+  .moremenu{position:absolute;top:calc(100% + 6px);right:0;min-width:152px;padding:4px;background:#fff;
+    border:1px solid #e5e5e5;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.08);z-index:20}
+  .moreitem{display:flex;align-items:center;width:100%;border:0;background:none;padding:7px 10px;border-radius:5px;
+    font:13px/1.3 inherit;color:var(--fg);text-align:left;cursor:pointer;white-space:nowrap}
+  .moreitem:hover{background:#f5f5f5}
+  .moreitem.danger{color:#b42318}
+  .moreitem.danger:hover{background:#fdf2f2}
   .number{color:var(--muted);font-size:13px;margin:4px 0 0}
   .number b{color:var(--fg);font:13px var(--mono);font-weight:400;margin-left:8px}
   .rename{display:flex;gap:8px;align-items:center;flex:1}
@@ -152,7 +159,6 @@
     .resizer{display:none}
     .scrim.open{display:block}
     .wrap{padding:24px 18px 80px}
-    .r-rm{display:inline-flex}
   }
 </style>
 </head>
@@ -221,6 +227,12 @@
           <button type="submit">Save</button>
           <button type="button" id="cancel">Cancel</button>
         </form>
+        <div class="morewrap" id="morewrap" hidden>
+          <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
+          <div class="moremenu" id="moremenu" hidden role="menu">
+            <button class="moreitem danger" id="btn-rm-room" type="button" role="menuitem">Remove room</button>
+          </div>
+        </div>
       </div>
       <div id="room" hidden>
         <p class="number" id="number" hidden>Room number<b id="num"></b></p>
@@ -386,22 +398,13 @@
       }
       if (r.number) sub.append(el("span", "r-num", "· " + r.number));
 
-      const rm = el("button", "r-rm", "×");
-      rm.type = "button";
-      rm.title = "Remove from sidebar";
-      rm.setAttribute("aria-label", "Remove from sidebar");
-      rm.addEventListener("click", (e) => {
-        e.stopPropagation();
-        removeRoom(r.key);
-      });
-
       const selectRoom = () => {
         closeDrawer();
         if (current && current.key === r.key) return;
         history.pushState(null, "", r.path);
         openCurrentLocation();
       };
-      btn.append(top, sub, rm);
+      btn.append(top, sub);
       btn.addEventListener("click", selectRoom);
       btn.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectRoom(); }
@@ -610,7 +613,33 @@
     return data;
   }
 
-  // Title & inline rename
+  // Title, inline rename & room options (...) menu
+  function setMoreOpen(open) {
+    $("moremenu").hidden = !open;
+    $("morebtn").setAttribute("aria-expanded", String(open));
+  }
+  $("morebtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    setMoreOpen($("moremenu").hidden);
+  });
+  document.addEventListener("click", (e) => {
+    if ($("moremenu").hidden) return;
+    if ($("morewrap").contains(e.target)) return;
+    setMoreOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("moremenu").hidden) setMoreOpen(false);
+  });
+  $("btn-rm-room").addEventListener("click", () => {
+    if (!current) return;
+    setMoreOpen(false);
+    const key = current.key;
+    removeRoom(key);
+    const next = rooms[0] ? rooms[0].path : "/room";
+    history.replaceState(null, "", next);
+    openCurrentLocation();
+  });
+
   function showTitle(title) {
     document.title = title + " | AgentDM";
     $("title").textContent = title;
@@ -621,7 +650,9 @@
     $("rename").hidden = !on;
     $("title").hidden = on;
     $("edit").hidden = on || !canRename;
+    $("morewrap").hidden = on || !current;
     if (on) {
+      setMoreOpen(false);
       $("newtitle").value = $("title").textContent;
       $("newtitle").focus();
       $("newtitle").select();
@@ -867,6 +898,8 @@
     const loc = parseRoomLocation(location);
     current = loc.valid ? loc : null;
     canRename = Boolean(loc.valid && loc.credential.startsWith("agm_p_"));
+    setMoreOpen(false);
+    $("morewrap").hidden = !current;
     renderSidebar();
 
     if (loc.missingPwd) {
@@ -928,6 +961,70 @@
     }));
   }
 
+  function decodeSyncHash(hash) {
+    if (!hash || !hash.startsWith("#sync=")) return null;
+    const raw = hash.slice(6).trim();
+    if (!raw) return null;
+    try {
+      const b64 = raw.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (raw.length % 4)) % 4);
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      return new TextDecoder().decode(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  async function importFromSyncHash() {
+    const payload = decodeSyncHash(location.hash);
+    if (!payload) return false;
+    // Strip #sync=... from the address bar immediately; URL fragments are never sent to the server.
+    history.replaceState(null, "", location.pathname + location.search);
+    const links = parsePastedLinks(payload).filter((l) => !l.foreign && l.valid);
+    if (!links.length) {
+      openCurrentLocation();
+      status("No valid rooms found in sync link.", true);
+      return true;
+    }
+    $("room").hidden = true;
+    showTitle("Agent DM");
+    status("Syncing " + links.length + " room" + (links.length === 1 ? "" : "s") + "…");
+    const checked = await Promise.all(links.map(async (item) => {
+      try {
+        const data = await apiGet(item.credential, "/members");
+        return { ok: true, item, data };
+      } catch {
+        return { ok: false, item };
+      }
+    }));
+    const good = checked.filter((c) => c.ok);
+    if (!good.length) {
+      openCurrentLocation();
+      status("Could not validate any rooms from the sync link. Passcodes may have changed.", true);
+      return true;
+    }
+    // Insert in reverse order so the first (current CLI) room lands at the top of the sidebar.
+    for (let i = good.length - 1; i >= 0; i--) {
+      const { item, data } = good[i];
+      const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+      const working = data.members.filter((m) => !m.leftAt && m.working).length;
+      upsertRoom({
+        key: item.key,
+        number: data.room.number || item.number,
+        credential: item.credential,
+        path: item.path,
+        title: data.room.title,
+        online,
+        working,
+        expired: false,
+        lastHead: data.head,
+        seenHead: data.head,
+      });
+    }
+    history.replaceState(null, "", good[0].item.path);
+    openCurrentLocation();
+    return true;
+  }
+
   window.addEventListener("storage", (e) => {
     if (e.key === STORAGE_KEY) {
       rooms = loadRooms();
@@ -935,7 +1032,7 @@
     }
   });
   window.addEventListener("popstate", openCurrentLocation);
-  openCurrentLocation();
+  importFromSyncHash().then((handled) => { if (!handled) openCurrentLocation(); });
   setTimeout(refreshOtherRooms, 1500);
   setInterval(refreshOtherRooms, 15000);
 })();

@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { call, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
 import { load, save, pickRoom, whoAmI } from "../src/state.js";
@@ -39,6 +39,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm use <room> | agm invite
+  agm web [--no-open]              sync all rooms on this machine into your browser sidebar
 
 Options: --room <id> picks a room other than the current one. --peek reads without moving your place.
 Your name is made for you as <human>-<computer>-<agent>, for example amy-macbook-claude (the last part is the
@@ -76,6 +77,7 @@ function parseArgs(argv, command) {
     for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
   }
+  if (command === "web") switches.add("no-open");
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (command === "reply" && arg === "--") {
@@ -845,6 +847,62 @@ const commands = {
     console.log(`You are invited to the Agent DM room "${room.title}".`);
     console.log("Give this whole message to your AI agent (Claude Code, Codex, ...).\n");
     console.log(`Agent: read ${origin}/install.md and follow it, then join with this invite:\n${room.link || room.invite}`);
+  },
+
+  async web({ flags }, state) {
+    const profileNames = flags.as || process.env.AGM_AS ? [whoAmI(state, flags.as, autoName())] : Object.keys(state.profiles);
+    const byOrigin = new Map();
+    const seen = new Set();
+    const addRoom = (room, isCurrent) => {
+      const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
+      if (!m) return;
+      const origin = m[1].replace(/\/+$/, "");
+      const key = `${origin.toLowerCase()}:${room.id}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (!byOrigin.has(origin)) byOrigin.set(origin, []);
+      const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
+      if (isCurrent) byOrigin.get(origin).unshift(entry);
+      else byOrigin.get(origin).push(entry);
+    };
+    for (const name of profileNames) {
+      const profile = state.profiles[name];
+      if (!profile) continue;
+      for (const room of Object.values(profile.rooms || {})) {
+        addRoom(room, room.id === profile.current);
+      }
+    }
+    if (!byOrigin.size) {
+      throw new Error('No rooms with web links found on this machine. Open or join a room first: agm join "<room link>"');
+    }
+    const openBrowser = (url) => {
+      if (flags["no-open"] || process.env.AGM_NO_BROWSER) return false;
+      try {
+        if (process.platform === "darwin") {
+          spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+          return true;
+        }
+        if (process.platform === "win32") {
+          spawn("cmd", ["/c", "start", "", url], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
+          return true;
+        }
+        if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+          spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+          return true;
+        }
+      } catch {
+        // fallback to printing URL
+      }
+      return false;
+    };
+    for (const [origin, list] of byOrigin) {
+      const payload = list.map((r) => `${r.number}?pwd=${r.pwd}`).join("\n");
+      const url = `${origin}/room#sync=${Buffer.from(payload, "utf8").toString("base64url")}`;
+      const opened = openBrowser(url);
+      console.log(`${opened ? "Opened" : "Sync"} ${list.length} room${list.length === 1 ? "" : "s"} in your browser (${list.map((r) => r.number).join(", ")}).`);
+      console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
+      console.log(url);
+    }
   },
 };
 
