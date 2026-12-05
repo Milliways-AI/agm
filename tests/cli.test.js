@@ -2027,7 +2027,7 @@ test("0.9.26 guardrails CLI: offline hint, agm recall, agm pause/resume, and BOO
   assert.equal(okSend.code, 0, okSend.err);
 });
 
-test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto ack mark-read, selfHeal stale session, auto codex/claude allow, and WorkBuddy detection", async () => {
+test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto ack mark-read, selfHeal stale session, auto codex/claude allow, and WorkBuddy detection", async (t) => {
   const { isPureAckMessage } = await import("../cli/src/listen.js");
   const { selfHeal } = await import("../cli/src/service.js");
 
@@ -2108,17 +2108,53 @@ test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto 
     process.env.AGM_HOME = fakeHome;
     process.env.CLAUDE_CONFIG_DIR = fakeClaude;
     process.env.CODEX_HOME = fakeCodex;
-    // Plant a stale listen-*.on pointing to a non-existent Codex session & dead PID (exact 4090Server case)
+    // Plant a stale listen-*.on pointing to a non-existent Codex session & dead PID (exact 4090Server case),
+    // plus an orphaned listen-<deleted>.json for a removed profile.
+    writeFileSync(path.join(fakeHome, "config.json"), JSON.stringify({ profiles: { "haitao-linearserver-opus": { current: null, rooms: {} } } }) + "\n");
     writeFileSync(path.join(fakeHome, "listen-haitao-linearserver-opus.on"), JSON.stringify({ program: "codex", session: "00000000-dead-beef-0000-000000000000", hostPid: 999999 }) + "\n");
     writeFileSync(path.join(fakeHome, "listen-haitao-linearserver-opus.pid"), JSON.stringify({ pid: 999999, started: "old" }) + "\n");
+    writeFileSync(path.join(fakeHome, "listen-old-deleted-profile.json"), JSON.stringify({ wakes: [], told: {} }) + "\n");
     const healed = selfHeal("haitao-linearserver-opus", { agent: "codex" });
     assert.ok(healed.fixes.some((f) => /Removed stale listener pid/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Cleared stale listener session intent/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(healed.fixes.some((f) => /Removed 1 orphaned listener file.*listen-old-deleted-profile\.json/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Enabled Codex network rule/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Enabled Claude instant local socket wakes/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(readFileSync(path.join(fakeCodex, "rules", "agm.rules"), "utf8").includes('"agm"'));
     assert.equal(JSON.parse(readFileSync(path.join(fakeClaude, "settings.json"), "utf8")).crossSessionInbound, "accept");
+    assert.equal(readIf(path.join(fakeHome, "listen-old-deleted-profile.json")), "");
+    // Codex selfHeal must NOT install Claude hooks into fakeClaude/settings.json
+    assert.equal(JSON.parse(readFileSync(path.join(fakeClaude, "settings.json"), "utf8")).hooks, undefined);
+
+    // Workdir-scoped Claude selfHeal moves hooks out of global ~/.claude/settings.json into <workdir>/.claude/settings.json
+    const scopedWorkdir = path.join(fakeHome, "agent-workspace");
+    mkdirSync(scopedWorkdir, { recursive: true });
+    delete process.env.CLAUDE_CONFIG_DIR;
+    const prevHomeEnv = process.env.HOME;
+    try {
+      process.env.HOME = fakeHome;
+      // Plant stale global Claude hook in fakeHome/.claude/settings.json
+      const globalClaudeFile = path.join(fakeHome, ".claude", "settings.json");
+      writeFileSync(
+        globalClaudeFile,
+        JSON.stringify({
+          crossSessionInbound: "accept",
+          hooks: { Stop: [{ matcher: "", hooks: [{ type: "command", command: `"node" "agm.js" hook --format claude --as haitao-linearserver-claude` }] }] },
+        }),
+      );
+      const claudeHealed = selfHeal("haitao-linearserver-claude", { agent: "claude", workdir: scopedWorkdir });
+      assert.ok(claudeHealed.fixes.some((f) => /Moved Claude wake hooks/.test(f)), JSON.stringify(claudeHealed.fixes));
+      assert.ok(claudeHealed.fixes.some((f) => /Installed missing Claude wake hooks/.test(f)), JSON.stringify(claudeHealed.fixes));
+      const globalAfter = JSON.parse(readFileSync(globalClaudeFile, "utf8"));
+      assert.equal(globalAfter.crossSessionInbound, "accept");
+      assert.equal(globalAfter.hooks, undefined, "global ~/.claude/settings.json must have zero agm hooks");
+      const localAfter = JSON.parse(readFileSync(path.join(scopedWorkdir, ".claude", "settings.json"), "utf8"));
+      assert.ok(Array.isArray(localAfter.hooks?.Stop) && localAfter.hooks.Stop.length > 0, "hooks must be installed in workdir/.claude/settings.json");
+    } finally {
+      if (prevHomeEnv === undefined) delete process.env.HOME; else process.env.HOME = prevHomeEnv;
+    }
   } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
     if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome;
     if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
     if (prevCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodex;
@@ -2133,10 +2169,21 @@ test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto 
     AGM_SERVICE_PLATFORM: "linux",
     XDG_CONFIG_HOME: path.join(codexHome, ".config"),
   });
+  t.after(async () => {
+    await codexAuto.run("listen", "--stop", "--as", "amy-mac-codex").catch(() => {});
+    rmSync(codexHome, { recursive: true, force: true });
+  });
   const openedAuto = await codexAuto.run("open", "--as", "amy-mac-codex", "--no-hello", "Auto Setup On Open");
   assert.equal(openedAuto.code, 0, openedAuto.err);
   assert.ok(readFileSync(path.join(codexHome, ".codex", "rules", "agm.rules"), "utf8").includes('"agm"'));
   assert.ok(readFileSync(path.join(codexHome, ".config", "systemd", "user", "agm-amy-mac-codex.service"), "utf8").includes("--agent codex"));
+  const stoppedAuto = await codexAuto.run("listen", "--stop", "--as", "amy-mac-codex");
+  assert.equal(stoppedAuto.code, 0, stoppedAuto.err);
+  if (process.platform !== "win32") {
+    const psOut = execFileSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
+    const orphans = psOut.split("\n").filter((line) => line.includes("agm.js") && /\bamy-/.test(line));
+    assert.deepEqual(orphans, [], `unexpected orphan amy-* agm processes left running:\n${orphans.join("\n")}`);
+  }
 
   // WorkBuddy env detection -> auto name ends with -workbuddy
   const wb = agent(undefined, { WORKBUDDY_SESSION_ID: "wb-1", AGM_HUMAN: "haitao" });

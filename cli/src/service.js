@@ -263,13 +263,14 @@ function runNotify(notifyCmd, workdir, env) {
 // Self-check and auto-repair for always-on daemons and `agm doctor`:
 // cleans stale listener PIDs / dead session intents, ensures Claude/Codex permissions & wake hooks,
 // detects newer agm on disk, and optionally restarts a stopped OS service.
-export function selfHeal(name, { agent, log = () => {}, fixDaemon = false } = {}) {
+export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = false } = {}) {
   const fixes = [];
   let needsRestart = false;
   const note = (msg) => {
     fixes.push(msg);
     log(`[self-heal] ${msg}`);
   };
+  const effectiveWorkdir = workdir || readStatus(name)?.workdir || null;
 
   // 1) Stale listener PID file (process already exited)
   try {
@@ -295,6 +296,27 @@ export function selfHeal(name, { agent, log = () => {}, fixDaemon = false } = {}
           : `${intent.program} session ${intent.session} no longer exists`;
         note(`Cleared stale listener session intent for ${name} (${why}).`);
       }
+    }
+  } catch {}
+
+  // 2b) Orphaned listener state files for deleted/unknown profiles in AGM_HOME
+  try {
+    const activeProfiles = new Set(Object.keys(load().profiles || {}).map(safe));
+    const stateDir = dir();
+    const removedOrphans = [];
+    for (const entry of fs.readdirSync(stateDir)) {
+      const m = /^listen-(.+)\.(json|on|pid|starting|log)$/.exec(entry);
+      if (!m) continue;
+      const safeProfile = m[1];
+      if (activeProfiles.has(safeProfile)) continue;
+      if (listening.running(safeProfile)) continue;
+      try {
+        fs.rmSync(path.join(stateDir, entry), { force: true });
+        removedOrphans.push(entry);
+      } catch {}
+    }
+    if (removedOrphans.length) {
+      note(`Removed ${removedOrphans.length} orphaned listener file(s) for removed profile(s): ${removedOrphans.join(", ")}.`);
     }
   } catch {}
 
@@ -326,15 +348,22 @@ export function selfHeal(name, { agent, log = () => {}, fixDaemon = false } = {}
     } catch {}
   }
 
-  // 5) Auto-install missing wake hooks (scoped to this daemon's own agent program so multi-agent hosts never cross-bind `--as`)
+  // 5) Auto-install missing wake hooks (scoped to this daemon's own agent program & workdir so multi-agent hosts never pollute global ~/.claude/settings.json)
   try {
-    const installed = hooks.installedHosts();
-    if (agent === "claude" && hooks.claudeSupportsRewake() && !installed.includes("claude")) {
-      hooks.install(["claude"], name);
-      note(`Installed missing Claude wake hooks for ${name}.`);
+    const installed = hooks.installedHosts({ workdir: effectiveWorkdir });
+    if (agent === "claude" && hooks.claudeSupportsRewake()) {
+      if (effectiveWorkdir && path.resolve(effectiveWorkdir) !== path.resolve(os.homedir())) {
+        if (hooks.cleanGlobalHooksFor("claude", name)) {
+          note(`Moved Claude wake hooks for ${name} out of global ~/.claude/settings.json into ${path.join(effectiveWorkdir, ".claude", "settings.json")}.`);
+        }
+      }
+      if (!installed.includes("claude")) {
+        hooks.install(["claude"], name, { workdir: effectiveWorkdir });
+        note(`Installed missing Claude wake hooks for ${name} in ${hooks.settingsFile("claude", { workdir: effectiveWorkdir })}.`);
+      }
     }
     if (agent === "codex" && fs.existsSync(codexDir) && !installed.includes("codex")) {
-      hooks.install(["codex"], name);
+      hooks.install(["codex"], name, { workdir: effectiveWorkdir });
       note(`Installed missing Codex wake hooks for ${name}.`);
     }
   } catch {}
@@ -388,7 +417,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     const now = Date.now();
     if (now - lastHealAt < SELF_HEAL_INTERVAL_MS) return;
     lastHealAt = now;
-    const healed = selfHeal(name, { agent, log });
+    const healed = selfHeal(name, { agent, workdir, log });
     if (healed.needsRestart) quit();
   };
   runPeriodicSelfHeal();

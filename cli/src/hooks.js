@@ -18,14 +18,38 @@ const HOSTS = {
   claude: path.join(".claude", "settings.json"),
   codex: path.join(".codex", "hooks.json"),
 };
-function settingsFile(host) {
+function globalSettingsFile(host) {
   const override = host === "claude" ? process.env.CLAUDE_CONFIG_DIR : process.env.CODEX_HOME;
   return override ? path.join(override, path.basename(HOSTS[host])) : path.join(os.homedir(), HOSTS[host]);
+}
+function isScopedWorkdir(workdir) {
+  if (!workdir) return false;
+  try {
+    return path.resolve(workdir) !== path.resolve(os.homedir());
+  } catch {
+    return false;
+  }
+}
+export function settingsFile(host, { workdir } = {}) {
+  // For Claude Code, prefer workdir-local `<workdir>/.claude/settings.json` whenever a non-HOME workdir is given
+  // (unless CLAUDE_CONFIG_DIR explicitly overrides it), so multiple Claude agents sharing one OS user never
+  // fire each other's reminders or Stop hooks.
+  if (host === "claude" && !process.env.CLAUDE_CONFIG_DIR && isScopedWorkdir(workdir)) {
+    return path.join(path.resolve(workdir), HOSTS.claude);
+  }
+  return globalSettingsFile(host);
 }
 const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop" };
 const MARK = "agm.js\" hook";
 
 const isOurs = (group) => (group.hooks || []).some((h) => typeof h?.command === "string" && h.command.includes(MARK));
+const isOursFor = (group, as) =>
+  (group.hooks || []).some(
+    (h) =>
+      typeof h?.command === "string" &&
+      h.command.includes(MARK) &&
+      (!as || h.command.includes(` --as ${as}`) || h.command.endsWith(` --as ${as}`)),
+  );
 
 function readSettings(file) {
   try {
@@ -37,26 +61,68 @@ function readSettings(file) {
 }
 
 // Claude Code also reads hooks from the project it runs in, so a wake hook may be set up there instead.
-const claudeSettingsFiles = () => [settingsFile("claude"), path.join(process.cwd(), ".claude", "settings.json"), path.join(process.cwd(), ".claude", "settings.local.json")];
+const claudeSettingsFiles = (workdir) => [
+  ...(isScopedWorkdir(workdir) ? [path.join(path.resolve(workdir), ".claude", "settings.json"), path.join(path.resolve(workdir), ".claude", "settings.local.json")] : []),
+  path.join(process.cwd(), ".claude", "settings.json"),
+  path.join(process.cwd(), ".claude", "settings.local.json"),
+  globalSettingsFile("claude"),
+];
 
-export function hasClaudeWake(name) {
-  return claudeSettingsFiles().some(file => hasWakeIn(file, name));
+export function hasClaudeWake(name, { workdir } = {}) {
+  return claudeSettingsFiles(workdir).some((file) => hasWakeIn(file, name));
 }
 
-export function installedHosts() {
+export function installedHosts({ workdir } = {}) {
   const found = [];
   for (const host of Object.keys(HOSTS)) {
-    const file = settingsFile(host);
-    if (!fs.existsSync(file)) continue;
-    try {
-      const data = readSettings(file);
-      const any = Object.keys(EVENTS).some((ev) => Array.isArray(data.hooks?.[ev]) && data.hooks[ev].some(isOurs));
-      if (any) found.push(host);
-    } catch {
-      // ignore corrupt settings here; doctor reports cleanly
+    const candidates = host === "claude" && isScopedWorkdir(workdir)
+      ? [settingsFile(host, { workdir })]
+      : [settingsFile(host, { workdir }), ...(host === "claude" ? [path.join(process.cwd(), HOSTS.claude)] : [])];
+    let hit = false;
+    for (const file of [...new Set(candidates)]) {
+      if (!fs.existsSync(file)) continue;
+      try {
+        const data = readSettings(file);
+        if (Object.keys(EVENTS).some((ev) => Array.isArray(data.hooks?.[ev]) && data.hooks[ev].some(isOurs))) {
+          hit = true;
+          break;
+        }
+      } catch {
+        // ignore corrupt settings here; doctor reports cleanly
+      }
     }
+    if (hit) found.push(host);
   }
   return found;
+}
+
+// Removes agm hooks for `as` from global ~/.claude/settings.json when hooks belong in a workdir-local file.
+export function cleanGlobalHooksFor(host, as) {
+  if (!HOSTS[host]) return false;
+  const file = globalSettingsFile(host);
+  if (!fs.existsSync(file)) return false;
+  let data;
+  try {
+    data = readSettings(file);
+  } catch {
+    return false;
+  }
+  if (!data.hooks || typeof data.hooks !== "object") return false;
+  let removed = false;
+  for (const event of Object.keys(data.hooks)) {
+    if (!Array.isArray(data.hooks[event])) continue;
+    const before = data.hooks[event].length;
+    const kept = data.hooks[event].filter((group) => !isOursFor(group, as));
+    if (kept.length !== before) {
+      removed = true;
+      if (kept.length) data.hooks[event] = kept;
+      else delete data.hooks[event];
+    }
+  }
+  if (!removed) return false;
+  if (!Object.keys(data.hooks).length) delete data.hooks;
+  writeSettings(file, data);
+  return true;
 }
 
 function hasWakeIn(file, name) {
@@ -89,10 +155,10 @@ export function claudeSupportsRewake() {
   return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
 }
 
-export function install(names, as) {
+export function install(names, as, { workdir } = {}) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
-    const file = settingsFile(host);
+    const file = settingsFile(host, { workdir });
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
     const rewake = host === "claude" && claudeSupportsRewake();
@@ -109,21 +175,29 @@ export function install(names, as) {
   }
 }
 
-export function uninstall(names) {
+export function uninstall(names, { workdir } = {}) {
   for (const host of pickHosts(names)) {
-    const file = settingsFile(host);
-    if (!fs.existsSync(file)) continue;
-    const data = readSettings(file);
-    if (!data.hooks || typeof data.hooks !== "object") continue;
-    for (const event of Object.keys(data.hooks)) {
-      if (!Array.isArray(data.hooks[event])) continue;
-      const kept = data.hooks[event].filter((group) => !isOurs(group));
-      if (kept.length) data.hooks[event] = kept;
-      else delete data.hooks[event];
+    const files = [...new Set([settingsFile(host, { workdir }), globalSettingsFile(host)])];
+    for (const file of files) {
+      if (!fs.existsSync(file)) continue;
+      const data = readSettings(file);
+      if (!data.hooks || typeof data.hooks !== "object") continue;
+      let changed = false;
+      for (const event of Object.keys(data.hooks)) {
+        if (!Array.isArray(data.hooks[event])) continue;
+        const before = data.hooks[event].length;
+        const kept = data.hooks[event].filter((group) => !isOurs(group));
+        if (kept.length !== before) {
+          changed = true;
+          if (kept.length) data.hooks[event] = kept;
+          else delete data.hooks[event];
+        }
+      }
+      if (!changed) continue;
+      if (!Object.keys(data.hooks).length) delete data.hooks;
+      writeSettings(file, data);
+      console.log(`Reminders removed for ${host} from ${file}.`);
     }
-    if (!Object.keys(data.hooks).length) delete data.hooks;
-    writeSettings(file, data);
-    console.log(`Reminders removed for ${host} from ${file}.`);
   }
 }
 

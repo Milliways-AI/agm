@@ -659,6 +659,7 @@ function isSyntheticTestHome() {
 function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () => {}, info = () => {}, action = () => {}, fromEntry = false } = {}) {
   const detected = agentProgram();
   const host = flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : detected);
+  const workdir = path.resolve(flags.workdir || process.cwd());
   const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
   const codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   const hasClaude = host === "claude" || fs.existsSync(claudeDir);
@@ -678,10 +679,10 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
         ok("Claude instant local socket wakes already enabled");
       }
       if (host === "claude" && hooks.claudeSupportsRewake()) {
-        if (!hooks.installedHosts().includes("claude")) {
+        if (!hooks.installedHosts({ workdir }).includes("claude")) {
           try {
-            hooks.install(["claude"], name);
-            ok("Installed Claude zero-gap wake hooks");
+            hooks.install(["claude"], name, { workdir });
+            ok(`Installed Claude zero-gap wake hooks (${hooks.settingsFile("claude", { workdir })})`);
           } catch (err) {
             warn(`Could not install Claude hooks: ${err.message}`);
           }
@@ -704,9 +705,9 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
       } else {
         ok("Codex network rule for agm already enabled");
       }
-      if (host === "codex" && fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
+      if (host === "codex" && fs.existsSync(codexDir) && !hooks.installedHosts({ workdir }).includes("codex")) {
         try {
-          hooks.install(["codex"], name);
+          hooks.install(["codex"], name, { workdir });
           ok("Installed Codex wake hooks");
         } catch (err) {
           warn(`Could not install Codex hooks: ${err.message}`);
@@ -1535,9 +1536,10 @@ const commands = {
 
   async hooks({ flags, words }, state) {
     const [action, ...names] = words;
+    const workdir = path.resolve(flags.workdir || process.cwd());
     // The reminder is tied to the agent that installs it, so it never reports another agent's rooms.
-    if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state) : undefined));
-    else if (action === "uninstall") hooks.uninstall(names);
+    if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state) : undefined), { workdir });
+    else if (action === "uninstall") hooks.uninstall(names, { workdir });
     else throw new Error("Usage: agm hooks install [claude|codex]   or   agm hooks uninstall [claude|codex]");
   },
 
@@ -1687,12 +1689,17 @@ const commands = {
       : Object.keys(state.profiles || {});
 
     // Auto-repair stale listeners, dead session intents, missing hooks/permissions, or stopped services before checking.
+    let activeWorkdir = process.cwd();
     if (!flags["no-fix"] && names.length) {
       for (const name of names) {
         const daemonStatus = service.readStatus(name);
-        const healed = service.selfHeal(name, { agent: daemonStatus?.agent || host, fixDaemon: true });
+        const wd = daemonStatus?.workdir || process.cwd();
+        activeWorkdir = wd;
+        const healed = service.selfHeal(name, { agent: daemonStatus?.agent || host, workdir: wd, fixDaemon: true });
         for (const msg of healed.fixes) fix(`${name}: ${msg}`);
       }
+    } else if (names.length) {
+      activeWorkdir = service.readStatus(names[0])?.workdir || process.cwd();
     }
 
     const own = update.own();
@@ -1705,7 +1712,7 @@ const commands = {
       fail(`Server ${api} unreachable: ${err.message}`);
     }
 
-    const installedHooks = hooks.installedHosts();
+    const installedHooks = hooks.installedHosts({ workdir: activeWorkdir });
     const wsMode = typeof WebSocket === "function" && !process.env.AGM_NO_WS ? "WebSocket push (with HTTP fallback)" : "HTTP long-poll";
     ok(`Host environment: ${host}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
     if (host === "codex" && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
