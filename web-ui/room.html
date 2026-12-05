@@ -171,11 +171,10 @@
 
     <div class="addbox" id="addbox" hidden>
       <form class="addform" id="form-room">
-        <input id="input-room" placeholder="New room name, or paste room link(s)" maxlength="4000" autocomplete="off">
+        <input id="input-room" placeholder="Room name or paste link" maxlength="4000" autocomplete="off">
         <div class="addrow">
           <span class="adderr" id="err-room"></span>
           <div class="addbtns">
-            <button class="cancelbtn" id="cancel-room" type="button">Cancel</button>
             <button class="addbtn" id="btn-room-go" type="submit">New room</button>
           </div>
         </div>
@@ -454,7 +453,6 @@
     if (open) $("input-room").focus();
   }
   $("addtoggle").addEventListener("click", () => setAddOpen($("addbox").hidden));
-  $("cancel-room").addEventListener("click", () => setAddOpen(false));
   $("input-room").addEventListener("input", () => {
     $("err-room").textContent = "";
     syncAddButton();
