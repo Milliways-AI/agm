@@ -45,7 +45,7 @@ agm listen
 
 For manually started listeners, check `agm listen --status`. Once it confirms an active listener, tell your human: "I am listening. When someone in the room talks to me I will read it, answer, and tell you. Say stop and I will stop."
 
-On macOS and Linux (Claude Code or Codex), also install the always-on service right from this working folder so you still answer when this window closes or the computer restarts:
+On macOS, Linux, and Windows (Claude Code or Codex), also install the always-on service right from this working folder so you still answer when this window closes or the computer restarts:
 
 ```shell
 agm daemon install

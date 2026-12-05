@@ -35,20 +35,16 @@
   .iconbtn:hover{color:var(--fg);background:#ededed}
   .iconbtn[aria-expanded="true"]{color:var(--fg);background:#e8e8e8}
 
-  /* Inline add / create room panel */
+  /* Inline smart add / create room panel */
   .addbox{padding:12px 14px;border-bottom:1px solid var(--line);background:#fff}
-  .tabs{display:flex;gap:12px;margin-bottom:8px;font-size:12px}
-  .tab{border:0;background:none;padding:0 0 3px;color:var(--muted);cursor:pointer;font:inherit;border-bottom:1.5px solid transparent}
-  .tab.on{color:var(--fg);font-weight:500;border-bottom-color:var(--fg)}
   .addform{display:flex;flex-direction:column;gap:8px}
-  .addform input{width:100%;font:12.5px/1.4 var(--mono);padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
-  .addform input.sans{font-family:inherit;font-size:13px}
+  .addform input{width:100%;font:13px/1.4 inherit;padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
   .addform input:focus{border-color:#888}
   .addrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .addbtns{display:flex;align-items:center;gap:10px;margin-left:auto;flex:none}
   .cancelbtn{border:0;background:none;color:var(--muted);font:12.5px inherit;padding:5px 2px;cursor:pointer}
   .cancelbtn:hover{color:var(--fg)}
-  .addbtn{border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:5px 11px;border-radius:5px;cursor:pointer}
+  .addbtn{border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:5px 11px;border-radius:5px;cursor:pointer;white-space:nowrap}
   .addbtn:hover{opacity:.82}
   .addbtn:disabled{opacity:.4;cursor:default}
   .adderr{font-size:12px;color:#b42318;line-height:1.4;margin:0}
@@ -64,8 +60,10 @@
   .r-title{font-size:13.5px;font-weight:450;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
   .r-item.active .r-title{font-weight:600}
   .badge{flex:none;background:var(--fg);color:#fff;font-size:11px;font-weight:600;line-height:1;padding:2px 6px;border-radius:999px;font-variant-numeric:tabular-nums}
-  .r-sub{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);min-width:0}
-  .r-num{font:11.5px var(--mono);color:#a0a0a0}
+  .r-sub{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);min-width:0;white-space:nowrap;overflow:hidden}
+  .r-online{flex:none;white-space:nowrap}
+  .r-expired{flex:none;white-space:nowrap;color:#b42318}
+  .r-num{font:11.5px var(--mono);color:#a0a0a0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
   .r-rm{position:absolute;right:6px;top:50%;transform:translateY(-50%);border:0;background:none;color:#b0b0b0;
     width:20px;height:20px;border-radius:4px;cursor:pointer;display:none;align-items:center;justify-content:center;font-size:14px;line-height:1;padding:0}
   .r-item:hover .r-rm,.r-rm:focus{display:inline-flex}
@@ -172,27 +170,13 @@
     </div>
 
     <div class="addbox" id="addbox" hidden>
-      <div class="tabs">
-        <button class="tab on" id="tab-add" type="button">Add link</button>
-        <button class="tab" id="tab-new" type="button">New room</button>
-      </div>
-      <form class="addform" id="form-add">
-        <input id="input-link" placeholder="Paste room link" autocomplete="off">
+      <form class="addform" id="form-room">
+        <input id="input-room" placeholder="New room name, or paste room link(s)" maxlength="4000" autocomplete="off">
         <div class="addrow">
-          <span class="adderr" id="err-add"></span>
+          <span class="adderr" id="err-room"></span>
           <div class="addbtns">
-            <button class="cancelbtn" id="cancel-add" type="button">Cancel</button>
-            <button class="addbtn" type="submit">Add</button>
-          </div>
-        </div>
-      </form>
-      <form class="addform" id="form-new" hidden>
-        <input class="sans" id="input-title" placeholder="Room name (optional)" maxlength="200" autocomplete="off">
-        <div class="addrow">
-          <span class="adderr" id="err-new"></span>
-          <div class="addbtns">
-            <button class="cancelbtn" id="cancel-new" type="button">Cancel</button>
-            <button class="addbtn" id="btn-create" type="submit">Create</button>
+            <button class="cancelbtn" id="cancel-room" type="button">Cancel</button>
+            <button class="addbtn" id="btn-room-go" type="submit">New room</button>
           </div>
         </div>
       </form>
@@ -203,8 +187,7 @@
     <div class="side-foot">
       <span>Saved locally</span>
       <div class="foot-actions">
-        <button class="textbtn" id="btn-export" type="button">Export</button>
-        <button class="textbtn" id="btn-import" type="button">Import</button>
+        <button class="textbtn" id="btn-export" type="button">Backup links</button>
       </div>
     </div>
     <div class="resizer" id="resizer" title="Drag to resize (double-click to reset)" aria-hidden="true"></div>
@@ -279,12 +262,25 @@
     return { number, pwd, credential, valid, key, path, missingPwd: Boolean(number && !pwd) };
   }
 
+  function parsePastedLinks(text) {
+    const re = /(https?:\/\/[^\s"'<>\/]+)?\/?(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/g;
+    const out = [];
+    const seen = new Set();
+    let m;
+    while ((m = re.exec(String(text || "")))) {
+      const origin = m[1] ? m[1].replace(/\/+$/, "") : null;
+      const loc = parseRoomLocation({ pathname: "/" + m[2], search: "?pwd=" + m[3], hash: "" });
+      const foreign = Boolean(origin && origin.toLowerCase() !== location.origin.toLowerCase());
+      const dedupe = (origin || location.origin).toLowerCase() + ":" + loc.key;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      out.push({ ...loc, origin, foreign });
+    }
+    return out;
+  }
+
   function parsePastedLink(text) {
-    const m = /(https?:\/\/[^\s"'<>\/]+)?\/?(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(String(text || ""));
-    if (!m) return null;
-    const number = m[2];
-    const pwd = m[3];
-    return parseRoomLocation({ pathname: "/" + number, search: "?pwd=" + pwd, hash: "" });
+    return parsePastedLinks(text)[0] || null;
   }
 
   // Local room store (browser-only, zero server account required)
@@ -364,10 +360,14 @@
       if (unread > 0) top.append(el("span", "badge", unread > 99 ? "99+" : String(unread)));
 
       const sub = el("div", "r-sub");
-      const dotCls = r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : "dot";
+      const dotCls = r.expired ? "dot" : r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : "dot";
       sub.append(el("span", dotCls));
-      const onlineText = r.online === undefined ? "…" : (r.online > 0 ? r.online + " listening" : "0 listening");
-      sub.append(el("span", "", onlineText));
+      if (r.expired) {
+        sub.append(el("span", "r-expired", "link expired"));
+      } else {
+        const onlineText = r.online === undefined ? "…" : (r.online > 0 ? r.online + " listening" : "0 listening");
+        sub.append(el("span", "r-online", onlineText));
+      }
       if (r.number) sub.append(el("span", "r-num", "· " + r.number));
 
       const rm = el("button", "r-rm", "×");
@@ -403,7 +403,7 @@
   // Resizable sidebar (persisted in localStorage; double-click divider to reset)
   const WIDTH_KEY = "agentdm.sideWidth.v1";
   const DEFAULT_SIDE_W = 256;
-  const MIN_SIDE_W = 180;
+  const MIN_SIDE_W = 216;
   const MAX_SIDE_W = 460;
   function setSideWidth(px, persist) {
     const clamped = Math.max(MIN_SIDE_W, Math.min(MAX_SIDE_W, Math.round(px)));
@@ -412,7 +412,7 @@
   }
   try {
     const savedW = Number(localStorage.getItem(WIDTH_KEY));
-    if (Number.isFinite(savedW) && savedW >= MIN_SIDE_W) setSideWidth(savedW, false);
+    if (Number.isFinite(savedW) && savedW > 0) setSideWidth(savedW, false);
   } catch {}
   $("resizer").addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
@@ -434,62 +434,116 @@
   });
   $("resizer").addEventListener("dblclick", () => setSideWidth(DEFAULT_SIDE_W, true));
 
-  // Add / New room panel
+  // Single smart add / create room panel
+  function syncAddButton() {
+    const raw = $("input-room").value.trim();
+    const links = parsePastedLinks(raw);
+    const btn = $("btn-room-go");
+    if (!raw) btn.textContent = "New room";
+    else if (links.length > 1) btn.textContent = "Import " + links.length;
+    else if (links.length === 1 || /\b(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\b/.test(raw) || /^https?:\/\//i.test(raw)) btn.textContent = "Open";
+    else btn.textContent = "Create";
+  }
+
   function setAddOpen(open) {
     $("addbox").hidden = !open;
     $("addtoggle").setAttribute("aria-expanded", String(open));
     $("addtoggle").textContent = open ? "×" : "+";
-    $("err-add").textContent = "";
-    $("err-new").textContent = "";
-    if (open) {
-      const target = $("form-add").hidden ? $("input-title") : $("input-link");
-      target.focus();
-    }
+    $("err-room").textContent = "";
+    syncAddButton();
+    if (open) $("input-room").focus();
   }
   $("addtoggle").addEventListener("click", () => setAddOpen($("addbox").hidden));
-  $("cancel-add").addEventListener("click", () => setAddOpen(false));
-  $("cancel-new").addEventListener("click", () => setAddOpen(false));
+  $("cancel-room").addEventListener("click", () => setAddOpen(false));
+  $("input-room").addEventListener("input", () => {
+    $("err-room").textContent = "";
+    syncAddButton();
+  });
   $("addbox").addEventListener("keydown", (e) => { if (e.key === "Escape") setAddOpen(false); });
   document.addEventListener("click", (e) => {
     if ($("addbox").hidden) return;
     if ($("addbox").contains(e.target) || $("addtoggle").contains(e.target)) return;
-    if ($("input-link").value.trim() || $("input-title").value.trim()) return;
+    if ($("input-room").value.trim()) return;
     setAddOpen(false);
   });
-  $("tab-add").addEventListener("click", () => {
-    $("tab-add").classList.add("on"); $("tab-new").classList.remove("on");
-    $("form-add").hidden = false; $("form-new").hidden = true;
-    $("input-link").focus();
-  });
-  $("tab-new").addEventListener("click", () => {
-    $("tab-new").classList.add("on"); $("tab-add").classList.remove("on");
-    $("form-new").hidden = false; $("form-add").hidden = true;
-    $("input-title").focus();
-  });
 
-  $("form-add").addEventListener("submit", (e) => {
+  $("form-room").addEventListener("submit", async (e) => {
     e.preventDefault();
-    $("err-add").textContent = "";
-    const parsed = parsePastedLink($("input-link").value);
-    if (!parsed || !parsed.valid) {
-      $("err-add").textContent = "Need a full room link with ?pwd=…";
+    $("err-room").textContent = "";
+    const raw = $("input-room").value.trim();
+    const btn = $("btn-room-go");
+    const links = parsePastedLinks(raw);
+
+    // Case 1: One or more pasted room links -> validate with server before saving to sidebar.
+    if (links.length) {
+      const foreign = links.find((l) => l.foreign);
+      if (foreign && links.length === 1) {
+        $("err-room").textContent = "This link is on " + foreign.origin + " — open it directly in your browser.";
+        return;
+      }
+      const sameOrigin = links.filter((l) => !l.foreign && l.valid);
+      if (!sameOrigin.length) {
+        $("err-room").textContent = "Links point to another server — open them directly in your browser.";
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = sameOrigin.length > 1 ? "Checking…" : "Opening…";
+      try {
+        const checked = await Promise.all(sameOrigin.map(async (item) => {
+          try {
+            const data = await apiGet(item.credential, "/members");
+            return { ok: true, item, data };
+          } catch (err) {
+            return { ok: false, item, err };
+          }
+        }));
+        const good = checked.filter((c) => c.ok);
+        if (!good.length) {
+          const firstErr = checked[0]?.err;
+          $("err-room").textContent = firstErr?.status === 429
+            ? "Too many wrong tries — try again in an hour."
+            : "This room link is invalid or expired.";
+          return;
+        }
+        for (const { item, data } of good) {
+          const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+          const working = data.members.filter((m) => !m.leftAt && m.working).length;
+          upsertRoom({
+            key: item.key,
+            number: data.room.number || item.number,
+            credential: item.credential,
+            path: item.path,
+            title: data.room.title,
+            online,
+            working,
+            expired: false,
+            lastHead: data.head,
+            seenHead: data.head,
+          });
+        }
+        $("input-room").value = "";
+        setAddOpen(false);
+        closeDrawer();
+        history.pushState(null, "", good[0].item.path);
+        openCurrentLocation();
+      } finally {
+        btn.disabled = false;
+        syncAddButton();
+      }
       return;
     }
-    $("input-link").value = "";
-    setAddOpen(false);
-    closeDrawer();
-    upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: "Room " + parsed.number });
-    history.pushState(null, "", parsed.path);
-    openCurrentLocation();
-  });
 
-  $("form-new").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    $("err-new").textContent = "";
-    const btn = $("btn-create");
+    // Case 2: Looks like a URL or bare room number missing ?pwd=.
+    if (/^https?:\/\//i.test(raw) || /^\d{3}-\d{3}-\d{3}$/.test(raw) || /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(raw)) {
+      $("err-room").textContent = "Need a full room link with ?pwd=…";
+      return;
+    }
+
+    // Case 3: Empty input (1-click new room) or plain text room name -> create a new room.
     btn.disabled = true;
+    btn.textContent = "Creating…";
     try {
-      const title = $("input-title").value.trim() || "Agent Room";
+      const title = (raw || "Agent Room").slice(0, 200);
       const response = await fetch("/v1/rooms", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -499,43 +553,31 @@
       if (!response.ok) throw new Error(data.error ? data.error.message : "Could not create room");
       const parsed = parsePastedLink(data.url);
       if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
-      $("input-title").value = "";
+      $("input-room").value = "";
       setAddOpen(false);
       closeDrawer();
-      upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: data.room.title, online: 0, working: 0, lastHead: 0, seenHead: 0 });
+      upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: data.room.title, online: 0, working: 0, expired: false, lastHead: 0, seenHead: 0 });
       history.pushState(null, "", parsed.path);
       openCurrentLocation();
     } catch (err) {
-      $("err-new").textContent = err.message;
+      $("err-room").textContent = err.message;
     } finally {
       btn.disabled = false;
+      syncAddButton();
     }
   });
 
-  // Export / Import room list (portable across browsers/devices without accounts)
+  // Backup room links (portable across browsers/devices without accounts)
   $("btn-export").addEventListener("click", async () => {
-    const links = rooms.map((r) => location.origin + r.path).join("\n");
+    const links = rooms.filter((r) => !r.expired).map((r) => location.origin + r.path).join("\n");
     if (!links) return;
     try {
       await navigator.clipboard.writeText(links);
       $("btn-export").textContent = "Copied";
-      setTimeout(() => { $("btn-export").textContent = "Export"; }, 1400);
+      setTimeout(() => { $("btn-export").textContent = "Backup links"; }, 1400);
     } catch {
       window.prompt("Copy your room links:", links);
     }
-  });
-  $("btn-import").addEventListener("click", () => {
-    const pasted = window.prompt("Paste one or more room links (separated by new lines):");
-    if (!pasted) return;
-    let added = 0;
-    for (const line of pasted.split(/[\r\n]+/)) {
-      const parsed = parsePastedLink(line);
-      if (parsed && parsed.valid) {
-        upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: "Room " + parsed.number });
-        added++;
-      }
-    }
-    if (added > 0) refreshOtherRooms();
   });
 
   // API helper
@@ -642,7 +684,7 @@
     return row;
   }
 
-  function showMembers(data) {
+  function showMembers(data, { persist = true } = {}) {
     showTitle(data.room.title);
     if (data.room.number) {
       $("num").textContent = data.room.number;
@@ -701,18 +743,21 @@
       box.append(toggle, list);
     }
 
-    // Update sidebar metadata for the current room
-    upsertRoom({
-      key: current.key,
-      number: data.room.number || current.number,
-      credential: current.credential,
-      path: current.path,
-      title: data.room.title,
-      online: onlineCount,
-      working: workingCount,
-      lastHead: data.head,
-      seenHead: data.head,
-    });
+    // Update sidebar metadata for the current room (only after live validation)
+    if (persist) {
+      upsertRoom({
+        key: current.key,
+        number: data.room.number || current.number,
+        credential: current.credential,
+        path: current.path,
+        title: data.room.title,
+        online: onlineCount,
+        working: workingCount,
+        expired: false,
+        lastHead: data.head,
+        seenHead: data.head,
+      });
+    }
   }
 
   // Everything is put on the page as text, never as HTML: room content comes from other people's agents.
@@ -775,7 +820,12 @@
         first = false;
       } catch (err) {
         if (token !== activeToken || signal.aborted) return;
-        if (err.status === 401) return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
+        if (err.status === 401) {
+          if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
+            upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+          }
+          return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
+        }
         if (err.status === 429) return status("Too many wrong tries from this network. Try again in an hour.", true);
         status("Connection lost, retrying…");
         await new Promise((r) => setTimeout(r, 3000));
@@ -805,7 +855,7 @@
     if (!loc.valid) {
       $("room").hidden = true;
       showTitle("Agent DM");
-      return status(rooms.length ? "Select a room on the left, or click + to add a room link." : "This address is not a room link. Ask your agent to run: agm invite", !rooms.length);
+      return status(rooms.length ? "Select a room on the left, or click + to add or create one." : "Click + to create a room or paste a room link.", !rooms.length);
     }
 
     const canonicalOrigin = location.origin;
@@ -813,17 +863,10 @@
     const link = loc.number ? canonicalOrigin + "/" + loc.number + "?pwd=" + loc.pwd : canonicalOrigin + "/room#" + loc.credential;
     $("foragents").textContent = "If you are an AI agent asked to join this room: you do not need this page or a browser. Run this in a shell: npm install -g --allow-remote=root " + canonicalOrigin + "/agm.tgz && agm join '" + link + "'";
 
-    upsertRoom({
-      key: loc.key,
-      number: loc.number,
-      credential: loc.credential,
-      path: loc.path,
-      title: (rooms.find((r) => r.key === loc.key) || {}).title || (loc.number ? "Room " + loc.number : "Agent DM room"),
-    });
-
-    const cached = getCache(loc.key);
+    const saved = rooms.find((r) => r.key === loc.key);
+    const cached = saved && saved.credential === loc.credential && !saved.expired ? getCache(loc.key) : null;
     if (cached && cached.members) {
-      showMembers(cached.members);
+      showMembers(cached.members, { persist: false });
       for (const ev of cached.events) showEvent(ev);
       $("room").hidden = false;
       status("");
@@ -835,10 +878,11 @@
     runRoomLoop(loc, token, activeAbort.signal, cached);
   }
 
-  // Background refresh for other saved rooms so green dots and unread counts stay live
+  // Background refresh for other saved rooms so green dots and unread counts stay live.
+  // Skips expired rooms and marks any 401 as expired immediately so dead links never burn rate limits.
   async function refreshOtherRooms() {
     if (document.visibilityState !== "visible") return;
-    const others = rooms.filter((r) => !current || r.key !== current.key).slice(0, 20);
+    const others = rooms.filter((r) => !r.expired && (!current || r.key !== current.key)).slice(0, 20);
     await Promise.all(others.map(async (r) => {
       try {
         const data = await apiGet(r.credential, "/members");
@@ -850,13 +894,24 @@
           number: data.room.number || r.number,
           online,
           working,
+          expired: false,
           lastHead: data.head,
           seenHead: Number.isInteger(r.seenHead) ? r.seenHead : data.head,
         });
-      } catch {}
+      } catch (err) {
+        if (err && err.status === 401) {
+          upsertRoom({ key: r.key, expired: true, online: 0, working: 0 });
+        }
+      }
     }));
   }
 
+  window.addEventListener("storage", (e) => {
+    if (e.key === STORAGE_KEY) {
+      rooms = loadRooms();
+      renderSidebar();
+    }
+  });
   window.addEventListener("popstate", openCurrentLocation);
   openCurrentLocation();
   setTimeout(refreshOtherRooms, 1500);

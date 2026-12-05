@@ -59,7 +59,8 @@ export function whoAmI(state, wanted, made) {
 export function pickRoom(profile, wanted) {
   const id = wanted || profile.current;
   if (!id) throw new Error('You are not in any room. Join one with: agm join "<room link>" --as <your-name>');
-  const matches = Object.keys(profile.rooms).filter((key) => key === id || key.startsWith(id));
+  const clean = String(id).replace(/-/g, "");
+  const matches = Object.keys(profile.rooms).filter((key) => key === id || key === clean || key.startsWith(id) || (clean && key.startsWith(clean)));
   if (matches.length !== 1) throw new Error(`No single room matches "${id}". Run: agm rooms`);
   return profile.rooms[matches[0]];
 }

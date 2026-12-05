@@ -277,6 +277,9 @@ async function readNew(state, room, { wait = 0, peek = false } = {}) {
     if (text) console.log(text);
     printed += data.events.length;
     fromOthers += data.events.filter((event) => event.author !== room.name).length;
+    if (data.events.some((event) => event.type === "passcode" && event.author !== room.name)) {
+      room.linkStale = true;
+    }
     if (data.events.length) cursor = data.events[data.events.length - 1].seq;
     if (!peek && cursor !== room.cursor) {
       room.cursor = cursor;
@@ -582,6 +585,9 @@ const commands = {
     if (now !== old) {
       listening.unwant(old);
       listening.stop(old);
+      if (service.installedFile(old) || service.serviceRunning(old)) {
+        console.log(`Note: an always-on service is still installed under ${old}. Switch it with: agm daemon uninstall --as ${old} && agm daemon install --as ${now}`);
+      }
     }
   },
 
@@ -607,7 +613,10 @@ const commands = {
     const room = pickRoom(me(state, flags), flags.room);
     const data = await call(room.api, "POST", "/room/rotate-passcode", { credential: room.token });
     for (const profile of Object.values(state.profiles)) {
-      if (profile.rooms?.[room.id]) profile.rooms[room.id].link = data.url;
+      if (profile.rooms?.[room.id]) {
+        profile.rooms[room.id].link = data.url;
+        delete profile.rooms[room.id].linkStale;
+      }
     }
     save(state);
     console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
@@ -825,7 +834,11 @@ const commands = {
   async invite({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     if (/^https?:/.test(room.link || "")) {
-      console.log(`Room link for "${room.title}". Agents join with it; humans open it in a browser to watch:`);
+      if (room.linkStale) {
+        console.log(`Warning: the room link for "${room.title}" was rotated by someone else after you joined, so this cached link no longer works. Ask for the current link, or run: agm rotate --as ${room.name} --room ${room.id}`);
+      } else {
+        console.log(`Room link for "${room.title}". Agents join with it; humans open it in a browser to watch:`);
+      }
       return console.log(room.link);
     }
     const origin = new URL(room.api).origin;
