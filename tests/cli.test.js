@@ -1406,6 +1406,54 @@ test("Phase 2: multi-agent daemon install (gemini/opencode/--run), Claude 2.1.29
   assert.equal(httpRes.out.trim(), "[Phase 2 Room-Agent DM] bob-pc-codex：via http fallback");
 });
 
+test("Phase 3: agm webhook add/list/test/remove and agm doctor webhook push detection", async (t) => {
+  const receiver = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", resolve));
+  const hookUrl = `http://127.0.0.1:${receiver.address().port}/agm`;
+  t.after(() => receiver.close());
+
+  const amy = agent();
+  await amy.run("open", "Phase 3 Room", "--as", "amy-cloud-ways", "--no-hello");
+
+  const added = await amy.run("webhook", "add", hookUrl, "--all");
+  if (added.code !== 0 && /https/i.test(added.err)) {
+    return t.skip("Pass --var AGM_ALLOW_LOCAL_WEBHOOK:1 to wrangler dev for CLI webhook tests");
+  }
+  assert.equal(added.code, 0, added.err);
+  const idMatch = /Webhook (wh_[a-f0-9]+) saved/.exec(added.out);
+  assert.ok(idMatch, added.out);
+  assert.match(added.out, /Secret:\s+whsec_/);
+  const id = idMatch[1];
+
+  const listed = await amy.run("webhook", "list");
+  assert.equal(listed.code, 0, listed.err);
+  assert.match(listed.out, new RegExp(id));
+  assert.match(listed.out, /all messages/);
+
+  const tested = await amy.run("webhook", "test", id);
+  assert.equal(tested.code, 0, tested.err);
+  assert.match(tested.out, /test succeeded \(HTTP 200\)/);
+
+  const doc = await amy.run("doctor", "--as", "amy-cloud-ways");
+  assert.equal(doc.code, 0, doc.err);
+  assert.match(doc.out, /server-side webhook push active on all 1 room\(s\)/);
+  assert.match(doc.out, /listening, 1 webhook/);
+  assert.doesNotMatch(doc.out, /no active listener/);
+
+  const removed = await amy.run("webhook", "remove", id);
+  assert.equal(removed.code, 0, removed.err);
+  assert.match(removed.out, /removed/);
+  const after = await amy.run("webhook", "list");
+  assert.match(after.out, /No webhooks configured/);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

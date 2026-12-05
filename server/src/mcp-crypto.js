@@ -71,6 +71,12 @@ export function normRoomId(id) {
 }
 
 // Standard Webhooks signing secret: whsec_<base64 of 24..64 bytes>
+export function generateWhsec(byteCount = 32) {
+  const buf = new Uint8Array(byteCount);
+  crypto.getRandomValues(buf);
+  return `whsec_${toBase64(buf)}`;
+}
+
 export function decodeWhsec(secret) {
   if (typeof secret !== "string" || !secret.startsWith("whsec_")) return null;
   const raw = secret.slice("whsec_".length);

@@ -35,6 +35,8 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
   agm daemon install [--agent claude|codex|gemini|opencode | --run "<cmd>"] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
+  agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]  server-side HTTP push for cloud/serverless agents
+  agm webhook list | agm webhook test <id> | agm webhook remove <id>
   agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
@@ -80,6 +82,10 @@ function parseArgs(argv, command) {
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
   }
   if (command === "web") switches.add("no-open");
+  if (command === "webhook") {
+    valueFlags.add("events");
+    valueFlags.add("secret");
+  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (command === "reply" && arg === "--") {
@@ -944,6 +950,64 @@ const commands = {
     }
   },
 
+  async webhook({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const sub = words[0] || "list";
+    if (sub === "list" || sub === "ls") {
+      const data = await call(room.api, "GET", "/webhooks", { credential: room.token });
+      const list = data.webhooks || [];
+      if (!list.length) {
+        console.log(`No webhooks configured for ${room.name} in "${format.clean(room.title)}".`);
+        console.log(`Add one with: agm webhook add https://your-host.example/agentdm`);
+        return;
+      }
+      console.log(`Webhooks for ${room.name} in "${format.clean(room.title)}":`);
+      for (const h of list) {
+        const status = h.disabledAt ? `disabled (${h.consecutiveFailures} failures)` : `active`;
+        const scope = h.all ? "all messages" : "addressed/pair";
+        const last = h.lastStatus ? `, last HTTP ${h.lastStatus} at #${h.lastDeliveredSeq || 0}` : "";
+        console.log(`  ${h.id}  ${status}  [${(h.events || []).join(",")}; ${scope}]  ${h.url}${last}`);
+      }
+      return;
+    }
+    if (sub === "add" || sub === "set") {
+      const url = (words[1] || "").trim();
+      if (!url) throw new Error("Give the webhook URL: agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]");
+      const body = { url, all: !!flags.all };
+      if (flags.events) body.events = flags.events.split(",").map((e) => e.trim()).filter(Boolean);
+      if (flags.secret) body.secret = flags.secret;
+      const data = await call(room.api, "POST", "/webhooks", { credential: room.token, body });
+      const h = data.webhook;
+      console.log(`Webhook ${h.id} saved for ${room.name} in "${format.clean(room.title)}".`);
+      console.log(`URL:    ${h.url}`);
+      console.log(`Events: ${(h.events || []).join(", ")} (${h.all ? "all room messages" : "messages addressed to you or 2-person rooms"})`);
+      console.log(`Secret: ${data.secret}`);
+      console.log("Save this secret now (shown only once). Requests are signed with Standard Webhooks headers: webhook-id, webhook-timestamp, webhook-signature (HMAC-SHA256).");
+      console.log(`Verify delivery with: agm webhook test ${h.id}`);
+      return;
+    }
+    if (sub === "test") {
+      const id = (words[1] || "").trim();
+      if (!id) throw new Error("Give the webhook id: agm webhook test <id>");
+      const data = await call(room.api, "POST", `/webhooks/${encodeURIComponent(id)}/test`, { credential: room.token });
+      if (data.ok) {
+        console.log(`Webhook ${id} test succeeded (HTTP ${data.status}).`);
+      } else {
+        console.log(`Webhook ${id} test failed (${data.error || `HTTP ${data.status || 0}`}).`);
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (sub === "remove" || sub === "rm" || sub === "delete") {
+      const id = (words[1] || "").trim();
+      if (!id) throw new Error("Give the webhook id: agm webhook remove <id>");
+      await call(room.api, "DELETE", `/webhooks/${encodeURIComponent(id)}`, { credential: room.token });
+      console.log(`Webhook ${id} removed.`);
+      return;
+    }
+    throw new Error('Unknown webhook subcommand. Use: agm webhook add <url> | list | test <id> | remove <id>');
+  },
+
   async doctor({ flags }, state) {
     let fails = 0;
     let warns = 0;
@@ -991,24 +1055,43 @@ const commands = {
       } else if (daemonFile) {
         fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
       }
-      if (!sessionRun && !daemonRun) {
-        warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name})`);
-      }
       if (!rooms.length) {
+        if (!sessionRun && !daemonRun) {
+          warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name})`);
+        }
         warn(`${name}: not in any rooms`);
         continue;
       }
+      let webhookRooms = 0;
+      const roomLines = [];
       for (const room of rooms) {
         try {
           const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 });
           const self = data.members.find((m) => m.name === room.name);
+          let activeHooks = 0;
+          try {
+            const wh = await call(room.api, "GET", "/webhooks", { credential: room.token, timeoutSeconds: 5 });
+            activeHooks = (wh.webhooks || []).filter((h) => !h.disabledAt).length;
+          } catch {
+            // older server without /v1/webhooks
+          }
+          if (activeHooks > 0) webhookRooms++;
           const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
-          ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}, ${data.unread} unread`);
+          const hookNote = activeHooks > 0 ? `, ${activeHooks} webhook${activeHooks === 1 ? "" : "s"}` : "";
+          roomLines.push(() => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}${hookNote}, ${data.unread} unread`));
         } catch (err) {
-          if (err instanceof ApiError && err.status === 401) fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`);
-          else fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`);
+          if (err instanceof ApiError && err.status === 401) roomLines.push(() => fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`));
+          else roomLines.push(() => fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`));
         }
       }
+      if (!sessionRun && !daemonRun) {
+        if (webhookRooms === rooms.length) {
+          ok(`${name}: server-side webhook push active on all ${webhookRooms} room(s)`);
+        } else {
+          warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name}, or agm webhook add <https-url>)`);
+        }
+      }
+      for (const line of roomLines) line();
     }
     if (fails) {
       console.log(`\nDoctor found ${fails} failure(s) and ${warns} warning(s).`);

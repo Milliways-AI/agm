@@ -311,7 +311,24 @@ async function memberRequest(request, env, url, route) {
       // The credential goes after "#", which browsers never send to any server.
       return json({ ...result.body, viewer, url: `${url.origin}/room#${viewer}` }, 201);
     }
+    case "POST /v1/webhooks": {
+      const { value: body, tooLarge } = await readJson(request);
+      if (tooLarge) return error(413, "too_large", "Request body is too large.");
+      if (!body) return error(400, "bad_request", "Send a JSON object with url.");
+      return answer(await stub.addWebhook(tokenHash, body));
+    }
+    case "GET /v1/webhooks":
+      return answer(await stub.listWebhooks(tokenHash));
+    case "DELETE /v1/webhooks": {
+      const { value: body } = await readJson(request);
+      const id = url.searchParams.get("id") || body?.id || "";
+      return answer(await stub.deleteWebhook(tokenHash, id));
+    }
   }
+  const delWebhook = /^DELETE \/v1\/webhooks\/([A-Za-z0-9_-]{3,64})$/.exec(route);
+  if (delWebhook) return answer(await stub.deleteWebhook(tokenHash, delWebhook[1]));
+  const testWebhook = /^POST \/v1\/webhooks\/([A-Za-z0-9_-]{3,64})\/test$/.exec(route);
+  if (testWebhook) return answer(await stub.testWebhook(tokenHash, testWebhook[1]));
 }
 
 async function wsRequest(request, env, url) {
@@ -332,7 +349,7 @@ async function wsRequest(request, env, url) {
   headers.set("x-agm-token-hash", tokenHash);
   headers.set("x-agm-cli-version", cli.version);
   const res = await room(env, credential.roomId).fetch(new Request(target, { headers }));
-  if (res.status === 401) return refused(env, request, credential.kind === "p" ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
+  if (res.status === 401) return refused(env, request, credential.value.startsWith("agm_p_") ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
   return res;
 }
 
@@ -370,7 +387,13 @@ export default {
         case "POST /v1/leave":
         case "POST /v1/room/rotate-passcode":
         case "POST /v1/viewers":
+        case "POST /v1/webhooks":
+        case "GET /v1/webhooks":
+        case "DELETE /v1/webhooks":
           return await memberRequest(request, env, url, route);
+      }
+      if (/^(DELETE \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}|POST \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}\/test)$/.test(route)) {
+        return await memberRequest(request, env, url, route);
       }
       const page = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(route);
       if (page) return await roomLink(request, env, url, page[1]);
@@ -384,7 +407,7 @@ export default {
     } catch (err) {
       // Right after a deploy, a room that people are watching can still run the previous code for a while
       // and not know a new action. Say so plainly; it clears up by itself.
-      if (/does not implement the method/.test(String(err && err.message))) {
+      if (/does not implement the method|does not export a fetch/.test(String(err && err.message))) {
         return error(503, "updating", "The server was just updated and this room has not caught up yet. Try again in a minute.", { "retry-after": "60" });
       }
       console.error(err);

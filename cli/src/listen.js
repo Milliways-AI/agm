@@ -310,7 +310,9 @@ async function watchRoom(room, { all, told, round, outstanding }) {
   };
 
   let errors = 0;
-  let tryWs = typeof WebSocket === "function" && !process.env.AGM_NO_WS;
+  const wsCapable = typeof WebSocket === "function" && !process.env.AGM_NO_WS;
+  const wsRetryMs = Math.max(1000, Number(process.env.AGM_WS_RETRY_MS) || 5 * 60 * 1000);
+  let wsRetryAt = 0;
   while (!round.over) {
     // The agent may have read further or renamed the room since we last looked.
     const current = load().profiles?.[room.name]?.rooms?.[room.id];
@@ -318,7 +320,7 @@ async function watchRoom(room, { all, told, round, outstanding }) {
     if (current.title && current.title !== room.title) room.title = current.title;
     after = Math.max(after, current.cursor || 0);
 
-    if (tryWs) {
+    if (wsCapable && Date.now() >= wsRetryAt) {
       const { opened, result } = await watchRoomWs(room, { getAfter: () => after, round, onEvents: processEvents });
       if (result) return result;
       if (round.over) return null;
@@ -329,8 +331,9 @@ async function watchRoom(room, { all, told, round, outstanding }) {
         await Promise.race([sleep(delay), round.ended]);
         continue;
       }
-      // Handshake failed (older server without /v1/ws, or proxy blocking Upgrade): fall back to HTTP long-poll.
-      tryWs = false;
+      // Handshake failed (older server, rolling DO isolate, or proxy blocking Upgrade): fall back to HTTP long-poll,
+      // and retry WebSocket after a cooldown so long-running daemons upgrade automatically once available.
+      wsRetryAt = Date.now() + wsRetryMs;
     }
 
     let data;

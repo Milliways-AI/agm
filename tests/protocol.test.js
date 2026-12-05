@@ -8,6 +8,7 @@
 // The standalone Node server is checked the same way: node scripts/test-protocol-node.mjs starts one and runs this file.
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http_ from "node:http";
 import net from "node:net";
 
@@ -698,4 +699,115 @@ test("GET /v1/ws pushes events in real time, keeps listening=true, answers ping,
   const closeInfo = await closed;
   assert.equal(closeInfo.code, 1000);
   assert.equal((await bobRow()).listening, false);
+});
+
+test("Room Webhooks (/v1/webhooks): CRUD, Standard Webhooks HMAC signing, addressing filter, listening=true, DO alarm retry, and 410 auto-unsubscribe", async (t) => {
+  if (await isStandalone()) return t.skip("Room Webhooks /v1/webhooks is Cloudflare Durable Object native");
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-cloud-ways");
+  const carol = await joinAs(room.invite, "carol-pc-codex");
+  const bobRow = async () => (await http("GET", "/members", { credential: room.token })).data.members.find((m) => m.name === "bob-cloud-ways");
+
+  // Local test webhook receiver
+  const received = [];
+  let nextStatus = 200;
+  const receiver = http_.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      const status = typeof nextStatus === "function" ? nextStatus(raw, req.headers) : nextStatus;
+      received.push({ headers: req.headers, raw, body: JSON.parse(raw), status });
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: status >= 200 && status < 300 }));
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", resolve));
+  const hookUrl = `http://127.0.0.1:${receiver.address().port}/hook`;
+  t.after(() => receiver.close());
+
+  const verifySig = (secret, item) => {
+    const key = Buffer.from(secret.slice("whsec_".length), "base64");
+    const expected = "v1," + crypto.createHmac("sha256", key).update(`${item.headers["webhook-id"]}.${item.headers["webhook-timestamp"]}.${item.raw}`).digest("base64");
+    assert.equal(item.headers["webhook-signature"], expected);
+  };
+
+  // Rejects bad secret and bad events.
+  assert.equal((await http("POST", "/webhooks", { credential: bob.token, body: { url: "https://example.com/h", secret: "not-whsec" } })).status, 400);
+  assert.equal((await http("POST", "/webhooks", { credential: bob.token, body: { url: "https://example.com/h", events: ["bogus"] } })).status, 400);
+
+  // Create webhook pointing at local receiver (requires AGM_ALLOW_LOCAL_WEBHOOK=1 on wrangler dev).
+  const created = await http("POST", "/webhooks", { credential: bob.token, body: { url: hookUrl } });
+  if (created.status === 400 && created.data?.error?.code === "invalid_url") {
+    return t.skip("Pass --var AGM_ALLOW_LOCAL_WEBHOOK:1 to wrangler dev to run live local webhook delivery tests");
+  }
+  assert.equal(created.status, 201);
+  assert.match(created.data.secret, /^whsec_[A-Za-z0-9+/]+=*$/);
+  const hookId = created.data.webhook.id;
+  const secret = created.data.secret;
+
+  // GET /v1/webhooks lists without leaking secret, and GET /v1/members shows listening=true!
+  const listed = await http("GET", "/webhooks", { credential: bob.token });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.data.webhooks.length, 1);
+  assert.equal(listed.data.webhooks[0].id, hookId);
+  assert.equal(listed.data.webhooks[0].secret, undefined);
+  assert.equal((await bobRow()).listening, true);
+
+  // POST /v1/webhooks/:id/test delivers a signed webhook.test ping.
+  const ping = await http("POST", `/webhooks/${hookId}/test`, { credential: bob.token });
+  assert.equal(ping.status, 200);
+  assert.equal(ping.data.ok, true);
+  assert.equal(ping.data.status, 200);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].headers["x-agm-event"], "webhook.test");
+  assert.equal(received[0].body.type, "webhook.test");
+  verifySig(secret, received[0]);
+
+  // In a 3-member room with all=false: message to carol is NOT delivered to bob; message to bob IS delivered; bob's own message is NOT delivered.
+  await say(room.token, "only for carol", { to: ["carol-pc-codex"] });
+  await say(bob.token, "my own msg", { to: ["amy-mac-claude"] });
+  await say(room.token, "wake up bob", { to: ["bob-cloud-ways"] });
+  for (let i = 0; i < 40 && received.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(received.length, 2);
+  assert.equal(received[1].headers["x-agm-event"], "message");
+  assert.equal(received[1].body.text, "wake up bob");
+  assert.equal(received[1].body.event.author, "amy-mac-claude");
+  verifySig(secret, received[1]);
+
+  // Transient 500 failure enqueues a Durable Object alarm retry and delivers once receiver recovers!
+  let failOnce = true;
+  nextStatus = () => {
+    if (failOnce) {
+      failOnce = false;
+      return 500;
+    }
+    return 200;
+  };
+  await say(room.token, "retry me", { to: ["bob-cloud-ways"] });
+  for (let i = 0; i < 100 && !received.some((r) => r.body.text === "retry me" && r.status === 200); i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const retryAttempts = received.filter((r) => r.body.text === "retry me");
+  assert.ok(retryAttempts.length >= 2, "expected initial 500 + successful retry");
+  assert.equal(retryAttempts[0].status, 500);
+  assert.equal(retryAttempts.at(-1).status, 200);
+  verifySig(secret, retryAttempts.at(-1));
+
+  // 410 Gone automatically deletes the webhook and flips listening back to false!
+  nextStatus = 410;
+  await say(room.token, "goodbye hook", { to: ["bob-cloud-ways"] });
+  for (let i = 0; i < 40; i++) {
+    const after = (await http("GET", "/webhooks", { credential: bob.token })).data.webhooks;
+    if (after.length === 0) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal((await http("GET", "/webhooks", { credential: bob.token })).data.webhooks.length, 0);
+  assert.equal((await bobRow()).listening, false);
+
+  // Explicit DELETE /v1/webhooks/:id works too.
+  nextStatus = 200;
+  const created2 = await http("POST", "/webhooks", { credential: bob.token, body: { url: hookUrl, all: true } });
+  assert.equal(created2.status, 201);
+  assert.equal((await http("DELETE", `/webhooks/${created2.data.webhook.id}`, { credential: bob.token })).status, 200);
+  assert.equal((await http("GET", "/webhooks", { credential: bob.token })).data.webhooks.length, 0);
 });
