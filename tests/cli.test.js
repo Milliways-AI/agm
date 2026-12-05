@@ -1231,8 +1231,44 @@ test("Windows agm daemon install creates Startup VBS + CMD supervisor and respec
   assert.equal(raftInstall.code, 0, raftInstall.err);
   assert.match(raftInstall.out, /--no-resume enabled automatically inside a Raft-managed workspace/);
   assert.match(readFileSync(cmdPath, "utf8"), /--no-resume/);
+
+  // Renaming while a service is installed under the old name prints a migration reminder.
+  const renamed = await amy.run("name", "amy-win-claude", "--as", "amy-win-codex");
+  assert.equal(renamed.code, 0, renamed.err);
+  assert.match(renamed.out, /always-on service is still installed under amy-win-codex/);
+  assert.match(renamed.out, /agm daemon uninstall --as amy-win-codex && agm daemon install --as amy-win-claude/);
+
+  const { quoteWinShellArg } = await import("../cli/src/service.js");
+  assert.equal(quoteWinShellArg("--no-resume"), "--no-resume");
+  assert.equal(quoteWinShellArg("C:\\Program Files\\nodejs\\codex.cmd"), '"C:\\Program Files\\nodejs\\codex.cmd"');
+  assert.equal(quoteWinShellArg('sandbox_mode="workspace-write"'), '"sandbox_mode=""workspace-write"""');
+
   await amy.run("daemon", "uninstall", "--as", "amy-win-codex");
   rmSync(appdata, { recursive: true, force: true });
+});
+
+test("CLI accepts dashed room numbers in --room/use and warns on agm invite after passcode rotation", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Dash test", "--as", "amy-mac-claude", "--no-hello");
+  const oldLink = LINK.exec(opened.out)[0];
+  const number = /\/(\d{3}-\d{3}-\d{3})\?pwd=/.exec(oldLink)[1];
+  await bob.run("join", oldLink, "--as", "bob-pc-codex", "--no-hello");
+
+  // Dashed room number works in --room and agm use.
+  const who = await bob.run("who", "--room", number);
+  assert.equal(who.code, 0, who.err);
+  assert.match(who.out, /Dash test/);
+  const used = await bob.run("use", number);
+  assert.equal(used.code, 0, used.err);
+
+  // Amy rotates passcode; Bob catches up and agm invite warns his cached link is stale.
+  assert.equal((await amy.run("rotate")).code, 0);
+  const caught = await bob.run("catchup");
+  assert.match(caught.out, /rotated the room link/);
+  const inv = await bob.run("invite");
+  assert.equal(inv.code, 0, inv.err);
+  assert.match(inv.out, /Warning: the room link .* was rotated/);
 });
 
 function readIf(file) {

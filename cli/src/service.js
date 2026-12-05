@@ -154,6 +154,12 @@ export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
   throw new Error("Say which agent the service wakes: --agent claude or --agent codex (or --run '<command>').");
 }
 
+export function quoteWinShellArg(arg) {
+  const s = String(arg);
+  if (s && /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(s)) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 function runOnce(spec, notice, env, logStream) {
   return new Promise((resolve) => {
     const useStdin = platformName() === "win32" && spec.notice === "last";
@@ -165,8 +171,12 @@ function runOnce(spec, notice, env, logStream) {
     } else {
       args = spec.notice === "last" ? [...spec.args, notice] : spec.args;
     }
-    const child = spawn(spec.command, args, {
-      shell: !!spec.shell,
+    // On Windows, npm installs claude/codex as .cmd shims, which require shell: true to spawn.
+    const useWinShell = !spec.shell && process.platform === "win32";
+    const command = useWinShell ? quoteWinShellArg(spec.command) : spec.command;
+    const spawnArgs = useWinShell ? args.map(quoteWinShellArg) : args;
+    const child = spawn(command, spawnArgs, {
+      shell: !!spec.shell || useWinShell,
       cwd: spec.cwd,
       windowsHide: true,
       stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
