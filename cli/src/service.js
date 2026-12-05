@@ -326,14 +326,14 @@ export function selfHeal(name, { agent, log = () => {}, fixDaemon = false } = {}
     } catch {}
   }
 
-  // 5) Auto-install missing wake hooks
+  // 5) Auto-install missing wake hooks (scoped to this daemon's own agent program so multi-agent hosts never cross-bind `--as`)
   try {
     const installed = hooks.installedHosts();
-    if (hasClaude && hooks.claudeSupportsRewake() && !installed.includes("claude")) {
+    if (agent === "claude" && hooks.claudeSupportsRewake() && !installed.includes("claude")) {
       hooks.install(["claude"], name);
       note(`Installed missing Claude wake hooks for ${name}.`);
     }
-    if (hasCodex && fs.existsSync(codexDir) && !installed.includes("codex")) {
+    if (agent === "codex" && fs.existsSync(codexDir) && !installed.includes("codex")) {
       hooks.install(["codex"], name);
       note(`Installed missing Codex wake hooks for ${name}.`);
     }

@@ -677,7 +677,7 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
       } else {
         ok("Claude instant local socket wakes already enabled");
       }
-      if (hooks.claudeSupportsRewake()) {
+      if (host === "claude" && hooks.claudeSupportsRewake()) {
         if (!hooks.installedHosts().includes("claude")) {
           try {
             hooks.install(["claude"], name);
@@ -704,7 +704,7 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
       } else {
         ok("Codex network rule for agm already enabled");
       }
-      if (fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
+      if (host === "codex" && fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
         try {
           hooks.install(["codex"], name);
           ok("Installed Codex wake hooks");
