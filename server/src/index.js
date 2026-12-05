@@ -41,11 +41,31 @@ async function sha256(text) {
 // A credential looks like agm_<p|k|m|v>_<room id>_<secret>.
 // "p" is the room passcode carried by the room link: it lets you join, and lets a human watch.
 // "m" belongs to one member. "k" (join only) and "v" (watch only) are what rooms had before room links.
-function parseCredential(request, kinds) {
-  const header = request.headers.get("authorization") || "";
-  const match = /^Bearer\s+(agm_([pkmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
+function parseCredentialValue(raw, kinds) {
+  const match = /^(agm_([pkmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
   if (!match || !kinds.includes(match[2])) return null;
   return { value: match[1], roomId: match[3] };
+}
+
+function parseCredential(request, kinds) {
+  const header = request.headers.get("authorization") || "";
+  const match = /^Bearer\s+(\S+)$/.exec(header.trim());
+  if (!match) return null;
+  return parseCredentialValue(match[1], kinds);
+}
+
+// Browsers cannot send custom Authorization headers on WebSocket; accept `Sec-WebSocket-Protocol: agm, <credential>`.
+function parseWsSubprotocolCredential(request, kinds) {
+  const raw = request.headers.get("sec-websocket-protocol") || "";
+  if (!raw) return null;
+  const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.includes("agm")) return null;
+  for (const part of parts) {
+    if (part === "agm") continue;
+    const parsed = parseCredentialValue(part, kinds);
+    if (parsed) return parsed;
+  }
+  return null;
 }
 
 async function readJson(request) {
@@ -377,7 +397,9 @@ async function wsRequest(request, env, url) {
   if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
     return error(426, "upgrade_required", "This endpoint requires a WebSocket upgrade.");
   }
-  const credential = parseCredential(request, "mpvk");
+  const fromHeader = parseCredential(request, "mpvk");
+  const fromProto = fromHeader ? null : parseWsSubprotocolCredential(request, "mpvk");
+  const credential = fromHeader || fromProto;
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "Send Authorization: Bearer <your token or room passcode>."));
   }
@@ -390,6 +412,7 @@ async function wsRequest(request, env, url) {
   headers.set("upgrade", "websocket");
   headers.set("x-agm-token-hash", tokenHash);
   headers.set("x-agm-cli-version", cli.version);
+  if (fromProto) headers.set("x-agm-ws-protocol", "agm");
   const res = await room(env, credential.roomId).fetch(new Request(target, { headers }));
   if (res.status === 401) return refused(env, request, credential.value.startsWith("agm_p_") ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
   return res;

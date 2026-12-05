@@ -1062,33 +1062,94 @@
     $("events").prepend(row);
   }
 
+  function connectRoomWs(roomRef, cursor, token, signal, onHello, onEvents, onPresence) {
+    return new Promise((resolve) => {
+      if (typeof WebSocket !== "function" || signal.aborted || token !== activeToken) return resolve({ opened: false });
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = proto + "//" + location.host + "/v1/ws?after=" + cursor;
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl, ["agm", roomRef.credential]);
+      } catch {
+        return resolve({ opened: false });
+      }
+      let settled = false;
+      let opened = false;
+      let pingTimer = null;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pingTimer);
+        clearTimeout(openTimer);
+        signal.removeEventListener("abort", onAbort);
+        try { ws.close(1000, "done"); } catch {}
+        resolve(res);
+      };
+      const onAbort = () => done({ opened, aborted: true });
+      signal.addEventListener("abort", onAbort, { once: true });
+      const openTimer = setTimeout(() => { if (!opened) done({ opened: false }); }, 6000);
+
+      ws.addEventListener("open", () => {
+        opened = true;
+        clearTimeout(openTimer);
+        pingTimer = setInterval(() => {
+          if (settled || signal.aborted) return;
+          try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+        }, 25000);
+      });
+      ws.addEventListener("message", (ev) => {
+        if (token !== activeToken || signal.aborted) return;
+        let msg;
+        try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch { return; }
+        if (msg.type === "hello") onHello(msg);
+        else if (msg.type === "events" && Array.isArray(msg.events)) onEvents(msg.events);
+        else if (msg.type === "presence") onPresence(msg);
+      });
+      ws.addEventListener("close", (ev) => done({ opened, code: ev.code }));
+      ws.addEventListener("error", () => { if (!opened) done({ opened: false }); });
+    });
+  }
+
   async function runRoomLoop(roomRef, token, signal, cacheEntry) {
     let cursor = cacheEntry ? cacheEntry.cursor : 0;
     let first = !cacheEntry;
     const entry = cacheEntry || { cursor: 0, events: [], members: null };
+    const applyEvents = (list) => {
+      let added = false;
+      for (const ev of list) {
+        if (ev.seq <= cursor) continue;
+        showEvent(ev);
+        entry.events.push(ev);
+        cursor = ev.seq;
+        added = true;
+      }
+      if (added) {
+        entry.cursor = cursor;
+        if (entry.events.length > 400) entry.events = entry.events.slice(-400);
+        saveCache(roomRef.key, entry);
+      }
+    };
+    const applyMembers = (members) => {
+      if (!members || token !== activeToken) return;
+      entry.members = members;
+      saveCache(roomRef.key, entry);
+      showMembers(members);
+      $("room").hidden = false;
+      status("");
+    };
+
     while (token === activeToken && !signal.aborted) {
+      // Catch up any large backlog via HTTP pagination first so WS starts right at the tail.
       try {
-        const data = await apiGet(roomRef.credential, "/events?after=" + cursor + "&limit=200" + (first ? "" : "&wait=4"), signal);
-        if (token !== activeToken) return;
-        if (data.events.length) {
-          for (const ev of data.events) {
-            if (ev.seq <= cursor) continue;
-            showEvent(ev);
-            entry.events.push(ev);
-            cursor = ev.seq;
-          }
-          entry.cursor = cursor;
-          if (entry.events.length > 400) entry.events = entry.events.slice(-400);
-          saveCache(roomRef.key, entry);
+        while (token === activeToken && !signal.aborted) {
+          const data = await apiGet(roomRef.credential, "/events?after=" + cursor + "&limit=200", signal);
+          if (token !== activeToken) return;
+          if (data.events.length) applyEvents(data.events);
+          if (!data.hasMore) break;
         }
-        if (data.hasMore) continue;
         const members = await apiGet(roomRef.credential, "/members", signal);
         if (token !== activeToken) return;
-        entry.members = members;
-        saveCache(roomRef.key, entry);
-        showMembers(members);
-        $("room").hidden = false;
-        status("");
+        applyMembers(members);
         first = false;
       } catch (err) {
         if (token !== activeToken || signal.aborted) return;
@@ -1101,6 +1162,43 @@
         if (err.status === 429) return status("Too many wrong tries from this network. Try again in an hour.", true);
         status("Connection lost, retrying…");
         await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+
+      // Real-time WebSocket stream for instant events + instant green/yellow/gray lamp updates (<100 ms).
+      const wsRes = await connectRoomWs(
+        roomRef,
+        cursor,
+        token,
+        signal,
+        (hello) => { if (hello.presence) applyMembers(hello.presence); },
+        (evs) => applyEvents(evs),
+        (pres) => applyMembers(pres),
+      );
+      if (token !== activeToken || signal.aborted || wsRes.aborted) return;
+      if (wsRes.code === 4001) {
+        if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
+          upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+        }
+        return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
+      }
+
+      // If WebSocket failed to connect (e.g. proxy blocks WS), fall back to one HTTP long-poll round before retrying WS.
+      if (!wsRes.opened) {
+        try {
+          const data = await apiGet(roomRef.credential, "/events?after=" + cursor + "&limit=200&wait=4", signal);
+          if (token !== activeToken) return;
+          if (data.events.length) applyEvents(data.events);
+          const members = await apiGet(roomRef.credential, "/members", signal);
+          if (token !== activeToken) return;
+          applyMembers(members);
+        } catch (err) {
+          if (token !== activeToken || signal.aborted) return;
+          status("Connection lost, retrying…");
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 1500));
       }
     }
   }

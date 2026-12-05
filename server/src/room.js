@@ -232,6 +232,7 @@ export class Room extends DurableObject {
           // closed socket; cleaned up by runtime
         }
       }
+      this.broadcastPresence();
     }
     if (type === "message") {
       this.scheduleMcpDelivery(row.seq, author, now, fields);
@@ -584,10 +585,14 @@ export class Room extends DurableObject {
   }
 
   scheduleNextAlarm(idleDueOverride) {
+    const now = Date.now();
     const idleDue = idleDueOverride ?? (this.one("SELECT active_at FROM room").active_at + LIMITS.idleDays * DAY);
     const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
-    const target = pending?.next ? Math.min(idleDue, pending.next) : idleDue;
-    this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(Date.now() + 50, target)));
+    const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", now);
+    let target = idleDue;
+    if (pending?.next) target = Math.min(target, pending.next);
+    if (act?.next) target = Math.min(target, act.next + 50);
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(now + 50, target)));
   }
 
   // Keeps the "delete after 90 idle days" alarm ahead of us; rewritten at most once a day.
@@ -601,15 +606,24 @@ export class Room extends DurableObject {
 
   async alarm() {
     if (!this.exists) return;
+    const now = Date.now();
+    const expiredAct = this.one("SELECT COUNT(*) AS n FROM activity WHERE until_ms <= ?", now).n;
+    if (expiredAct > 0) {
+      this.sql.exec("DELETE FROM activity WHERE until_ms <= ?", now);
+      this.broadcastPresence();
+    }
     await this.processWebhookOutbox();
     const idleSince = this.one("SELECT active_at FROM room").active_at;
     const due = idleSince + LIMITS.idleDays * DAY;
     const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
-    if (!pending?.next && Date.now() >= due) {
+    const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", Date.now());
+    if (!pending?.next && !act?.next && Date.now() >= due) {
       await this.ctx.storage.deleteAll();
       this.exists = false;
     } else {
-      const target = pending?.next ? Math.min(due, pending.next) : due;
+      let target = due;
+      if (pending?.next) target = Math.min(target, pending.next);
+      if (act?.next) target = Math.min(target, act.next + 50);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, target));
     }
   }
@@ -770,10 +784,18 @@ export class Room extends DurableObject {
     if (!me) return this.unauthorized();
 
     if (wait && !peek && !me.viewer) {
-      this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
+      const had = this.one("SELECT 1 AS x FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
+      if (had) {
+        this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
+        this.broadcastPresence();
+      }
     }
 
-    if (wait > 0 && !me.viewer) this.lastListen.set(me.name, Date.now());
+    if (wait > 0 && !me.viewer) {
+      const wasListening = (Date.now() - (this.lastListen.get(me.name) || 0)) < LISTENING_GRACE_MS;
+      this.lastListen.set(me.name, Date.now());
+      if (!wasListening) this.broadcastPresence();
+    }
     // "others" for a viewer means everyone: a viewer has no name, so no event is its own.
     const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author IS NOT ? LIMIT 1", after, me.name);
     if (wait > 0 && !fromOthers()) {
@@ -803,6 +825,7 @@ export class Room extends DurableObject {
       if (last > me.read_seq) {
         this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", last, me.name);
         me.read_seq = last;
+        this.broadcastPresence();
       }
     }
     return ok({ events, head: this.head(), hasMore, unread: this.unread(me) });
@@ -816,17 +839,18 @@ export class Room extends DurableObject {
     this.sql.exec("DELETE FROM activity WHERE until_ms <= ?", Date.now());
     if (seconds) {
       this.sql.exec("INSERT OR REPLACE INTO activity VALUES (?, ?, ?)", tokenHash, source, Date.now() + seconds * 1000);
+      this.scheduleNextAlarm();
     } else {
       this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = ?", tokenHash, source);
     }
+    this.broadcastPresence();
     return ok({ working: seconds > 0 });
   }
 
-  members(tokenHash) {
-    const me = this.auth(tokenHash, { allowViewer: true });
-    if (!me) return this.unauthorized();
+  viewerMembersPayload(excludeWs = null) {
     const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
     for (const ws of this.ctx.getWebSockets?.() || []) {
+      if (ws === excludeWs) continue;
       const att = ws.deserializeAttachment?.();
       if (att && !att.viewer && att.name) listening.add(att.name);
     }
@@ -855,12 +879,41 @@ export class Room extends DurableObject {
       listening: m.left_at === null && (listening.has(m.name) || now - (this.lastListen.get(m.name) || 0) < LISTENING_GRACE_MS || mcpListening.has(m.name) || webhookListening.has(m.name)),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
-    if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
+    return { room: this.roomInfo(), head: this.head(), members };
+  }
+
+  broadcastPresence(excludeWs = null) {
+    if (!this.exists) return;
+    // Wake HTTP long-poll viewers immediately so even fallback browsers see lamp changes right away.
+    for (const w of [...this.waiters]) {
+      if (w.viewer) w.wake();
+    }
+    const sockets = this.ctx.getWebSockets?.() || [];
+    const viewerSockets = [];
+    for (const ws of sockets) {
+      if (ws === excludeWs) continue;
+      try {
+        const att = ws.deserializeAttachment?.();
+        if (att && att.viewer) viewerSockets.push(ws);
+      } catch {}
+    }
+    if (!viewerSockets.length) return;
+    const payload = JSON.stringify({ type: "presence", ...this.viewerMembersPayload(excludeWs) });
+    for (const ws of viewerSockets) {
+      try { ws.send(payload); } catch {}
+    }
+  }
+
+  members(tokenHash) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    const base = this.viewerMembersPayload();
+    if (me.viewer) return ok(base);
     const unreadFrom = this.sql
       .exec("SELECT DISTINCT author FROM events WHERE seq > ? AND author != ? LIMIT 5", me.read_seq, me.name)
       .toArray()
       .map((row) => row.author);
-    return ok({ room: this.roomInfo(), me: me.name, head: this.head(), members, unread: this.unread(me), unreadFrom });
+    return ok({ ...base, me: me.name, unread: this.unread(me), unreadFrom });
   }
 
   // A member makes a read-only link for a human. The room sees that it happened and who did it.
@@ -1027,6 +1080,7 @@ export class Room extends DurableObject {
       }
     }
 
+    this.broadcastPresence();
     return ok({
       id,
       refreshBefore: refreshBeforeMs ? iso(refreshBeforeMs) : null,
@@ -1043,6 +1097,7 @@ export class Room extends DurableObject {
     } else if (name && url) {
       this.sql.exec("DELETE FROM mcp_subs WHERE member = ? AND name = ? AND url = ?", me.name, name, url);
     }
+    this.broadcastPresence();
     return ok({});
   }
 
@@ -1126,6 +1181,7 @@ export class Room extends DurableObject {
       );
     }
     const saved = this.one("SELECT * FROM webhooks WHERE id = ?", id);
+    this.broadcastPresence();
     return ok({ webhook: this.formatWebhook(saved), secret }, existing ? 200 : 201);
   }
 
@@ -1144,6 +1200,7 @@ export class Room extends DurableObject {
     if (!existing) return fail(404, "not_found", "No such webhook for your account in this room.");
     this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id = ?", existing.id);
     this.sql.exec("DELETE FROM webhooks WHERE id = ?", existing.id);
+    this.broadcastPresence();
     return ok({ deleted: true, id: existing.id });
   }
 
@@ -1359,21 +1416,33 @@ export class Room extends DurableObject {
       });
     }
     const cliVersion = request.headers.get("x-agm-cli-version") || null;
+    const wsProtocol = request.headers.get("x-agm-ws-protocol") || null;
     const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, [me.viewer ? "viewer" : `member:${me.name}`]);
     server.serializeAttachment({ name: me.name, viewer: !!me.viewer, tokenHash, cli: cliVersion });
-    if (!me.viewer) this.lastListen.set(me.name, Date.now());
+    if (!me.viewer) {
+      this.lastListen.set(me.name, Date.now());
+      this.broadcastPresence();
+    }
     const head = this.head();
-    server.send(JSON.stringify({ type: "hello", room: this.roomInfo(), head, ...(cliVersion ? { cli: cliVersion } : {}) }));
+    const hello = {
+      type: "hello",
+      room: this.roomInfo(),
+      head,
+      ...(cliVersion ? { cli: cliVersion } : {}),
+      ...(me.viewer ? { presence: this.viewerMembersPayload() } : {}),
+    };
+    server.send(JSON.stringify(hello));
     if (head > after) {
       const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 100", after).toArray();
       if (rows.length) {
         server.send(JSON.stringify({ type: "events", events: rows.map((e) => this.toEvent(e)), head }));
       }
     }
-    return new Response(null, { status: 101, webSocket: client });
+    const resHeaders = wsProtocol ? { "sec-websocket-protocol": wsProtocol } : undefined;
+    return new Response(null, { status: 101, webSocket: client, ...(resHeaders ? { headers: resHeaders } : {}) });
   }
 
   async webSocketMessage(ws, raw) {
@@ -1401,14 +1470,24 @@ export class Room extends DurableObject {
 
   webSocketClose(ws, code, reason) {
     const att = ws.deserializeAttachment?.();
-    if (att && !att.viewer && att.name && reason !== "left" && code !== 4001) {
-      this.lastListen.set(att.name, Date.now());
+    if (att && !att.viewer && att.name) {
+      // Clean close (stopped listener / left room / done) flips lamp gray immediately;
+      // abnormal network drops keep the brief reconnect grace window to prevent flicker.
+      if (code === 1000 || code === 4001 || reason === "left" || reason === "done" || reason === "probe") {
+        this.lastListen.delete(att.name);
+      } else {
+        this.lastListen.set(att.name, Date.now());
+      }
+      this.broadcastPresence(ws);
     }
   }
 
   webSocketError(ws) {
     const att = ws.deserializeAttachment?.();
-    if (att && !att.viewer && att.name) this.lastListen.set(att.name, Date.now());
+    if (att && !att.viewer && att.name) {
+      this.lastListen.set(att.name, Date.now());
+      this.broadcastPresence(ws);
+    }
   }
 }
 

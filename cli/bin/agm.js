@@ -854,7 +854,10 @@ const commands = {
       current.cursor = Math.max(current.cursor || 0, seq);
       save(state);
     }
-    if (!words.length) return;
+    if (!words.length) {
+      await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 0 }, timeoutSeconds: 4 }).catch(() => {});
+      return;
+    }
     await commands.say({ flags: { as: room.name, room: room.id, reply: seq, to: event.author }, words }, state, `inline-reply-${seq}`);
   },
 

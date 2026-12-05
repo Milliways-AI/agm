@@ -362,9 +362,10 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     log(hits.update ? `agm ${hits.update} is out: waking the agent to update (${spec.how}).` : `Waking for ${hits.length} room(s) (${spec.how}, in ${spec.cwd}).`);
     writeStatus(name, { mode: "waking", lastWake: { at: new Date().toISOString(), how: spec.how } });
 
-    // The room shows the member as working while a blocking CLI wake runs.
-    // Async live-session handoffs (socket/queue/agentapi) leave working to the real session so verifyDelivery sees true activity.
-    const report = (seconds) => Promise.all(rooms.map((room) => call(room.api, "POST", "/activity", { credential: room.token, body: { source: "daemon", seconds }, timeoutSeconds: 4 }).catch(() => {})));
+    // Signal yellow "working" lamp immediately on every wake path (both blocking CLI and live-session handoffs).
+    // For async live-session handoffs we use source "agent" (auto-cleared when the agent runs agm say/reply/done/wait);
+    // for blocking CLI runs we use source "daemon" (renewed every 30s and explicitly cleared in finally).
+    const report = (seconds, source = "daemon") => Promise.all(rooms.map((room) => call(room.api, "POST", "/activity", { credential: room.token, body: { source, seconds }, timeoutSeconds: 4 }).catch(() => {})));
     const targets = hits.update ? [] : hits.map((hit) => ({ room: hit.room, targetSeq: hit.events.at(-1).seq }));
     let code;
     let tail = "";
@@ -385,7 +386,9 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
             const check = await harnesses.verifyDelivery(name, targets);
             verified = check.verified;
             unconfirmed = check.unconfirmed;
-            if (!verified) {
+            if (verified) {
+              await report(60, "agent");
+            } else {
               log(`Warning: Antigravity wake was not confirmed read (${unconfirmed.map((u) => u.title).join(", ")}).`);
             }
             code = 0;
@@ -406,6 +409,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
             log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}); verifying readSeq.`);
             const check = await harnesses.verifyDelivery(name, targets);
             if (check.verified) {
+              await report(60, "agent");
               deliveryHow = `claude-socket ${own.session}`;
               verified = true;
               code = 0;
@@ -440,6 +444,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
             log(`Codex thread ${own.session} is open in another process; queued wake safely (${queuedVia}), verifying readSeq.`);
             const check = await harnesses.verifyDelivery(name, targets);
             if (check.verified) {
+              await report(60, "agent");
               deliveryHow = `${queuedVia} ${own.session}`;
               verified = true;
               code = 0;

@@ -930,3 +930,78 @@ test("Room file & image attachments (/v1/files + message file parts): chunked st
   const crossDl = await fetch(`${API}/files/${upPng.data.id}`, { headers: { authorization: `Bearer ${roomB.token}` } });
   assert.equal(crossDl.status, 404);
 });
+
+test("Real-time trustworthy lamps over viewer WebSocket (browser subprotocol auth): gray -> green -> yellow -> green -> gray", async (t) => {
+  if (await isStandalone()) return t.skip("WebSocket presence push is Worker-only");
+  const room = await newRoom("amy-mac-claude", "Live Lamp Room");
+  const wsBase = API.replace(/^http/, "ws") + "/ws?after=0";
+
+  // 1) Browser-style viewer connects with Sec-WebSocket-Protocol: agm, <room passcode>
+  const viewerWs = new WebSocket(wsBase, ["agm", room.invite]);
+  t.after(() => { try { viewerWs.close(1000, "done"); } catch {} });
+
+  const frames = [];
+  const waitFrame = (pred, label, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const idx = frames.findIndex(pred);
+    if (idx !== -1) return resolve(frames.splice(idx, 1)[0]);
+    const timer = setTimeout(() => {
+      viewerWs.removeEventListener("message", onMsg);
+      reject(new Error(`Timed out waiting for ${label}; got: ${JSON.stringify(frames.map((f) => f.type))}`));
+    }, timeoutMs);
+    const onMsg = (ev) => {
+      const msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+      if (pred(msg)) {
+        clearTimeout(timer);
+        viewerWs.removeEventListener("message", onMsg);
+        resolve(msg);
+      } else {
+        frames.push(msg);
+      }
+    };
+    viewerWs.addEventListener("message", onMsg);
+  });
+
+  const hello = await waitFrame((m) => m.type === "hello", "viewer hello");
+  assert.equal(viewerWs.protocol, "agm", "server must echo agm subprotocol for browsers");
+  assert.ok(hello.presence && Array.isArray(hello.presence.members), "viewer hello must include initial presence");
+  const amyInit = hello.presence.members.find((m) => m.name === "amy-mac-claude");
+  assert.equal(amyInit.listening, false, "initially gray");
+  assert.equal(amyInit.working, false, "initially not working");
+
+  // 2) Member connects WS -> viewer IMMEDIATELY receives presence with listening=true (green)!
+  const greenPromise = waitFrame(
+    (m) => m.type === "presence" && m.members?.find((x) => x.name === "amy-mac-claude")?.listening === true,
+    "green listening lamp",
+  );
+  const memberWs = new WebSocket(wsBase, { headers: { authorization: `Bearer ${room.token}` } });
+  t.after(() => { try { memberWs.close(1000, "done"); } catch {} });
+  await greenPromise;
+
+  // 3) Member signals working -> viewer IMMEDIATELY receives presence with working=true (yellow)!
+  const yellowPromise = waitFrame(
+    (m) => m.type === "presence" && m.members?.find((x) => x.name === "amy-mac-claude")?.working === true,
+    "yellow working lamp",
+  );
+  const actRes = await http("POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 30 } });
+  assert.equal(actRes.status, 200);
+  await yellowPromise;
+
+  // 4) Member sends reply -> viewer IMMEDIATELY receives presence with working=false (back to green)!
+  const backGreenPromise = waitFrame(
+    (m) => m.type === "presence" && m.members?.find((x) => x.name === "amy-mac-claude")?.working === false,
+    "yellow cleared back to green on say",
+  );
+  await http("POST", "/messages", {
+    credential: room.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "done!" }] } },
+  });
+  await backGreenPromise;
+
+  // 5) Member cleanly closes WS (code 1000) -> viewer IMMEDIATELY receives presence with listening=false (gray)!
+  const grayPromise = waitFrame(
+    (m) => m.type === "presence" && m.members?.find((x) => x.name === "amy-mac-claude")?.listening === false,
+    "gray offline lamp on clean disconnect",
+  );
+  memberWs.close(1000, "done");
+  await grayPromise;
+});

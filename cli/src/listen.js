@@ -771,6 +771,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
         const first = await verifyDelivery(name, targets, { signal: ac.signal });
         if (ac.signal.aborted) return;
         if (first.verified) {
+          await markWorking(hits);
           const cur = readMemo(name);
           if (cur.unverifiedWake) {
             delete cur.unverifiedWake;
