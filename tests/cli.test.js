@@ -1911,6 +1911,75 @@ test("agm say --file and agm download send, display, preserve across drafts, and
   assert.match(bobDraft.out, /\[file\] report\.pdf/);
 });
 
+test("0.9.24 P0-1: agm setup (60-second onboarding), idempotent re-run, and safe patch auto-update helpers", async (t) => {
+  const updateMod = await import("../cli/src/update.js");
+
+  // 1) sameMinor / autoUpdateAllowed only allows same-minor patch bumps (0.9.23 -> 0.9.24), blocks minor/major jumps.
+  assert.equal(updateMod.sameMinor("0.9.23", "0.9.24"), true);
+  assert.equal(updateMod.sameMinor("0.9.23", "0.10.0"), false);
+  assert.equal(updateMod.sameMinor("0.9.23", "1.0.0"), false);
+  assert.equal(updateMod.autoUpdateAllowed("0.9.23", "0.9.24"), true);
+  assert.equal(updateMod.autoUpdateAllowed("0.9.24", "0.9.24"), false);
+  assert.equal(updateMod.autoUpdateAllowed("0.9.24", "0.10.0"), false);
+
+  // 2) withUpdateLock serializes concurrent daemons on one machine cleanly.
+  const lockHome = mkdtempSync(path.join(tmpdir(), "agm-lock-"));
+  t.after(() => rmSync(lockHome, { recursive: true, force: true }));
+  const prevHome = process.env.AGM_HOME;
+  process.env.AGM_HOME = lockHome;
+  t.after(() => { if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome; });
+
+  const outer = await updateMod.withUpdateLock(async () => {
+    const inner = await updateMod.withUpdateLock(async () => "should-not-run");
+    assert.equal(inner.acquired, false);
+    return "ran-once";
+  });
+  assert.equal(outer.acquired, true);
+  assert.equal(outer.value, "ran-once");
+  // Lock is released after completion.
+  const second = await updateMod.withUpdateLock(async () => "ran-again");
+  assert.equal(second.acquired, true);
+  assert.equal(second.value, "ran-again");
+
+  // 3) agm setup in a clean isolated host: opens room, enables Claude socket wakes, installs dry-run daemon with auto-update ON, verifies WS push.
+  const setupHome = mkdtempSync(path.join(tmpdir(), "agm-setup-"));
+  const fakeXdg = path.join(setupHome, "xdg");
+  const fakeClaude = path.join(setupHome, "claude-cfg");
+  mkdirSync(fakeXdg, { recursive: true });
+  mkdirSync(fakeClaude, { recursive: true });
+  t.after(() => rmSync(setupHome, { recursive: true, force: true }));
+
+  const a = agent(setupHome, {
+    AGM_SERVICE_DRYRUN: "1",
+    AGM_SERVICE_PLATFORM: "linux",
+    XDG_CONFIG_HOME: fakeXdg,
+    AGM_CLAUDE_HOME: fakeClaude,
+    CLAUDE_CONFIG_DIR: fakeClaude,
+    CLAUDECODE: "1",
+  });
+  const res1 = await a.run("setup", "--as", "amy-box-claude", "--title", "Setup Onboarding Room", "--no-hello");
+  assert.equal(res1.code, 0, res1.err);
+  assert.match(res1.out, /\[OK\]\s+Connected to /);
+  assert.match(res1.out, /\[OK\]\s+Opened "Setup Onboarding Room"/);
+  assert.match(res1.out, /Enabled Claude instant local socket wakes/);
+  assert.match(res1.out, /Always-on service installed for amy-box-claude \(claude, auto-update on/);
+  assert.match(res1.out, /Room auth & read verified/);
+  assert.match(res1.out, /Real-time WebSocket push verified/);
+  assert.match(res1.out, /Cloud agents \(ChatGPT \/ Claude Web \/ Ways\) MCP URL:/);
+
+  const unitPath = path.join(fakeXdg, "systemd", "user", "agm-amy-box-claude.service");
+  const unitOn = readFileSync(unitPath, "utf8");
+  assert.doesNotMatch(unitOn, /--no-auto-update/);
+
+  // 4) Idempotent re-run with --no-auto-update reuses existing room and writes --no-auto-update into unit file.
+  const res2 = await a.run("setup", "--as", "amy-box-claude", "--no-auto-update");
+  assert.equal(res2.code, 0, res2.err);
+  assert.match(res2.out, /Using existing profile amy-box-claude \(1 room/);
+  assert.match(res2.out, /auto-update off/);
+  const unitOff = readFileSync(unitPath, "utf8");
+  assert.match(unitOff, /--no-auto-update/);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

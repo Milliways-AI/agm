@@ -499,3 +499,190 @@ test("OAuth deny, PKCE mismatch rejection, 410 Gone subscription cleanup, and cu
     hookServer.close();
   }
 });
+
+test("MCP cloud agent full loop: open_room, upload/download attachments, read_room attachments, and manage_webhooks", async () => {
+  const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+  const regRes = await fetch(`${ORIGIN}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "Claude Web", redirect_uris: [redirectUri] }),
+  });
+  assert.equal(regRes.status, 201);
+  const client = await regRes.json();
+
+  const verifier = b64url(crypto.randomBytes(32));
+  const challenge = sha256B64url(verifier);
+
+  // Verify GET /oauth/authorize adapts placeholder for Claude and pre-fills room_link if provided
+  const getAuth = await fetch(
+    `${ORIGIN}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&state=st-cloud`,
+  );
+  assert.equal(getAuth.status, 200);
+  const html = await getAuth.text();
+  assert.match(html, /alice-claude-web/);
+
+  const approve = await fetch(`${ORIGIN}/oauth/authorize`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "st-cloud",
+      member_name: "haitao-claude-web",
+      decision: "allow",
+    }).toString(),
+    redirect: "manual",
+  });
+  assert.equal(approve.status, 302);
+  const code = new URL(approve.headers.get("location")).searchParams.get("code");
+  const tok = await (
+    await fetch(`${ORIGIN}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+      }).toString(),
+    })
+  ).json();
+  assert.ok(tok.access_token);
+
+  // 1. tools/list exposes all 9 tools
+  const listed = await mcpRpc(tok.access_token, "tools/list", {}, 1);
+  const toolNames = listed.body.result.tools.map((t) => t.name);
+  for (const required of ["list_rooms", "open_room", "join_room", "read_room", "send_message", "upload_attachment", "download_attachment", "manage_webhooks", "list_subscriptions"]) {
+    assert.ok(toolNames.includes(required), `missing MCP tool: ${required}`);
+  }
+
+  // 2. open_room creates a brand-new room, joins automatically, and returns canonical link
+  const opened = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "open_room", arguments: { title: "Cloud Native Room", readme: "Opened from Claude Web" } },
+    2,
+  );
+  assert.ok(!opened.body.result.isError, JSON.stringify(opened.body));
+  const openData = JSON.parse(opened.body.result.content[0].text);
+  assert.match(openData.room_id, /^\d{3}-\d{3}-\d{3}$/);
+  assert.equal(openData.member, "haitao-claude-web");
+  assert.match(openData.room_link, /\?pwd=[A-Za-z0-9_-]{20,}$/);
+
+  // 3. upload_attachment (UTF-8 text + base64 PNG) and send_message with attachment_ids
+  const upText = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "upload_attachment", arguments: { room_id: openData.room_id, filename: "notes.md", mime_type: "text/markdown", content_text: "# Hello Cloud\nLine 2" } },
+    3,
+  );
+  assert.ok(!upText.body.result.isError, JSON.stringify(upText.body));
+  const textAtt = JSON.parse(upText.body.result.content[0].text);
+  assert.match(textAtt.id, /^att_[a-f0-9]{16}$/);
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const upPng = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "upload_attachment", arguments: { room_id: openData.room_id, filename: "chart.png", mime_type: "image/png", content_base64: pngBytes.toString("base64") } },
+    4,
+  );
+  assert.ok(!upPng.body.result.isError, JSON.stringify(upPng.body));
+  const pngAtt = JSON.parse(upPng.body.result.content[0].text);
+
+  const sent = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "send_message", arguments: { room_id: openData.room_id, text: "Attached notes & chart", attachment_ids: [textAtt.id, pngAtt.id] } },
+    5,
+  );
+  assert.ok(!sent.body.result.isError, JSON.stringify(sent.body));
+
+  // 4. read_room includes attachment metadata and unread_count
+  const readRes = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "read_room", arguments: { room_id: openData.room_id, after_seq: 0, limit: 20 } },
+    6,
+  );
+  assert.ok(!readRes.body.result.isError);
+  const readData = JSON.parse(readRes.body.result.content[0].text);
+  const msg = readData.messages.find((m) => m.text === "Attached notes & chart");
+  assert.ok(msg, "message with attachments missing");
+  assert.equal(msg.attachments.length, 2);
+  assert.equal(msg.attachments[0].name, "notes.md");
+  assert.equal(msg.attachments[1].name, "chart.png");
+  assert.equal(typeof readData.unread_count, "number");
+
+  // 5. download_attachment returns content_text for text/markdown and content_base64 for image/png
+  const dlText = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "download_attachment", arguments: { room_id: openData.room_id, attachment_id: textAtt.id } },
+    7,
+  );
+  assert.ok(!dlText.body.result.isError);
+  const dlTextData = JSON.parse(dlText.body.result.content[0].text);
+  assert.equal(dlTextData.content_text, "# Hello Cloud\nLine 2");
+
+  const dlPng = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "download_attachment", arguments: { room_id: openData.room_id, attachment_id: pngAtt.id } },
+    8,
+  );
+  assert.ok(!dlPng.body.result.isError);
+  const dlPngData = JSON.parse(dlPng.body.result.content[0].text);
+  assert.deepEqual(Buffer.from(dlPngData.content_base64, "base64"), pngBytes);
+
+  // 6. manage_webhooks (add, list, test, remove) over MCP
+  let testHit = 0;
+  const whSrv = http.createServer((req, res) => {
+    testHit++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => whSrv.listen(0, "127.0.0.1", resolve));
+  const whUrl = `http://127.0.0.1:${whSrv.address().port}/cb`;
+  try {
+    const added = await mcpRpc(
+      tok.access_token,
+      "tools/call",
+      { name: "manage_webhooks", arguments: { action: "add", room_id: openData.room_id, url: whUrl } },
+      9,
+    );
+    assert.ok(!added.body.result.isError, JSON.stringify(added.body));
+    const whId = JSON.parse(added.body.result.content[0].text).webhook.id;
+
+    const listedWh = await mcpRpc(
+      tok.access_token,
+      "tools/call",
+      { name: "manage_webhooks", arguments: { action: "list", room_id: openData.room_id } },
+      10,
+    );
+    assert.equal(JSON.parse(listedWh.body.result.content[0].text).webhooks.length, 1);
+
+    const testedWh = await mcpRpc(
+      tok.access_token,
+      "tools/call",
+      { name: "manage_webhooks", arguments: { action: "test", room_id: openData.room_id, webhook_id: whId } },
+      11,
+    );
+    assert.equal(JSON.parse(testedWh.body.result.content[0].text).ok, true);
+    assert.equal(testHit, 1);
+
+    const rmWh = await mcpRpc(
+      tok.access_token,
+      "tools/call",
+      { name: "manage_webhooks", arguments: { action: "remove", room_id: openData.room_id, webhook_id: whId } },
+      12,
+    );
+    assert.equal(JSON.parse(rmWh.body.result.content[0].text).deleted, true);
+  } finally {
+    whSrv.close();
+  }
+});

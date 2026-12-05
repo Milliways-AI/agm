@@ -16,10 +16,11 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { call } from "./api.js";
+import { call, DEFAULT_API } from "./api.js";
 import { load } from "./state.js";
 import * as listening from "./listen.js";
 import * as harnesses from "./harnesses.js";
+import * as update from "./update.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
@@ -258,11 +259,14 @@ function runNotify(notifyCmd, workdir, env) {
 }
 
 // The service itself. Runs until the system stops it.
-export async function serve(name, { agent, run, roomOnly = false, noResume = false, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
+export async function serve(name, { agent, run, roomOnly = false, noResume = false, autoUpdate = true, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
   const stateDir = dir();
+  const autoUpdateEnabled = autoUpdate && process.env.AGM_NO_AUTO_UPDATE !== "1";
+  const autoUpdateFailed = new Map(); // version -> timestamp of last failed attempt
+  const AUTO_UPDATE_BACKOFF_MS = 30 * 60 * 1000;
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
-  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, ...(notifyCmd ? { notifyCmd } : {}), workdir });
+  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
   const quit = () => {
     writeStatus(name, { pid: null, stopped: new Date().toISOString() });
     process.exit(0);
@@ -271,7 +275,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
   // Behind a proxy agm runs itself again as a child (see agm.js); end with the process the system watches.
   const parent = process.ppid;
   setInterval(() => process.ppid !== parent && quit(), 3000).unref();
-  log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} when someone talks to it.`);
+  log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} (auto-update: ${autoUpdateEnabled ? "on" : "off"}) when someone talks to it.`);
 
   let stepped = null;
   let failures = 0;
@@ -295,6 +299,61 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
 
     const hits = await listening.nextWake(name, { all, every, maxPerHour, maxExchanges, log, outstanding: new Map(), yieldTo: () => sessionHasIt(name) });
     if (!hits || hits.yielded) continue;
+
+    // Safe idle self-update: apply same-minor patch releases directly via npm without waking the LLM agent.
+    if (hits.update) {
+      const target = hits.update;
+      let onDisk;
+      try { onDisk = update.own(); } catch { onDisk = null; }
+      if (onDisk && !update.newer(target, onDisk)) {
+        log(`agm on disk is already ${onDisk} (target ${target}); restarting service.`);
+        quit();
+      }
+      const roomsNow = Object.values(load().profiles?.[name]?.rooms || {});
+      const origin = new URL(roomsNow[0]?.api || process.env.AGM_API || DEFAULT_API).origin;
+      const canSelfUpdate = autoUpdateEnabled && onDisk && update.autoUpdateAllowed(onDisk, target) && !!update.plan(origin);
+      if (canSelfUpdate) {
+        const prevFail = autoUpdateFailed.get(target) || 0;
+        if (Date.now() - prevFail < AUTO_UPDATE_BACKOFF_MS) {
+          log(`Auto-update to ${target} is in backoff after a recent failure; skipping for now.`);
+          continue;
+        }
+        writeStatus(name, { mode: "updating" });
+        log(`Auto-updating agm ${onDisk} -> ${target} (same-minor patch release, idle daemon)...`);
+        const locked = await update.withUpdateLock(async () => {
+          const freshDisk = update.own();
+          if (!update.newer(target, freshDisk)) return { alreadyUpdated: true, before: onDisk, after: freshDisk };
+          return update.runQuiet(origin);
+        });
+        if (!locked.acquired) {
+          log("Another agm service on this machine is updating right now; waiting 15s and checking again.");
+          await sleep(15000);
+          let afterWait;
+          try { afterWait = update.own(); } catch { afterWait = null; }
+          if (afterWait && !update.newer(target, afterWait)) {
+            log(`agm was updated to ${afterWait} by sibling service; restarting.`);
+            quit();
+          }
+          // Allow next check if sibling failed
+          const prev = listening.memo(name);
+          listening.commit(name, { ...prev, updateTold: undefined });
+          continue;
+        }
+        const res = locked.value;
+        if (res?.alreadyUpdated || (res?.ok && update.newer(res.after, res.before))) {
+          const toVer = res.after;
+          log(`Auto-updated agm ${res.before} -> ${toVer}; restarting service so the new version runs.`);
+          writeStatus(name, { mode: "watching", lastAutoUpdate: { at: new Date().toISOString(), from: res.before, to: toVer } });
+          quit();
+        }
+        autoUpdateFailed.set(target, Date.now());
+        log(`Auto-update to ${target} failed (${res?.error || "unknown"}). Will retry after 30m. Continuing to watch rooms.`);
+        writeStatus(name, { mode: "watching", lastAutoUpdateError: { at: new Date().toISOString(), target, error: res?.error || "unknown" } });
+        continue;
+      }
+      log(`agm ${target} is out (current ${onDisk || "unknown"}); ${!autoUpdateEnabled ? "auto-update is disabled" : !update.sameMinor(onDisk || "", target) ? "minor/major version jump requires manual agm update" : "not an npm install"}. Run \`agm update\` when ready.`);
+      continue;
+    }
 
     const own = run || noResume || failures > 0 ? null : ownSession(name, agent);
     const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
@@ -480,7 +539,7 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
 const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
@@ -514,7 +573,7 @@ const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""')
 const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
 const escapeVbs = (text) => String(text).replace(/"/g, '""');
 
-export function install(script, name, { agent, run, roomOnly, noResume, notifyCmd, workdir, every, maxPerHour }) {
+export function install(script, name, { agent, run, roomOnly, noResume, autoUpdate = true, notifyCmd, workdir, every, maxPerHour }) {
   if (!run && !SUPPORTED_AGENTS.includes(agent)) {
     throw new Error(`Say which agent the service wakes: agm daemon install --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
   }
@@ -522,6 +581,7 @@ export function install(script, name, { agent, run, roomOnly, noResume, notifyCm
   const args = [process.execPath, script, "daemon", "--service", "--as", name, ...(run ? ["--run", run] : ["--agent", agent]), "--workdir", workdir];
   if (roomOnly) args.push("--room-only");
   if (noResume) args.push("--no-resume");
+  if (autoUpdate === false) args.push("--no-auto-update");
   if (notifyCmd) args.push("--notify-cmd", notifyCmd);
   if (every) args.push("--every", String(every));
   if (maxPerHour) args.push("--max-per-hour", String(maxPerHour));
@@ -691,6 +751,7 @@ export function describe(name) {
   const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}${found.lastWake.verified === false ? ", unconfirmed" : ""}`}).` : "";
   const pending = harnesses.unresolvedWake(found.unverifiedWake, load(), name);
   const warn = pending ? ` Warning: wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
-  const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : "it is watching the rooms and will wake the agent";
-  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}${found.noResume ? ", always starting fresh sessions" : ""}.${last}${warn} Log: ${serviceLog(name)}`;
+  const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : found.mode === "updating" ? "it is auto-updating agm" : "it is watching the rooms and will wake the agent";
+  const autoNote = found.autoUpdate === false ? ", auto-update off" : ", auto-update on";
+  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}${found.noResume ? ", always starting fresh sessions" : ""}${autoNote}.${last}${warn} Log: ${serviceLog(name)}`;
 }

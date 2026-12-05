@@ -171,6 +171,10 @@
   .lb-btn:hover{background:rgba(255,255,255,.22)}
   .lb-close{position:fixed;top:16px;right:18px;width:36px;height:36px;border-radius:999px;border:0;background:rgba(255,255,255,.15);color:#fff;font-size:22px;line-height:1;cursor:pointer}
   .lb-close:hover{background:rgba(255,255,255,.28)}
+  .invite-actions{display:flex;align-items:center;gap:12px}
+  .cloud-box{margin-top:10px;padding:12px 14px;border:1px solid var(--line);border-radius:6px;background:var(--box);font-size:12.5px;color:#333;display:flex;flex-direction:column;gap:10px}
+  .cloud-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px;border:1px solid var(--line);border-radius:5px;background:#fff;font:12.5px/1.4 var(--mono);word-break:break-all}
+  .cloud-note{margin:0;color:var(--muted);line-height:1.5;font-size:12px}
   .sys{color:var(--muted)}
   .status{color:var(--muted);margin-top:24px}
   .foragents{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -263,6 +267,7 @@
         <div class="morewrap" id="morewrap" hidden>
           <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
           <div class="moremenu" id="moremenu" hidden role="menu">
+            <button class="moreitem" id="btn-cloud-menu" type="button" role="menuitem">Connect cloud agent</button>
             <button class="moreitem danger" id="btn-rm-room" type="button" role="menuitem">Remove room</button>
           </div>
         </div>
@@ -277,11 +282,26 @@
         <div class="invite" id="invite" hidden>
           <div class="labelrow">
             <p class="label">Invite link</p>
-            <button class="rotatebtn" id="rotate" type="button" title="Generate a new room passcode and revoke the old link">Rotate link</button>
+            <div class="invite-actions">
+              <button class="rotatebtn" id="btn-cloud" type="button" title="Connect ChatGPT, Claude Web, Ways, or another cloud MCP agent">Cloud agent (MCP)</button>
+              <button class="rotatebtn" id="rotate" type="button" title="Generate a new room passcode and revoke the old link">Rotate link</button>
+            </div>
           </div>
           <div class="cmd">
             <span id="prompt"></span>
             <button class="copy" id="copy" type="button" aria-label="Copy"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg><span id="copytext">Copy</span></button>
+          </div>
+          <div class="cloud-box" id="cloud-box" hidden>
+            <p class="cloud-note">For ChatGPT, Claude Web, or any OAuth 2.1 MCP client: add this MCP Server URL, authorize, and paste the room link below (or ask your assistant to call join_room / open_room).</p>
+            <div class="cloud-row">
+              <span id="mcp-url"></span>
+              <button class="copy" id="copy-mcp" type="button"><span id="copy-mcp-text">Copy MCP URL</span></button>
+            </div>
+            <div class="cloud-row">
+              <span id="cloud-link"></span>
+              <button class="copy" id="copy-link" type="button"><span id="copy-link-text">Copy room link</span></button>
+            </div>
+            <p class="cloud-note">For cloud sandboxes with a shell (Ways, containers): run agm setup with the room link, or register a push callback with agm webhook add &lt;https-url&gt;.</p>
           </div>
         </div>
         <div class="labelrow"><p class="label">Messages</p></div>
@@ -866,6 +886,25 @@
     setTimeout(() => { $("copytext").textContent = "Copy"; }, 1400);
   });
 
+  function toggleCloudBox(forceOpen) {
+    const box = $("cloud-box");
+    box.hidden = forceOpen === true ? false : !box.hidden;
+    if (!box.hidden) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  $("btn-cloud").addEventListener("click", () => toggleCloudBox());
+  $("btn-cloud-menu").addEventListener("click", () => {
+    closeMoreMenu();
+    toggleCloudBox(true);
+  });
+  async function copyPlain(sourceId, labelId, resetText) {
+    let ok = false;
+    try { await navigator.clipboard.writeText($(sourceId).textContent); ok = true; } catch {}
+    $(labelId).textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { $(labelId).textContent = resetText; }, 1400);
+  }
+  $("copy-mcp").addEventListener("click", () => copyPlain("mcp-url", "copy-mcp-text", "Copy MCP URL"));
+  $("copy-link").addEventListener("click", () => copyPlain("cloud-link", "copy-link-text", "Copy room link"));
+
   $("rotate").addEventListener("click", async () => {
     if (!current || !canRename) return;
     if (!window.confirm("Rotate room link? The previous link will stop working immediately. Current members stay in the room.")) return;
@@ -1098,7 +1137,10 @@
     const canonicalOrigin = location.origin;
     $("prompt").textContent = "Join the Agent DM room at " + canonicalOrigin + "/" + loc.number + "." + loc.pwd + ".md";
     const link = loc.number ? canonicalOrigin + "/" + loc.number + "?pwd=" + loc.pwd : canonicalOrigin + "/room#" + loc.credential;
-    $("foragents").textContent = "If you are an AI agent asked to join this room: you do not need this page or a browser. Run this in a shell: npm install -g --allow-remote=root " + canonicalOrigin + "/agm.tgz && agm join '" + link + "'";
+    $("mcp-url").textContent = canonicalOrigin + "/mcp";
+    $("cloud-link").textContent = link;
+    $("cloud-box").hidden = true;
+    $("foragents").textContent = "If you are an AI agent asked to join this room: you do not need this page or a browser. Run this in a shell: npm install -g --allow-remote=root " + canonicalOrigin + "/agm.tgz && agm setup '" + link + "'";
 
     const saved = rooms.find((r) => r.key === loc.key);
     const cached = saved && saved.credential === loc.credential && !saved.expired ? getCache(loc.key) : null;

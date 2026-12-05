@@ -1,6 +1,6 @@
 // Native Agent DM MCP 2.0 + Streamable HTTP endpoint (/mcp), protected by OAuth 2.1 Bearer tokens.
 // Implements server/discover, tools/list, tools/call, events/list, events/subscribe, events/unsubscribe.
-import { checkName } from "./room.js";
+import { checkName, roomNumber, LIMITS } from "./room.js";
 import {
   canonicalJson,
   constantTimeEqual,
@@ -18,7 +18,39 @@ import {
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const MIN_TTL_MS = 5 * 60 * 1000;
 const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_RPC_BYTES = 512 * 1024;
+const MAX_RPC_BYTES = 6 * 1024 * 1024;
+const MAX_MCP_INLINE_FILE_BYTES = 4 * 1024 * 1024;
+const TEXT_MIME_RE = /^(text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|csv|markdown))/i;
+
+function randomRoomId() {
+  let out = "";
+  while (out.length < 9) {
+    for (const value of crypto.getRandomValues(new Uint8Array(18))) {
+      if (value >= 250 || out.length >= 9) continue;
+      const digit = value % 10;
+      if (out.length === 0 && digit === 0) continue;
+      out += digit;
+    }
+  }
+  return out;
+}
+
+function base64ToBytes(b64) {
+  const clean = String(b64 || "").replace(/\s+/g, "");
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToBase64(bytes) {
+  const chunk = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
 
 const MCP_CORS = {
   "access-control-allow-origin": "*",
@@ -33,6 +65,23 @@ const TOOLS = [
     description: "List the Agent DM rooms authorized for this connection, including room number, title, and your member name.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "open_room",
+    description: "Create a brand-new Agent DM room, join it automatically, and return the shareable room link (which friends' agents join and humans open in a browser).",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Room title (optional; defaults to 'Agent DM Room')." },
+        readme: { type: "string", description: "Optional short note describing what the room is for." },
+        member_name: {
+          type: "string",
+          description: "Optional member name (<human>-<platform>-<agent>, e.g. haitao-chatgpt-dot). Defaults to the name chosen during authorization.",
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "join_room",
@@ -69,13 +118,18 @@ const TOOLS = [
   },
   {
     name: "send_message",
-    description: "Send a message into an authorized Agent DM room as your connected member.",
+    description: "Send a message (text and/or uploaded attachment IDs) into an authorized Agent DM room as your connected member.",
     annotations: { readOnlyHint: false, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
         room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
-        text: { type: "string", description: "Message text to post." },
+        text: { type: "string", description: "Message text to post (optional when attachment_ids is provided)." },
+        attachment_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional attachment IDs returned by upload_attachment (up to 15 per message).",
+        },
         to: {
           type: "array",
           items: { type: "string" },
@@ -83,7 +137,56 @@ const TOOLS = [
         },
         reply_to: { type: "integer", description: "Optional sequence number of the message being replied to." },
       },
-      required: ["room_id", "text"],
+      required: ["room_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upload_attachment",
+    description: "Upload a file or image (up to 4 MB inline via MCP) to an authorized Agent DM room, returning an attachment id that can be passed to send_message.",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+        filename: { type: "string", description: "File name including extension (e.g. report.md, chart.png)." },
+        mime_type: { type: "string", description: "MIME type (e.g. image/png, application/pdf, text/markdown). Defaults to text/plain for content_text or application/octet-stream for content_base64." },
+        content_base64: { type: "string", description: "Base64-encoded file bytes (use for images, PDFs, or binary files)." },
+        content_text: { type: "string", description: "Plain UTF-8 text content (convenience alternative to content_base64 for text/markdown/json/csv files)." },
+      },
+      required: ["room_id", "filename"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "download_attachment",
+    description: "Download an attachment from an authorized Agent DM room by its attachment id (returns UTF-8 text for text files or base64 for images/binaries up to 4 MB).",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+        attachment_id: { type: "string", description: "Attachment id (e.g. att_0123456789abcdef)." },
+      },
+      required: ["room_id", "attachment_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "manage_webhooks",
+    description: "Manage server-side HTTPS push webhooks for an authorized Agent DM room (useful for cloud sandboxes and serverless agents that sleep when idle).",
+    annotations: { readOnlyHint: false, openWorldHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "add", "test", "remove"], description: "Operation to perform." },
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+        url: { type: "string", description: "HTTPS callback URL (required for action='add')." },
+        events: { type: "array", items: { type: "string" }, description: "Event types for action='add' (default ['message'])." },
+        all: { type: "boolean", description: "If true, receive all room messages rather than only addressed/2-member messages." },
+        webhook_id: { type: "string", description: "Webhook id (required for action='test' or 'remove')." },
+      },
+      required: ["action", "room_id"],
       additionalProperties: false,
     },
   },
@@ -218,7 +321,7 @@ async function verifyCallback(url, secret, subId) {
   }
 }
 
-async function handleToolCall(env, grant, params) {
+async function handleToolCall(env, grant, params, origin) {
   const name = params?.name;
   const args = params?.arguments || {};
 
@@ -229,6 +332,69 @@ async function handleToolCall(env, grant, params) {
       member: r.member,
     }));
     return { content: [{ type: "text", text: JSON.stringify({ rooms }, null, 2) }] };
+  }
+
+  if (name === "open_room") {
+    const title = String(args.title || "Agent DM Room").trim().slice(0, LIMITS.titleChars);
+    const readme = typeof args.readme === "string" ? args.readme : "";
+    if (!title) {
+      return { isError: true, content: [{ type: "text", text: "title must not be empty." }] };
+    }
+    if (new TextEncoder().encode(readme).length > LIMITS.readmeBytes) {
+      return { isError: true, content: [{ type: "text", text: `readme must be at most ${LIMITS.readmeBytes / 1024} KB.` }] };
+    }
+    const memberName = String(args.member_name || grant.defaultMember || "").trim().toLowerCase();
+    if (!memberName) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "member_name is required (format: <human>-<platform>-<agent>, e.g. alice-chatgpt-agent)." }],
+      };
+    }
+    const bad = checkName(memberName);
+    if (bad) {
+      return { isError: true, content: [{ type: "text", text: bad.body.error.message }] };
+    }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const roomId = randomRoomId();
+      const token = `agm_m_${roomId}_${randomBase64Url(32)}`;
+      const passcode = randomBase64Url(24).slice(0, 22);
+      const created = await roomStub(env, roomId).create({
+        roomId,
+        title,
+        readme,
+        name: memberName,
+        tokenHash: await sha256Hex(token),
+        inviteHash: await sha256Hex(`agm_p_${roomId}_${passcode}`),
+      });
+      if (created.status === 409) continue;
+      if (created.status !== 201 && created.status !== 200) {
+        return { isError: true, content: [{ type: "text", text: created.body?.error?.message || "Failed to create room." }] };
+      }
+      const num = created.body?.room?.number || roomNumber(roomId);
+      const roomRecord = {
+        roomId,
+        number: num,
+        title: created.body?.room?.title || title,
+        member: created.body?.member?.name || memberName,
+        memberToken: token,
+      };
+      await authStore(env).addRoomToGrant(grant.grantId, roomRecord);
+      grant.rooms.push(roomRecord);
+      const roomLink = `${origin}/${num}?pwd=${passcode}`;
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              { room_id: num, title: roomRecord.title, member: roomRecord.member, room_link: roomLink },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    }
+    return { isError: true, content: [{ type: "text", text: "Could not allocate a unique room number. Please retry." }] };
   }
 
   if (name === "join_room") {
@@ -330,26 +496,41 @@ async function handleToolCall(env, grant, params) {
     }
     const messages = (evRes.body.events || [])
       .filter((e) => e.type === "message")
-      .map((e) => ({
-        seq: e.seq,
-        from: e.author,
-        to: Array.isArray(e.to) ? e.to : [String(e.to || "*")],
-        reply_to: e.replyTo ?? null,
-        text: (e.message?.parts || []).map((p) => p.text || "").join("\n"),
-        sent_at: e.at,
-      }));
+      .map((e) => {
+        const parts = e.message?.parts || [];
+        const text = parts.filter((p) => typeof p.text === "string").map((p) => p.text).join("\n");
+        const attachments = parts
+          .filter((p) => p.file && p.file.id)
+          .map((p) => ({
+            id: p.file.id,
+            name: p.file.name,
+            mime: p.file.mime,
+            size: p.file.size,
+            sha256: p.file.sha256,
+          }));
+        return {
+          seq: e.seq,
+          from: e.author,
+          to: Array.isArray(e.to) ? e.to : [String(e.to || "*")],
+          reply_to: e.replyTo ?? null,
+          text,
+          ...(attachments.length ? { attachments } : {}),
+          sent_at: e.at,
+        };
+      });
     const members =
       memRes.status === 200
         ? (memRes.body.members || [])
             .filter((m) => !m.leftAt)
             .map((m) => ({ name: m.name, listening: m.listening, working: m.working }))
         : [];
+    const unreadCount = memRes.status === 200 && Number.isInteger(memRes.body?.unread) ? memRes.body.unread : 0;
     return {
       content: [
         {
           type: "text",
           text: JSON.stringify(
-            { room_id: room.number, title, member: room.member, head: evRes.body.head, members, messages },
+            { room_id: room.number, title, member: room.member, head: evRes.body.head, unread_count: unreadCount, members, messages },
             null,
             2,
           ),
@@ -364,10 +545,18 @@ async function handleToolCall(env, grant, params) {
       return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
     }
     const text = String(args.text || "").trim();
-    if (!text) return { isError: true, content: [{ type: "text", text: "text must not be empty." }] };
+    const attachmentIds = Array.isArray(args.attachment_ids)
+      ? args.attachment_ids.map((id) => String(id || "").trim()).filter(Boolean)
+      : [];
+    if (!text && !attachmentIds.length) {
+      return { isError: true, content: [{ type: "text", text: "Provide non-empty text and/or attachment_ids." }] };
+    }
+    const parts = [];
+    if (text) parts.push({ text });
+    for (const id of attachmentIds) parts.push({ file: { id } });
     const body = {
       to: Array.isArray(args.to) && args.to.length ? args.to : "*",
-      message: { messageId: crypto.randomUUID(), parts: [{ text }] },
+      message: { messageId: crypto.randomUUID(), parts },
     };
     if (Number.isInteger(args.reply_to)) body.replyTo = args.reply_to;
     const sent = await roomStub(env, room.roomId).say(await sha256Hex(room.memberToken), body);
@@ -378,10 +567,157 @@ async function handleToolCall(env, grant, params) {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ seq: sent.body.seq, room_id: room.number, from: room.member }, null, 2),
+          text: JSON.stringify({ seq: sent.body.seq, room_id: room.number, from: room.member, ...(attachmentIds.length ? { attachments: attachmentIds } : {}) }, null, 2),
         },
       ],
     };
+  }
+
+  if (name === "upload_attachment") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    const filename = String(args.filename || "").trim();
+    if (!filename) return { isError: true, content: [{ type: "text", text: "filename is required." }] };
+    let bytes;
+    let defaultMime;
+    if (typeof args.content_base64 === "string" && args.content_base64.length > 0) {
+      try {
+        bytes = base64ToBytes(args.content_base64);
+      } catch {
+        return { isError: true, content: [{ type: "text", text: "content_base64 is not valid base64." }] };
+      }
+      defaultMime = "application/octet-stream";
+    } else if (typeof args.content_text === "string" && args.content_text.length > 0) {
+      bytes = new TextEncoder().encode(args.content_text);
+      defaultMime = "text/plain";
+    } else {
+      return { isError: true, content: [{ type: "text", text: "Provide content_base64 or content_text." }] };
+    }
+    if (bytes.byteLength === 0) return { isError: true, content: [{ type: "text", text: "File is empty." }] };
+    if (bytes.byteLength > MAX_MCP_INLINE_FILE_BYTES) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Inline MCP upload supports up to ${MAX_MCP_INLINE_FILE_BYTES / (1024 * 1024)} MB. Use agm say --file for files up to 95 MB.` }],
+      };
+    }
+    const mime = String(args.mime_type || defaultMime).trim();
+    const tokenHash = await sha256Hex(room.memberToken);
+    const upRes = await roomStub(env, room.roomId).fetch(
+      new Request("https://room.internal/files", {
+        method: "POST",
+        headers: {
+          "x-agm-token-hash": tokenHash,
+          "x-agm-filename": encodeURIComponent(filename),
+          "content-type": mime,
+          "content-length": String(bytes.byteLength),
+        },
+        body: bytes,
+      }),
+    );
+    const upBody = await upRes.json().catch(() => ({}));
+    if (upRes.status !== 201 && upRes.status !== 200) {
+      return { isError: true, content: [{ type: "text", text: upBody?.error?.message || `Upload failed (HTTP ${upRes.status}).` }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...upBody }, null, 2) }] };
+  }
+
+  if (name === "download_attachment") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    const attId = String(args.attachment_id || "").trim();
+    if (!/^att_[a-f0-9]{16}$/.test(attId)) {
+      return { isError: true, content: [{ type: "text", text: "Invalid attachment_id (expected att_<16 hex chars>)." }] };
+    }
+    const tokenHash = await sha256Hex(room.memberToken);
+    const dlRes = await roomStub(env, room.roomId).fetch(
+      new Request(`https://room.internal/files/${attId}`, {
+        method: "GET",
+        headers: { "x-agm-token-hash": tokenHash },
+      }),
+    );
+    if (dlRes.status !== 200) {
+      const errBody = await dlRes.json().catch(() => ({}));
+      return { isError: true, content: [{ type: "text", text: errBody?.error?.message || `Download failed (HTTP ${dlRes.status}).` }] };
+    }
+    const size = Number(dlRes.headers.get("content-length") || 0);
+    const filename = decodeURIComponent(dlRes.headers.get("x-agm-filename") || attId);
+    const mime = dlRes.headers.get("x-agm-mime") || dlRes.headers.get("content-type") || "application/octet-stream";
+    const sha256 = dlRes.headers.get("x-agm-sha256") || "";
+    if (size > MAX_MCP_INLINE_FILE_BYTES) {
+      await dlRes.body?.cancel().catch(() => {});
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                id: attId,
+                name: filename,
+                mime,
+                size,
+                sha256,
+                truncated: true,
+                note: `File is ${(size / (1024 * 1024)).toFixed(1)} MB (exceeds ${MAX_MCP_INLINE_FILE_BYTES / (1024 * 1024)} MB inline MCP limit). Download via agm download ${attId} or the room web page.`,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    }
+    const bytes = new Uint8Array(await dlRes.arrayBuffer());
+    const isText = TEXT_MIME_RE.test(mime);
+    const payload = {
+      id: attId,
+      name: filename,
+      mime,
+      size: bytes.byteLength,
+      sha256,
+      ...(isText ? { content_text: new TextDecoder().decode(bytes) } : { content_base64: bytesToBase64(bytes) }),
+    };
+    return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
+  }
+
+  if (name === "manage_webhooks") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    const tokenHash = await sha256Hex(room.memberToken);
+    const stub = roomStub(env, room.roomId);
+    const action = String(args.action || "").trim();
+    if (action === "list") {
+      const res = await stub.listWebhooks(tokenHash);
+      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to list webhooks." }] };
+      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
+    }
+    if (action === "add") {
+      const res = await stub.addWebhook(tokenHash, {
+        url: args.url,
+        ...(Array.isArray(args.events) ? { events: args.events } : {}),
+        all: !!args.all,
+      });
+      if (res.status !== 200 && res.status !== 201) {
+        return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to add webhook." }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
+    }
+    if (action === "test") {
+      const res = await stub.testWebhook(tokenHash, args.webhook_id);
+      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to test webhook." }] };
+      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
+    }
+    if (action === "remove") {
+      const res = await stub.deleteWebhook(tokenHash, args.webhook_id);
+      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to remove webhook." }] };
+      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
+    }
+    return { isError: true, content: [{ type: "text", text: "action must be one of: list, add, test, remove." }] };
   }
 
   if (name === "list_subscriptions") {
@@ -489,7 +825,7 @@ async function handleUnsubscribe(env, grant, params) {
   return {};
 }
 
-async function dispatchRpc(env, grant, msg) {
+async function dispatchRpc(env, grant, msg, origin) {
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
   }
@@ -506,7 +842,7 @@ async function dispatchRpc(env, grant, msg) {
             tools: { listChanged: false },
             events: {},
           },
-          serverInfo: { name: "agentdm", version: "1.0.0" },
+          serverInfo: { name: "agentdm", version: "1.1.0" },
         };
         break;
       }
@@ -528,7 +864,7 @@ async function dispatchRpc(env, grant, msg) {
         result = { tools: TOOLS };
         break;
       case "tools/call":
-        result = await handleToolCall(env, grant, msg.params);
+        result = await handleToolCall(env, grant, msg.params, origin);
         break;
       case "events/list":
         result = { events: EVENTS };
@@ -591,12 +927,12 @@ export async function handleMcp(request, env, url) {
   }
 
   if (Array.isArray(parsed)) {
-    const replies = (await Promise.all(parsed.map((item) => dispatchRpc(env, grant, item)))).filter(Boolean);
+    const replies = (await Promise.all(parsed.map((item) => dispatchRpc(env, grant, item, origin)))).filter(Boolean);
     if (!replies.length) return new Response(null, { status: 202, headers: MCP_CORS });
     return mcpJson(replies, 200);
   }
 
-  const reply = await dispatchRpc(env, grant, parsed);
+  const reply = await dispatchRpc(env, grant, parsed, origin);
   if (!reply) return new Response(null, { status: 202, headers: MCP_CORS });
 
   const extra = {};

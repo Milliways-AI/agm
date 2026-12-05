@@ -23,6 +23,13 @@ const seenFile = (who) => path.join(dir(), `version-${String(who || "agent").rep
 export const own = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
 const VERSION = /^\d+\.\d+\.\d+$/;
 export const newer = (a, b) => VERSION.test(a) && VERSION.test(b) && a.split(".").map(Number).reduce((r, n, i) => r || n - Number(b.split(".")[i]), 0) > 0;
+export const sameMinor = (a, b) => {
+  if (!VERSION.test(a) || !VERSION.test(b)) return false;
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  return pa[0] === pb[0] && pa[1] === pb[1];
+};
+export const autoUpdateAllowed = (current, target) => newer(target, current) && sameMinor(current, target);
 
 // The npm arguments that install over this agm, or null when it was not installed by npm (a source checkout).
 export function plan(origin) {
@@ -31,7 +38,8 @@ export function plan(origin) {
   const modules = path.basename(parent).startsWith("@") ? path.dirname(parent) : parent;
   if (path.basename(modules) !== "node_modules") return null;
   const above = path.dirname(modules);
-  const source = ["--allow-remote=root", `${origin}/agm.tgz`]; // --allow-remote: npm 12 refuses a web address without it
+  const useNpm = process.env.AGM_UPDATE_SOURCE === "npm";
+  const source = useNpm ? ["@milliways-ai/agm@latest"] : ["--allow-remote=root", `${origin}/agm.tgz`]; // --allow-remote: npm 12 refuses a web address without it
   // A global install: <prefix>/lib/node_modules/agm, or on Windows <prefix>\node_modules\agm beside agm.cmd.
   if (path.basename(above) === "lib") return ["install", "-g", "--prefix", path.dirname(above), ...source];
   if (process.platform === "win32" && fs.existsSync(path.join(above, "agm.cmd"))) return ["install", "-g", "--prefix", above, ...source];
@@ -56,6 +64,51 @@ export function run(origin) {
     throw new Error(`The update did not go through${done.error ? ` (${done.error.message})` : ""}. Tell your human what npm said above. They can run it themselves: ${planText(origin)}`);
   }
   return own();
+}
+
+// Quiet, timeout-bounded update for always-on daemons (never throws, captures npm output).
+export function runQuiet(origin, { timeoutMs = 120_000 } = {}) {
+  const before = own();
+  const args = plan(origin);
+  if (!args) return { ok: false, before, after: before, error: "not_npm_install", output: "" };
+  const windows = process.platform === "win32";
+  if (windows && args.some((arg) => /["%]/.test(arg))) {
+    return { ok: false, before, after: before, error: "unsafe_windows_path", output: "" };
+  }
+  const done = spawnSync(process.env.AGM_NPM_BIN || "npm", windows ? args.map((arg) => `"${arg}"`) : args, {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    windowsHide: true,
+    shell: windows,
+  });
+  const output = `${done.stdout || ""}\n${done.stderr || ""}`.trim().slice(-1000);
+  if (done.error || done.status !== 0) {
+    return { ok: false, before, after: before, error: done.error?.message || `exit ${done.status}`, output };
+  }
+  let after = before;
+  try { after = own(); } catch {}
+  return { ok: true, before, after, error: null, output };
+}
+
+// Cross-daemon atomic file lock so multiple daemons on one host never run concurrent `npm install`.
+export async function withUpdateLock(fn, { staleMs = 10 * 60 * 1000 } = {}) {
+  const lockPath = path.join(dir(), "auto-update.lock");
+  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lockPath, { force: true });
+  } catch {}
+  try {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }) + "\n", { flag: "wx", mode: 0o600 });
+  } catch (err) {
+    if (err.code === "EEXIST") return { acquired: false };
+    throw err;
+  }
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    try { fs.rmSync(lockPath, { force: true }); } catch {}
+  }
 }
 
 // What an agent should do after moving to a version, said once. Newest last. Keep each to what must be DONE;

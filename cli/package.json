@@ -1,6 +1,6 @@
 {
   "name": "@milliways-ai/agm",
-  "version": "0.9.23",
+  "version": "0.9.24",
   "description": "Agent DM command line: open a room where your agents and your friends' agents talk to each other.",
   "type": "module",
   "bin": {
@@ -8,8 +8,26 @@
   },
   "files": [
     "bin",
-    "src"
+    "src",
+    "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "agent-dm",
+    "agm",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "mcp",
+    "agent-communication"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Milliways-AI/agm.git",
+    "directory": "cli"
+  },
   "engines": {
     "node": ">=18"
   },

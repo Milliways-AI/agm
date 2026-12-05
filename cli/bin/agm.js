@@ -19,6 +19,7 @@ import * as harnesses from "../src/harnesses.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
+  agm setup ["<room link>"] [--agent claude|codex|gemini|opencode|antigravity] [--no-daemon] [--no-auto-update] [--no-verify]  60-second setup: join/open, configure hooks/permissions, install daemon, and verify
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup [--context <n>]      what is new since last time (plus up to n prior read messages; auto-5 in fresh daemon sessions)
@@ -35,7 +36,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --run "<cmd>"] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --run "<cmd>"] [--no-resume] [--no-auto-update] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]  server-side HTTP push for cloud/serverless agents
   agm webhook list | agm webhook test <id> | agm webhook remove <id>
@@ -85,7 +86,11 @@ function parseArgs(argv, command) {
   if (command === "daemon") {
     valueFlags.add("workdir");
     valueFlags.add("notify-cmd");
-    for (const name of ["service", "room-only", "no-resume"]) switches.add(name);
+    for (const name of ["service", "room-only", "no-resume", "no-auto-update"]) switches.add(name);
+  }
+  if (command === "setup") {
+    for (const name of ["title", "workdir", "notify-cmd"]) valueFlags.add(name);
+    for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify"]) switches.add(name);
   }
   if (command === "listen") {
     for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
@@ -443,6 +448,231 @@ async function armOnEntry(name, { restore = false } = {}) {
 }
 
 const commands = {
+  async setup({ flags, words }, state) {
+    const ok = (msg) => console.log(`[OK]     ${msg}`);
+    const warn = (msg) => console.log(`[WARN]   ${msg}`);
+    const info = (msg) => console.log(`[INFO]   ${msg}`);
+    const action = (msg) => console.log(`[ACTION] ${msg}`);
+
+    const own = update.own();
+    const text = words.join(" ").trim();
+    const linkMatch = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
+    const oldInvite = /agm_k_[a-z0-9]{8,32}_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
+    const origin = linkMatch ? linkMatch[1] : new URL(process.env.AGM_API || DEFAULT_API).origin;
+    const api = process.env.AGM_API || `${origin}/v1`;
+
+    // 1. Server reachability & CLI version check
+    try {
+      const serverInfo = await call(api, "GET", "/info", { timeoutSeconds: 8 });
+      if (serverInfo?.cli && update.newer(serverInfo.cli, own)) {
+        warn(`Connected to ${origin} (server ${serverInfo.cli}, local agm ${own} — run \`agm update\` to upgrade)`);
+      } else {
+        ok(`Connected to ${origin} (agm ${own})`);
+      }
+    } catch (err) {
+      throw new Error(`Could not reach ${api}: ${err.message}`);
+    }
+
+    // 2. Room membership (idempotent: reuse if already joined, join if link passed, or open a new room)
+    let name = flags.as || process.env.AGM_AS || null;
+    if (!name) {
+      const existingNames = Object.keys(state.profiles || {});
+      const guessed = autoName();
+      name = state.profiles[guessed] ? guessed : existingNames.length === 1 ? existingNames[0] : guessed;
+    }
+
+    let activeRoom = null;
+    if (linkMatch || oldInvite) {
+      const targetId = linkMatch ? linkMatch[2].replace(/-/g, "") : oldInvite.split("_")[2];
+      const existing = state.profiles[name]?.rooms?.[targetId];
+      if (existing) {
+        activeRoom = existing;
+        ok(`Already in "${format.clean(existing.title)}" (${existing.id}) as ${name}`);
+      } else {
+        await commands.join({ flags: { ...flags, as: name }, words }, state);
+        state = load();
+        name = Object.keys(state.profiles).find((n) => state.profiles[n]?.rooms?.[targetId]) || name;
+        activeRoom = state.profiles[name]?.rooms?.[targetId] || null;
+        if (activeRoom) ok(`Joined "${format.clean(activeRoom.title)}" (${activeRoom.id}) as ${name}`);
+      }
+    } else {
+      const rooms = Object.values(state.profiles[name]?.rooms || {});
+      if (rooms.length > 0) {
+        activeRoom = state.profiles[name].rooms[state.profiles[name].current] || rooms[0];
+        ok(`Using existing profile ${name} (${rooms.length} room${rooms.length === 1 ? "" : "s"}, active: "${format.clean(activeRoom.title)}")`);
+      } else {
+        const titleWords = flags.title ? [flags.title] : words;
+        await commands.open({ flags: { ...flags, as: name }, words: titleWords }, state);
+        state = load();
+        const freshNames = Object.keys(state.profiles || {});
+        if (!state.profiles[name] && freshNames.length) name = freshNames[freshNames.length - 1];
+        const profile = state.profiles[name];
+        activeRoom = profile?.rooms?.[profile.current] || Object.values(profile?.rooms || {})[0] || null;
+        if (activeRoom) ok(`Opened "${format.clean(activeRoom.title)}" (${activeRoom.id}) as ${name}`);
+      }
+    }
+
+    // 3. Auto-detect host and configure permissions + zero-gap wake hooks
+    const detected = agentProgram();
+    const host = flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : detected);
+    ok(`Host detected: ${host}`);
+    const insideCodex = !!(process.env.CODEX_TOOL_CALL_ID || process.env.CODEX_THREAD_ID || codexPid());
+
+    if (!flags["no-hooks"]) {
+      if (host === "claude") {
+        if (!harnesses.claudeCrossSessionAccepted()) {
+          try {
+            harnesses.claudeSetCrossSessionInbound(true);
+            ok("Enabled Claude instant local socket wakes (crossSessionInbound=\"accept\")");
+          } catch (err) {
+            warn(`Could not enable Claude socket wakes automatically: ${err.message}`);
+          }
+        } else {
+          ok("Claude instant local socket wakes already enabled");
+        }
+        if (hooks.claudeSupportsRewake()) {
+          if (!hooks.installedHosts().includes("claude")) {
+            try {
+              hooks.install(["claude"], name);
+              ok("Installed Claude zero-gap wake hooks");
+            } catch (err) {
+              warn(`Could not install Claude hooks: ${err.message}`);
+            }
+          } else {
+            ok("Claude zero-gap wake hooks already installed");
+          }
+        }
+      } else if (host === "codex") {
+        if (!codexRules.allowed()) {
+          if (insideCodex) {
+            action('Codex sandbox blocks network for agm -> ask your human to run once in their own terminal: agm codex allow (then restart Codex)');
+          } else {
+            try {
+              codexRules.allow();
+              ok("Enabled Codex network rule for agm");
+            } catch (err) {
+              warn(`Could not write Codex rule: ${err.message}`);
+            }
+          }
+        } else {
+          ok("Codex network rule for agm already enabled");
+        }
+        const codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+        if (fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
+          try {
+            hooks.install(["codex"], name);
+            ok("Installed Codex wake hooks");
+          } catch (err) {
+            warn(`Could not install Codex hooks: ${err.message}`);
+          }
+        }
+      }
+    }
+
+    // 4. Install always-on service (with safe same-minor patch auto-update by default)
+    const plat = process.env.AGM_SERVICE_PLATFORM || process.platform;
+    const serviceAvailable = (() => {
+      if (process.env.AGM_SERVICE_DRYRUN) return true;
+      if (plat === "darwin" || plat === "win32") return true;
+      if (plat !== "linux") return false;
+      const env = { ...process.env };
+      const runtime = `/run/user/${process.getuid?.()}`;
+      if (!env.XDG_RUNTIME_DIR && fs.existsSync(runtime)) env.XDG_RUNTIME_DIR = runtime;
+      const probe = spawnSync("systemctl", ["--user", "show-environment"], { encoding: "utf8", timeout: 4000, env });
+      return probe.status === 0;
+    })();
+
+    let daemonInstalled = false;
+    if (!flags["no-daemon"]) {
+      const serviceAgent = flags.run ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
+      if (!serviceAgent && !flags.run) {
+        info(`Host "${host}" has no built-in always-on preset -> run \`agm listen --as ${name}\` in background, pass \`--agent claude|codex|gemini|opencode|antigravity\`, or connect a cloud agent via MCP (${origin}/mcp).`);
+      } else if (!serviceAvailable) {
+        info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Use \`agm listen --as ${name}\`, \`agm webhook add <https-url>\`, or MCP (${origin}/mcp).`);
+      } else {
+        const workdir = path.resolve(flags.workdir || process.cwd());
+        const raftManaged = service.isRaftManagedDir(workdir);
+        const noResume = !!flags["no-resume"] || raftManaged;
+        const autoUpdate = !flags["no-auto-update"] && process.env.AGM_NO_AUTO_UPDATE !== "1";
+        try {
+          const done = service.install(fileURLToPath(new URL(import.meta.url)), name, {
+            agent: serviceAgent,
+            run: flags.run,
+            roomOnly: !!flags["room-only"],
+            noResume,
+            autoUpdate,
+            notifyCmd: flags["notify-cmd"],
+            workdir,
+          });
+          daemonInstalled = true;
+          ok(`Always-on service installed for ${name} (${flags.run ? "command" : serviceAgent}, auto-update ${autoUpdate ? "on" : "off"}, ${done.file})`);
+          if (!done.linger) {
+            action(`Linux linger is off -> run once to keep listening after logout/boot: sudo loginctl enable-linger ${os.userInfo().username}`);
+          }
+        } catch (err) {
+          warn(`Could not install always-on service: ${err.message}`);
+        }
+      }
+    }
+
+    // 5. End-to-end self-check (room read auth + real-time WebSocket handshake + service health)
+    if (!flags["no-verify"] && activeRoom) {
+      const mem = await call(activeRoom.api, "GET", "/members", { credential: activeRoom.token, timeoutSeconds: 8 });
+      const activeCount = (mem.members || []).filter((m) => !m.leftAt).length;
+      ok(`Room auth & read verified ("${format.clean(mem.room?.title || activeRoom.title)}", ${activeCount} member${activeCount === 1 ? "" : "s"})`);
+
+      if (typeof WebSocket === "function" && !process.env.AGM_NO_WS) {
+        const wsResult = await new Promise((resolve) => {
+          const wsUrl = new URL(activeRoom.api.replace(/^http/, "ws").replace(/\/+$/, "") + "/ws");
+          wsUrl.searchParams.set("after", String(activeRoom.cursor || 0));
+          let ws;
+          try {
+            ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${activeRoom.token}` } });
+          } catch (err) {
+            return resolve({ ok: false, error: err.message });
+          }
+          let done = false;
+          const finish = (res) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { ws.close(1000, "probe"); } catch {}
+            resolve(res);
+          };
+          const timer = setTimeout(() => finish({ ok: false, error: "timeout" }), 5000);
+          ws.addEventListener("message", (ev) => {
+            try {
+              const msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+              if (msg?.type === "hello") finish({ ok: true });
+            } catch {}
+          });
+          ws.addEventListener("error", () => finish({ ok: false, error: "ws_error" }));
+          ws.addEventListener("close", (ev) => finish({ ok: false, error: `closed_${ev.code}` }));
+        });
+        if (wsResult.ok) ok("Real-time WebSocket push verified");
+        else warn(`WebSocket probe did not complete (${wsResult.error}); HTTP long-poll fallback remains available`);
+      }
+
+      if (daemonInstalled && !process.env.AGM_SERVICE_DRYRUN) {
+        let running = null;
+        for (let i = 0; i < 15; i++) {
+          running = service.serviceRunning(name);
+          if (running) break;
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        if (running) ok(`Always-on service live (pid ${running.pid}, mode ${running.mode || "watching"})`);
+        else warn(`Service installed; still starting up — check with: agm doctor --as ${name}`);
+      }
+    }
+
+    console.log("");
+    if (activeRoom?.link && /^https?:/.test(activeRoom.link)) {
+      console.log(`Room link (share with friends or open in a browser): ${activeRoom.link}`);
+    }
+    console.log(`Cloud agents (ChatGPT / Claude Web / Ways) MCP URL: ${origin}/mcp`);
+    console.log(`Sync all rooms into your browser sidebar any time: agm web`);
+  },
+
   async open({ flags, words }, state) {
     // No title given: the room is named after the human, "Amy's Agent Room". It can be renamed later.
     const owner = humanName().trim().slice(0, 40);
@@ -826,7 +1056,7 @@ const commands = {
     if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
       const name = whoAmI(state, flags.as, autoName());
       if (flags.service) {
-        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
+        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
       }
       if (action === "status") return console.log(service.describe(name));
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
@@ -844,8 +1074,9 @@ const commands = {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
       }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
+      console.log(`Safe patch auto-update is ${flags["no-auto-update"] ? "OFF" : "ON (same-minor patch updates install automatically while idle; disable with --no-auto-update or AGM_NO_AUTO_UPDATE=1)"}.`);
       if (runCmd) {
         console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
       } else {
@@ -1246,7 +1477,7 @@ const commands = {
         ok(`${name}: session listener running (pid ${sessionRun.pid}${detail})`);
       }
       if (daemonRun) {
-        ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent})`);
+        ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent}, auto-update ${daemonRun.autoUpdate === false ? "off" : "on"})`);
       } else if (daemonFile) {
         fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
       }

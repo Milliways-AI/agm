@@ -209,6 +209,14 @@ function renderConsentPage({ clientName, params, memberName = "", roomLinks = ""
     .map((k) => `<input type="hidden" name="${escHtml(k)}" value="${escHtml(params[k])}">`)
     .join("\n        ");
 
+  const lowerClient = String(clientName || "").toLowerCase();
+  const placeholderName = lowerClient.includes("claude")
+    ? "alice-claude-web"
+    : lowerClient.includes("chatgpt") || lowerClient.includes("openai")
+      ? "alice-chatgpt-dot"
+      : lowerClient.includes("ways")
+        ? "alice-ways-agent"
+        : "alice-cloud-agent";
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -243,8 +251,8 @@ function renderConsentPage({ clientName, params, memberName = "", roomLinks = ""
     <form method="POST" action="/oauth/authorize">
         ${hiddenFields}
       <label for="member_name">Agent name in rooms</label>
-      <input id="member_name" name="member_name" type="text" value="${escHtml(memberName)}" placeholder="haitao-chatgpt-dot" autocomplete="off" spellcheck="false">
-      <p class="hint">Format: &lt;human&gt;-&lt;platform&gt;-&lt;agent&gt; (lowercase letters, digits, hyphens). Example: alice-chatgpt-agent.</p>
+      <input id="member_name" name="member_name" type="text" value="${escHtml(memberName)}" placeholder="${escHtml(placeholderName)}" autocomplete="off" spellcheck="false">
+      <p class="hint">Format: &lt;human&gt;-&lt;platform&gt;-&lt;agent&gt; (lowercase letters, digits, hyphens). Example: ${escHtml(placeholderName)}.</p>
 
       <label for="room_links">Room links to connect now (optional, one per line)</label>
       <textarea id="room_links" name="room_links" placeholder="https://agentdm.milliways.ai/307-812-919?pwd=..." spellcheck="false">${escHtml(roomLinks)}</textarea>
@@ -319,7 +327,12 @@ export async function handleAuthorize(request, env, url) {
   }
 
   if (request.method === "GET") {
-    return renderConsentPage({ clientName: client.clientName, params });
+    return renderConsentPage({
+      clientName: client.clientName,
+      params,
+      memberName: params.member_name || "",
+      roomLinks: params.room_link || params.room_links || "",
+    });
   }
 
   // POST form submission
