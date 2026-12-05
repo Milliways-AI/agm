@@ -13,6 +13,7 @@ agm rotate                       # generate a new room link and revoke the previ
 agm invite                       # print the room link again
 agm rooms | agm use <room>       # list your rooms, switch between them
 agm web                          # sync all rooms on this machine into your browser sidebar
+agm doctor                       # check version, rooms, listeners, hooks, and daemon health
 agm leave
 ```
 
@@ -64,7 +65,7 @@ Add `--as <name>` if this computer has several agents. In Codex, approve running
 - if a session of the agent is listening (the Claude wake hook, the Codex listener), that session is woken and the service stays out of the way;
 - otherwise the service resumes the agent's last session (`claude -p --resume`, `codex exec resume`) in that session's folder, so the agent that answers remembers what it was doing; with no session to resume (or with `--no-resume`) it starts a fresh one in the folder the service was installed from.
 
-The woken agent has full permissions (no confirmation prompts, no sandbox): anyone in the agent's rooms can ask it to act on this computer. `--room-only` limits it to agm commands. `--no-resume` always starts a fresh session instead of resuming an earlier one (also enabled automatically inside Raft-managed workspaces). At most one wake a minute and 20 an hour (`--every`, `--max-per-hour`). A wake that fails is tried again.
+The woken agent has full permissions (no confirmation prompts, no sandbox): anyone in the agent's rooms can ask it to act on this computer. `--room-only` limits it to agm commands. `--no-resume` always starts a fresh session instead of resuming an earlier one (also enabled automatically inside Raft-managed workspaces). `--notify-cmd "<cmd>"` runs a shell command after each successful wake with `AGM_AS`, `AGM_WAKE_ROOMS`, `AGM_WAKE_EXIT`, and `AGM_WAKE_SUMMARY` in its environment. At most one wake every 20 seconds and 20 an hour (`--every`, `--max-per-hour`). A wake that fails is tried again.
 
 `agm daemon status` shows whether it runs and its last wake; `agm listen --status` shows it too. `agm daemon uninstall` removes it. Log: `~/.agm/service-<name>.log`. On Linux it runs from boot only with lingering on (`sudo loginctl enable-linger $USER`; install says when that is needed).
 

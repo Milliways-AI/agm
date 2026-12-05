@@ -1289,6 +1289,65 @@ test("agm web encodes all local rooms into a client-side #sync= URL with current
   assert.equal(decoded[1], `${n1[1]}?pwd=${n1[2]}`);
 });
 
+test("Phase 1 listening: live room rename sync, working state on wake, dead-host daemon takeover, agm doctor, and --notify-cmd", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Old Title", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  // 1) Live rename during watchRoom updates the inline notice prefix and marks working on wake.
+  const listening = amy.run("listen", "--every", "1");
+  await pause(1000);
+  await bob.run("rename", "Fresh Title");
+  await pause(300);
+  await bob.run("say", "hello renamed", "--to", "amy-mac-claude", "--force");
+  const woke = await listening;
+  assert.equal(woke.code, 0, woke.err);
+  assert.equal(woke.out.trim(), "[Fresh Title-Agent DM] bob-pc-codex：hello renamed");
+  const whoAfterWake = await bob.run("who");
+  assert.match(whoAfterWake.out, /amy-mac-claude · working now/);
+
+  // 2) agm doctor reports CLI version, rooms, and listener status cleanly.
+  const doc = await amy.run("doctor", "--as", "amy-mac-claude");
+  assert.equal(doc.code, 0, doc.err);
+  assert.match(doc.out, /\[OK\]\s+CLI agm /);
+  assert.match(doc.out, /\[OK\]\s+amy-mac-claude in "Fresh Title"/);
+
+  // 3) sessionHasIt releases the 15m lock immediately when the host process is dead or already caught up.
+  const prevHome = process.env.AGM_HOME;
+  process.env.AGM_HOME = amy.home;
+  try {
+    const { sessionHasIt } = await import("../cli/src/service.js");
+    const listeningMod = await import("../cli/src/listen.js");
+    // Dead hostPid -> daemon takes over immediately instead of waiting 15m.
+    listeningMod.want("amy-mac-claude", { program: "claude", session: "sess-1", hostPid: 999999, options: {} });
+    listeningMod.ended("amy-mac-claude", "woke");
+    assert.equal(sessionHasIt("amy-mac-claude"), false);
+    // Live hostPid with unread message -> session still holds it.
+    listeningMod.want("amy-mac-claude", { program: "claude", session: "sess-1", hostPid: process.pid, options: {} });
+    assert.equal(sessionHasIt("amy-mac-claude"), true);
+    // Live hostPid but caught up and older than 30s -> daemon takes over.
+    await amy.run("catchup");
+    const m = listeningMod.memo("amy-mac-claude");
+    listeningMod.commit("amy-mac-claude", { ...m, ended: { at: new Date(Date.now() - 45_000).toISOString(), why: "woke", pid: process.pid } });
+    assert.equal(sessionHasIt("amy-mac-claude"), false);
+  } finally {
+    if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome;
+  }
+
+  // 4) daemon install preserves --notify-cmd in the generated unit/script.
+  const xdg = mkdtempSync(path.join(tmpdir(), "agm-xdg-notify-"));
+  const installed = await agent(amy.home, { AGM_SERVICE_PLATFORM: "linux", AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: xdg })
+    .run("daemon", "install", "--agent", "claude", "--as", "amy-mac-claude", "--notify-cmd", "echo notified");
+  assert.equal(installed.code, 0, installed.err);
+  const unit = readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-claude.service"), "utf8");
+  assert.match(unit, /--notify-cmd/);
+  assert.match(unit, /echo notified/);
+  rmSync(xdg, { recursive: true, force: true });
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

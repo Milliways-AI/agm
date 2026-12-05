@@ -88,6 +88,7 @@ export class RoomCore {
     this.sql = storage.sql;
     this.roomId = roomId;
     this.waiters = opts.waiters || new Set();
+    this.lastListen = opts.lastListen || new Map();
   }
 
   one(q, ...args) {
@@ -345,6 +346,7 @@ export class RoomCore {
         ? this.one("SELECT 1 AS x FROM legacy_room_events WHERE room_id = ? AND seq > ? LIMIT 1", this.roomId, after)
         : this.one("SELECT 1 AS x FROM legacy_room_events WHERE room_id = ? AND seq > ? AND author != ? LIMIT 1", this.roomId, after, me.name);
 
+    if (wait > 0 && !me.viewer) this.lastListen.set(me.name, Date.now());
     if (wait > 0 && !fromOthers()) {
       await new Promise((resolve) => {
         let done = false;
@@ -368,6 +370,7 @@ export class RoomCore {
       if (signal?.aborted) return ok({ events: [], head: this.head(), hasMore: false });
       me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
+      if (!me.viewer) this.lastListen.set(me.name, Date.now());
     }
 
     const rows = this.all("SELECT * FROM legacy_room_events WHERE room_id = ? AND seq > ? ORDER BY seq LIMIT ?", this.roomId, after, limit + 1);
@@ -407,9 +410,10 @@ export class RoomCore {
   members(tokenHash) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+    const now = Date.now();
     const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
     const active = new Set(
-      this.all("SELECT token_hash FROM legacy_room_activity WHERE room_id = ? AND until_ms > ?", this.roomId, Date.now()).map((r) => r.token_hash),
+      this.all("SELECT token_hash FROM legacy_room_activity WHERE room_id = ? AND until_ms > ?", this.roomId, now).map((r) => r.token_hash),
     );
     const members = this.all("SELECT * FROM legacy_room_members WHERE room_id = ? ORDER BY joined_at, name", this.roomId).map((m) => ({
       name: m.name,
@@ -418,7 +422,7 @@ export class RoomCore {
       readSeq: m.read_seq,
       unread: m.left_at === null ? this.unread(m) : 0,
       working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && listening.has(m.name),
+      listening: m.left_at === null && (listening.has(m.name) || now - (this.lastListen.get(m.name) || 0) < 12_000),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
@@ -512,6 +516,10 @@ export class RoomCore {
         }
       }
       for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
+      if (this.lastListen.has(me.name)) {
+        this.lastListen.set(name, this.lastListen.get(me.name));
+        this.lastListen.delete(me.name);
+      }
       const seq = this.append("name", name, { parts: { from: me.name } });
       return ok({ member: { name }, head: seq, seq });
     });
@@ -527,6 +535,7 @@ export class RoomCore {
       me.name,
     );
     this.sql.exec("DELETE FROM legacy_room_activity WHERE room_id = ? AND token_hash = ?", this.roomId, tokenHash);
+    this.lastListen.delete(me.name);
     const seq = this.append("leave", me.name);
     // A member who leaves stops waiting at once.
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();

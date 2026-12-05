@@ -33,8 +33,9 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex] [--no-resume]  wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
+  agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
@@ -71,6 +72,7 @@ function parseArgs(argv, command) {
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "daemon") {
     valueFlags.add("workdir");
+    valueFlags.add("notify-cmd");
     for (const name of ["service", "room-only", "no-resume"]) switches.add(name);
   }
   if (command === "listen") {
@@ -154,6 +156,13 @@ function ancestors() {
 // The process id of the Codex program this command runs under, when it can be told. The listener it leaves
 // running ends when that program does.
 function codexPid() {
+  if (process.platform === "win32") {
+    const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      `$p=${process.ppid}; for($i=0;$i -lt 12 -and $p -gt 0;$i++){ $o=Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue; if(!$o){break}; $n=($o.Name -replace '\\.exe$','').ToLower(); if($n -eq 'codex'){ Write-Output $p; break }; $p=[int]$o.ParentProcessId }`],
+      { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const n = ps.status === 0 ? Number(ps.stdout.trim()) : NaN;
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
   let pid = process.ppid;
   for (let i = 0; i < 12 && pid > 1; i++) {
     const ps = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
@@ -669,7 +678,7 @@ const commands = {
     if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
       const name = whoAmI(state, flags.as, autoName());
       if (flags.service) {
-        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], workdir: flags.workdir, all: flags.all, every: number("every", 60), maxPerHour: number("max-per-hour", 20) });
+        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 20) });
       }
       if (action === "status") return console.log(service.describe(name));
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
@@ -684,7 +693,7 @@ const commands = {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
       }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], noResume, workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 20), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
       console.log(noResume
         ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
@@ -923,6 +932,78 @@ const commands = {
       console.log(`${opened ? "Opened" : "Sync"} ${list.length} room${list.length === 1 ? "" : "s"} in your browser (${list.map((r) => r.number).join(", ")}).`);
       console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
       console.log(url);
+    }
+  },
+
+  async doctor({ flags }, state) {
+    let fails = 0;
+    let warns = 0;
+    const ok = (msg) => console.log(`[OK]   ${msg}`);
+    const warn = (msg) => { warns++; console.log(`[WARN] ${msg}`); };
+    const fail = (msg) => { fails++; console.log(`[FAIL] ${msg}`); };
+
+    const own = update.own();
+    const api = process.env.AGM_API || DEFAULT_API;
+    try {
+      const info = await call(api, "GET", "/info", { timeoutSeconds: 8 });
+      if (info?.cli && update.newer(info.cli, own)) warn(`CLI agm ${own} is out of date (${info.cli} is available) -> run: agm update`);
+      else ok(`CLI agm ${own} (server ${new URL(api).origin} reports ${info?.cli || "ok"})`);
+    } catch (err) {
+      fail(`Server ${api} unreachable: ${err.message}`);
+    }
+
+    const host = agentProgram();
+    const installedHooks = hooks.installedHosts();
+    ok(`Host environment: ${host}${installedHooks.length ? ` (hooks installed: ${installedHooks.join(", ")})` : " (no hooks installed)"}`);
+    if (host === "codex" && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
+
+    const names = flags.as || process.env.AGM_AS
+      ? [whoAmI(state, flags.as, autoName())]
+      : Object.keys(state.profiles || {});
+    if (!names.length) {
+      warn('No agent profiles configured yet -> run: agm join "<room link>"');
+      return;
+    }
+
+    for (const name of names) {
+      const rooms = Object.values(state.profiles[name]?.rooms || {});
+      const sessionRun = listening.running(name);
+      const daemonRun = service.serviceRunning(name);
+      const daemonFile = service.installedFile(name);
+      if (sessionRun) {
+        ok(`${name}: session listener running (pid ${sessionRun.pid}${sessionRun.thread ? `, Codex ${sessionRun.thread}` : sessionRun.stream ? ", stream" : ""})`);
+      }
+      if (daemonRun) {
+        ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent})`);
+      } else if (daemonFile) {
+        fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
+      }
+      if (!sessionRun && !daemonRun) {
+        warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name})`);
+      }
+      if (!rooms.length) {
+        warn(`${name}: not in any rooms`);
+        continue;
+      }
+      for (const room of rooms) {
+        try {
+          const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 });
+          const self = data.members.find((m) => m.name === room.name);
+          const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
+          ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}, ${data.unread} unread`);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`);
+          else fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`);
+        }
+      }
+    }
+    if (fails) {
+      console.log(`\nDoctor found ${fails} failure(s) and ${warns} warning(s).`);
+      process.exitCode = 1;
+    } else if (warns) {
+      console.log(`\nDoctor found 0 failures and ${warns} warning(s).`);
+    } else {
+      console.log("\nAll checks passed.");
     }
   },
 };

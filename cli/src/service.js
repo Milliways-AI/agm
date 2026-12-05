@@ -27,8 +27,10 @@ const envFile = (name) => path.join(dir(), `service-${safe(name)}.env.json`);
 export const serviceLog = (name) => path.join(dir(), `service-${safe(name)}.log`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
-// A session that was just woken is answering and will listen again when its turn ends. Leave it this long.
+// A session that was just woken is answering and will listen again when its turn ends. Leave it this long
+// while its host process is alive and it has not finished catching up.
 const BUSY_MS = 15 * 60 * 1000;
+const CAUGHT_UP_GRACE_MS = 30 * 1000;
 const RUN_LIMIT_MS = 30 * 60 * 1000;
 
 function alive(pid) {
@@ -205,16 +207,48 @@ function runOnce(spec, notice, env, logStream) {
 // Is a session of this agent listening, or busy answering a wake it will listen again after?
 export function sessionHasIt(name) {
   if (listening.running(name)) return true;
+  const intent = listening.wanted(name);
   const end = listening.lastEnd(name);
-  return !!(end?.why === "woke" && listening.wanted(name) && Date.now() - Date.parse(end.at) < BUSY_MS);
+  if (end?.why !== "woke" || !intent) return false;
+  const elapsed = Date.now() - Date.parse(end.at);
+  if (!(elapsed < BUSY_MS)) return false;
+  // If the host process that owned the session already exited, take over immediately instead of waiting 15m.
+  if (Number.isInteger(intent.hostPid) && !listening.alive(intent.hostPid)) return false;
+  // Once the agent has already read everything it was woken for, wait at most 30s for it to re-arm.
+  const rooms = load().profiles?.[name]?.rooms || {};
+  const memo = listening.memo(name);
+  const toldEntries = Object.entries(memo.told || {}).filter(([id]) => rooms[id]);
+  const caughtUp = toldEntries.length > 0 && toldEntries.every(([id, seq]) => (rooms[id].cursor || 0) >= seq);
+  if (caughtUp && elapsed >= CAUGHT_UP_GRACE_MS) return false;
+  return true;
+}
+
+function runNotify(notifyCmd, workdir, env) {
+  if (!notifyCmd) return;
+  try {
+    const child = spawn(notifyCmd, {
+      shell: true,
+      cwd: workdir,
+      windowsHide: true,
+      stdio: "ignore",
+      env: { ...process.env, ...env },
+    });
+    const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 10000);
+    timer.unref?.();
+    child.on("exit", () => clearTimeout(timer));
+    child.on("error", () => clearTimeout(timer));
+    child.unref?.();
+  } catch {
+    // best effort: notification failure must never disrupt watching
+  }
 }
 
 // The service itself. Runs until the system stops it.
-export async function serve(name, { agent, run, roomOnly = false, noResume = false, workdir, all = false, every = 60, maxPerHour = 20, maxExchanges = 8 }) {
+export async function serve(name, { agent, run, roomOnly = false, noResume = false, notifyCmd, workdir, all = false, every = 20, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
   const stateDir = dir();
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
-  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, workdir });
+  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, ...(notifyCmd ? { notifyCmd } : {}), workdir });
   const quit = () => {
     writeStatus(name, { pid: null, stopped: new Date().toISOString() });
     process.exit(0);
@@ -231,7 +265,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     if (!Object.keys(load().profiles?.[name]?.rooms || {}).length) {
       if (stepped !== "no-room") log(`${name} is in no room. Waiting for it to join one.`);
       stepped = "no-room";
-      await sleep(30000);
+      await sleep(5000);
       continue;
     }
     if (sessionHasIt(name)) {
@@ -260,9 +294,13 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     await report(60);
     const timer = setInterval(() => report(60), 30000);
     let code;
+    let tail = "";
     try {
       const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
-      code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => process.stdout.write(chunk));
+      code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
+        process.stdout.write(chunk);
+        tail = (tail + chunk).slice(-800);
+      });
     } finally {
       clearInterval(timer);
       await report(0);
@@ -277,9 +315,19 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         log("Restarting so the updated agm runs.");
         quit();
       }
+      if (notifyCmd) {
+        runNotify(notifyCmd, workdir, {
+          AGM_AS: name,
+          AGM_WAKE_ROOMS: rooms.map((r) => r.id).join(","),
+          AGM_WAKE_EXIT: String(code),
+          AGM_WAKE_SUMMARY: tail.trim().slice(-500),
+        });
+      }
     } else {
       failures++;
-      if (hits.memo) listening.commit(name, { ...listening.memo(name), wakes: hits.memo.wakes });
+      const prev = listening.memo(name);
+      if (hits.update) listening.commit(name, { ...prev, updateTold: undefined });
+      else if (hits.memo) listening.commit(name, { ...prev, wakes: hits.memo.wakes });
       await sleep(Math.min(15 * 60 * 1000, 60000 * 2 ** (failures - 1)));
     }
   }
@@ -336,12 +384,13 @@ const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""')
 const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
 const escapeVbs = (text) => String(text).replace(/"/g, '""');
 
-export function install(script, name, { agent, roomOnly, noResume, workdir, every, maxPerHour }) {
+export function install(script, name, { agent, roomOnly, noResume, notifyCmd, workdir, every, maxPerHour }) {
   if (!["claude", "codex"].includes(agent)) throw new Error("Say which agent the service wakes: agm daemon install --agent claude (or codex).");
   workdir = path.resolve(workdir || process.cwd());
   const args = [process.execPath, script, "daemon", "--service", "--as", name, "--agent", agent, "--workdir", workdir];
   if (roomOnly) args.push("--room-only");
   if (noResume) args.push("--no-resume");
+  if (notifyCmd) args.push("--notify-cmd", notifyCmd);
   if (every) args.push("--every", String(every));
   if (maxPerHour) args.push("--max-per-hour", String(maxPerHour));
   const env = serviceEnv();

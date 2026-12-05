@@ -19,7 +19,7 @@ import path from "node:path";
 import { call, ApiError, latestSeen } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
-import { load } from "./state.js";
+import { load, save } from "./state.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 // Member names are [a-z0-9._-]; anything else is replaced so the name cannot leave the folder.
@@ -83,13 +83,18 @@ function writeMemo(name, memo) {
 }
 
 // When a process started, as the system tells it. A process id alone is reused over time; id and start
-// time together name one process. Empty where ps is missing (Windows): then the id has to do.
+// time together name one process. Falls back to PowerShell on Windows when ps is unavailable.
 function startedAt(pid) {
+  if (process.platform === "win32") {
+    const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`], { encoding: "utf8", timeout: 3000, windowsHide: true });
+    return ps.status === 0 ? ps.stdout.trim() : "";
+  }
   const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
   return ps.status === 0 ? ps.stdout.trim() : "";
 }
 
-function alive(pid) {
+export function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -186,29 +191,47 @@ async function watchRoom(room, { all, told, round, outstanding }) {
     }
     return pairMemo;
   };
+  let errors = 0;
   while (!round.over) {
-    // The agent may have read further by itself since we last looked.
+    // The agent may have read further or renamed the room since we last looked.
     const current = load().profiles?.[room.name]?.rooms?.[room.id];
     if (!current) return { room, left: true };
+    if (current.title && current.title !== room.title) room.title = current.title;
     after = Math.max(after, current.cursor || 0);
     let data;
     try {
-      // The room shows a member as listening while one of these requests is open, and a server cannot tell that
-      // the process behind it died. A short wait bounds how long a dead listener still shows as listening.
-      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 20, limit: 100, peek: 1 }, timeoutSeconds: 50, signal: round.signal });
+      // The room shows a member as listening while one of these requests is open (plus a short server grace window).
+      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 20, limit: 100, peek: 1 }, timeoutSeconds: 30, signal: round.signal });
+      errors = 0;
     } catch (err) {
       if (round.over) return null;
       if (err instanceof ApiError && err.status === 401) return { room, left: true };
-      await Promise.race([sleep(15000), round.ended]);
+      errors++;
+      const delay = errors === 1 ? 2000 : errors === 2 ? 5000 : 15000;
+      await Promise.race([sleep(delay), round.ended]);
       continue;
     }
     if (!data.events.length) continue;
     after = data.events[data.events.length - 1].seq;
     pairMemo = undefined; // someone may have joined or left
     const mine = [];
+    let renamedTo = null;
     for (const event of data.events) {
+      if (event.type === "rename" && typeof event.title === "string") renamedTo = event.title;
       if (event.type !== "message" || event.author === room.name) continue;
       if (all || (Array.isArray(event.to) ? event.to.includes(room.name) : await pair())) mine.push(event);
+    }
+    if (renamedTo && renamedTo !== room.title) {
+      room.title = renamedTo;
+      try {
+        const latest = load();
+        if (latest.profiles?.[room.name]?.rooms?.[room.id]) {
+          latest.profiles[room.name].rooms[room.id].title = renamedTo;
+          save(latest);
+        }
+      } catch {
+        // best effort
+      }
     }
     if (mine.length) {
       // The previous notice already asks this session to read the whole room. Let that read cover
@@ -437,6 +460,18 @@ function onSignals(name) {
   return quit;
 }
 
+// Signal brief working state when a one-shot/hook listener hands off a real message,
+// so humans see yellow "working" instead of a grey offline drop while the agent reads and replies.
+async function markWorking(hits) {
+  if (!Array.isArray(hits) || !hits.length || hits.update) return;
+  await Promise.race([
+    Promise.all(hits.map(({ room }) => call(room.api, "POST", "/activity", {
+      credential: room.token, body: { source: "agent", seconds: 30 }, timeoutSeconds: 2,
+    }).catch(() => {}))),
+    sleep(2000),
+  ]);
+}
+
 // Claude Code and the like: wait, print the notice, end. The program that ran us wakes the agent.
 export async function listenOnce(name, options) {
   const holder = claim(name);
@@ -446,7 +481,8 @@ export async function listenOnce(name, options) {
   }
   onSignals(name);
   endWithParent(name);
-  want(name, { program: options.program, session: options.session, options: keep(options) });
+  const hostPid = hostProgram();
+  want(name, { program: options.program, session: options.session, ...(hostPid ? { hostPid } : {}), options: keep(options) });
   let hits;
   try {
     hits = await nextWake(name, options);
@@ -454,15 +490,22 @@ export async function listenOnce(name, options) {
     release(name);
   }
   ended(name, hits ? "woke" : "no-room");
+  if (hits && !hits.update) await markWorking(hits);
   if (!hits) console.log(`${name} is not in a room it can listen to. Run agm rooms to see where you are, or join one with: agm join "<room link>"`);
   else if (hits.update) console.log(updateNotice(name, hits.update));
   else console.log(notice(name, hits, { again: true }));
   process.exit(0); // connections to other rooms may still be closing; do not wait for them
 }
 
-// The agent program a hook runs under: the nearest ancestor that is not a shell or node (the hook command is
-// `sh -c "node agm.js ..."`, and agm may start itself again). Null where ps cannot tell (Windows).
-function hostProgram() {
+// The agent program a hook or listener runs under: the nearest ancestor that is not a shell or node.
+export function hostProgram() {
+  if (process.platform === "win32") {
+    const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      `$p=${process.ppid}; for($i=0;$i -lt 8 -and $p -gt 0;$i++){ $o=Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue; if(!$o){break}; $n=($o.Name -replace '\\.exe$','').ToLower(); if($n -notin @('cmd','powershell','pwsh','bash','sh','node')){ Write-Output $p; break }; $p=[int]$o.ParentProcessId }`],
+      { encoding: "utf8", timeout: 3000, windowsHide: true });
+    const n = ps.status === 0 ? Number(ps.stdout.trim()) : NaN;
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
   let pid = process.ppid;
   for (let i = 0; i < 8 && pid > 1; i++) {
     const ps = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
@@ -483,6 +526,7 @@ export async function listenHook(name, session) {
   // and take the next message to a session that is gone, and block the listener of the resumed session.
   const host = hostProgram();
   if (host) {
+    if (intent.hostPid !== host) want(name, { ...intent, hostPid: host });
     const timer = setInterval(() => {
       if (!alive(host)) quit("session-ended");
     }, 3000);
@@ -495,6 +539,7 @@ export async function listenHook(name, session) {
     if (hits?.memo) writeMemo(name, hits.memo);
     ended(name, hits ? "woke" : "no-room");
     if (hits && wanted(name)?.session === session) {
+      if (!hits.update) await markWorking(hits);
       fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");
       process.exitCode = 2; // asyncRewake starts a turn in the hook's owning Claude session.
     }
@@ -508,7 +553,8 @@ export async function listenStream(name, options) {
   if (claim(name, { stream: true })) throw new Error(`A listener is already running for ${name}.`);
   onSignals(name);
   endWithParent(name);
-  want(name, { program: "stream", options: keep(options) });
+  const hostPid = hostProgram();
+  want(name, { program: "stream", ...(hostPid ? { hostPid } : {}), options: keep(options) });
   try {
     for (;;) {
       const hits = await nextWake(name, options);
@@ -534,7 +580,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
     const intent = wanted(name);
     if (intent?.program !== "codex" || intent.session !== thread) return quit();
   } else {
-    want(name, { program: "codex", session: thread, options: keep(options) });
+    want(name, { program: "codex", session: thread, ...(watchPid ? { hostPid: watchPid } : {}), options: keep(options) });
   }
   log(`Listening for ${name}; waking Codex session ${thread}.`);
   // The listener ends with the Codex program it was started under. Where that program could not be told,

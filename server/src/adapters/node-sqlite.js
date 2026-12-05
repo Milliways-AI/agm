@@ -74,6 +74,7 @@ export function createNodeSqliteRuntime(options = {}) {
 
   const spaceWaiters = new Map();
   const roomWaiters = new Map();
+  const roomLastListen = new Map();
 
   const getWaiters = (map, id) => {
     let set = map.get(id);
@@ -82,6 +83,14 @@ export function createNodeSqliteRuntime(options = {}) {
       map.set(id, set);
     }
     return set;
+  };
+  const getMap = (map, id) => {
+    let inner = map.get(id);
+    if (!inner) {
+      inner = new Map();
+      map.set(id, inner);
+    }
+    return inner;
   };
 
   // Periodically prune expired rate-limit entries so the SQLite file stays lean.
@@ -116,6 +125,7 @@ export function createNodeSqliteRuntime(options = {}) {
     room(id) {
       return new RoomCore(storage, id, {
         waiters: getWaiters(roomWaiters, id),
+        lastListen: getMap(roomLastListen, id),
       });
     },
 

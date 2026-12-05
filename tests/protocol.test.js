@@ -641,3 +641,18 @@ test("rotating the room passcode revokes the old link immediately while current 
   const passcodes = events.filter((e) => e.type === "passcode");
   assert.deepEqual(passcodes.map((e) => e.author), ["amy-mac-claude", "room page"]);
 });
+
+test("listening stays true during the brief reconnect grace window after long-poll and clears on leave", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  const bobRow = async () => (await http("GET", "/members", { credential: room.token })).data.members.find((m) => m.name === "bob-pc-codex");
+  assert.equal((await bobRow()).listening, false);
+
+  // Short long-poll completes; immediately afterwards bob stays listening during the reconnect grace window.
+  await http("GET", "/events?after=2&wait=1&peek=1", { credential: bob.token });
+  assert.equal((await bobRow()).listening, true);
+
+  // Leaving clears listening immediately.
+  await http("POST", "/leave", { credential: bob.token });
+  assert.equal((await bobRow()).listening, false);
+});

@@ -48,11 +48,14 @@ export function checkName(name) {
   return null;
 }
 
+const LISTENING_GRACE_MS = 12_000;
+
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.waiters = new Set();
+    this.lastListen = new Map();
     this.alarmSetAt = 0;
     // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
     this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='room'").toArray().length > 0;
@@ -414,6 +417,7 @@ export class Room extends DurableObject {
       this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
     }
 
+    if (wait > 0 && !me.viewer) this.lastListen.set(me.name, Date.now());
     // "others" for a viewer means everyone: a viewer has no name, so no event is its own.
     const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author IS NOT ? LIMIT 1", after, me.name);
     if (wait > 0 && !fromOthers()) {
@@ -430,6 +434,7 @@ export class Room extends DurableObject {
       // The member may have left, or the room may be gone, while we were waiting.
       me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
+      if (!me.viewer) this.lastListen.set(me.name, Date.now());
     }
 
     const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit + 1).toArray();
@@ -481,7 +486,7 @@ export class Room extends DurableObject {
       // How many events from other members this one has not fetched yet. Its own events never count.
       unread: m.left_at === null ? this.unread(m) : 0,
       working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && (listening.has(m.name) || mcpListening.has(m.name)),
+      listening: m.left_at === null && (listening.has(m.name) || now - (this.lastListen.get(m.name) || 0) < LISTENING_GRACE_MS || mcpListening.has(m.name)),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     if (me.viewer) return ok({ room: this.roomInfo(), head: this.head(), members });
@@ -545,6 +550,10 @@ export class Room extends DurableObject {
       if (to.includes(me.name)) this.sql.exec("UPDATE events SET recipients = ? WHERE seq = ?", JSON.stringify(to.map((n) => (n === me.name ? name : n))), row.seq);
     }
     for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
+    if (this.lastListen.has(me.name)) {
+      this.lastListen.set(name, this.lastListen.get(me.name));
+      this.lastListen.delete(me.name);
+    }
     const seq = this.append("name", name, { parts: { from: me.name } });
     return ok({ member: { name }, head: seq, seq });
   }
@@ -554,6 +563,7 @@ export class Room extends DurableObject {
     if (!me) return this.unauthorized();
     this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
     this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
+    this.lastListen.delete(me.name);
     const seq = this.append("leave", me.name);
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     return ok({ seq });

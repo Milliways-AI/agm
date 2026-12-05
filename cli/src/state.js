@@ -6,16 +6,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const dir = process.env.AGM_HOME || path.join(os.homedir(), ".agm");
-const file = path.join(dir, "config.json");
+const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
+const file = () => path.join(dir(), "config.json");
 
 export function load() {
+  const pathFile = file();
   let data;
   try {
-    data = JSON.parse(fs.readFileSync(file, "utf8"));
+    data = JSON.parse(fs.readFileSync(pathFile, "utf8"));
   } catch (err) {
     if (err.code === "ENOENT") return { profiles: {} };
-    throw new Error(`Cannot read ${file}: ${err.message}`);
+    throw new Error(`Cannot read ${pathFile}: ${err.message}`);
   }
   if (data.profiles) return data;
   // Files written by agm 0.1.0 had one unnamed profile; sort its rooms by the name used in each.
@@ -29,10 +30,12 @@ export function load() {
 }
 
 export function save(state) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
+  const pathDir = dir();
+  const pathFile = file();
+  fs.mkdirSync(pathDir, { recursive: true, mode: 0o700 });
+  const tmp = `${pathFile}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  fs.renameSync(tmp, pathFile);
 }
 
 // Which agent is running this command: --as, then $AGM_AS, then the only profile there is, then the name agm made for it.

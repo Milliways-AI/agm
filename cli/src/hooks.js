@@ -43,6 +43,22 @@ export function hasClaudeWake(name) {
   return claudeSettingsFiles().some(file => hasWakeIn(file, name));
 }
 
+export function installedHosts() {
+  const found = [];
+  for (const host of Object.keys(HOSTS)) {
+    const file = settingsFile(host);
+    if (!fs.existsSync(file)) continue;
+    try {
+      const data = readSettings(file);
+      const any = Object.keys(EVENTS).some((ev) => Array.isArray(data.hooks?.[ev]) && data.hooks[ev].some(isOurs));
+      if (any) found.push(host);
+    } catch {
+      // ignore corrupt settings here; doctor reports cleanly
+    }
+  }
+  return found;
+}
+
 function hasWakeIn(file, name) {
   try {
     return (readSettings(file).hooks?.Stop || []).some(group =>
