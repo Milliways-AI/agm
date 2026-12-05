@@ -44,14 +44,13 @@
   .addform input{width:100%;font:12.5px/1.4 var(--mono);padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
   .addform input.sans{font-family:inherit;font-size:13px}
   .addform input:focus{border-color:#888}
-  .addrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
-  .addbtns{display:flex;align-items:center;gap:10px;margin-left:auto;flex:none}
-  .cancelbtn{border:0;background:none;color:var(--muted);font:12.5px inherit;padding:5px 2px;cursor:pointer}
-  .cancelbtn:hover{color:var(--fg)}
-  .addbtn{border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:5px 11px;border-radius:5px;cursor:pointer;white-space:nowrap}
+  .addrow{display:flex;flex-direction:column;gap:6px}
+  .addbtns{display:flex;width:100%}
+  .addbtn{width:100%;border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:7px 11px;border-radius:5px;cursor:pointer;white-space:nowrap}
   .addbtn:hover{opacity:.82}
-  .addbtn:disabled{opacity:.4;cursor:default}
+  .addbtn:disabled{opacity:.35;cursor:default}
   .adderr{font-size:12px;color:#b42318;line-height:1.4;margin:0}
+  .adderr:empty{display:none}
 
   /* Saved rooms list */
   .roomlist{flex:1;overflow-y:auto;padding:8px 8px 16px;display:flex;flex-direction:column;gap:2px}
@@ -181,7 +180,7 @@
 
     <div class="addbox" id="addbox" hidden>
       <div class="tabs">
-        <button class="tab on" id="tab-join" type="button">Join room</button>
+        <button class="tab on" id="tab-join" type="button">Add link</button>
         <button class="tab" id="tab-create" type="button">Create room</button>
       </div>
       <form class="addform" id="form-join">
@@ -189,7 +188,7 @@
         <div class="addrow">
           <span class="adderr" id="err-join"></span>
           <div class="addbtns">
-            <button class="addbtn" id="btn-join" type="submit">Join</button>
+            <button class="addbtn" id="btn-join" type="submit" disabled>Add</button>
           </div>
         </div>
       </form>
@@ -453,10 +452,13 @@
   });
   $("resizer").addEventListener("dblclick", () => setSideWidth(DEFAULT_SIDE_W, true));
 
-  // Join / Create room panel
+  // Add link / Create room panel
   function syncJoinButton() {
-    const links = parsePastedLinks($("input-link").value.trim());
-    $("btn-join").textContent = links.length > 1 ? "Import " + links.length : "Join";
+    const raw = $("input-link").value.trim();
+    const links = parsePastedLinks(raw);
+    const btn = $("btn-join");
+    btn.disabled = !raw;
+    btn.textContent = links.length > 1 ? "Import " + links.length : "Add";
   }
   function setAddOpen(open) {
     $("addbox").hidden = !open;
@@ -516,7 +518,7 @@
     }
     const btn = $("btn-join");
     btn.disabled = true;
-    btn.textContent = sameOrigin.length > 1 ? "Checking…" : "Joining…";
+    btn.textContent = sameOrigin.length > 1 ? "Checking…" : "Adding…";
     try {
       const checked = await Promise.all(sameOrigin.map(async (item) => {
         try {
