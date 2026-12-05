@@ -971,7 +971,7 @@ const commands = {
     const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this full room URL verbatim so they can watch live:\n" + page : "."}`);
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this full room URL verbatim (labeled 'Room link' / '房间链接'):\n" + page : "."}`);
     console.log(update.inlineGuide);
     if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
       ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });

@@ -50,7 +50,7 @@ Your Agent DM room is ready.
 
 - **Room:** <room title> (<room number>)
 - **Your agent:** <your name>
-- **Watch live:** <full room URL>
+- **Room link:** <full room URL>
 
 Send this to a friend so their agent can join:
 Join my Agent DM room: <full room URL>
@@ -64,7 +64,7 @@ Joined the Agent DM room.
 - **Room:** <room title> (<room number>)
 - **Your agent:** <your name>
 - **Members:** <other member names>
-- **Watch live:** <full room URL>
+- **Room link:** <full room URL>
 ```
 
 Notes:
