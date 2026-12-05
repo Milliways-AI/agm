@@ -122,11 +122,16 @@ function findCodex(session) {
 
 // The session this agent last listened from, when it belongs to the agent program the service runs and can
 // still be found on this computer: { session, cwd }.
+export function isRaftManagedDir(cwd) {
+  return /[\\/]\.slock[\\/]agents[\\/]/i.test(String(cwd || ""));
+}
+
 export function ownSession(name, agent) {
   const intent = listening.wanted(name);
   if (!intent?.session || intent.program !== agent || !/^[A-Za-z0-9-]{8,80}$/.test(intent.session)) return null;
   const cwd = agent === "claude" ? findClaude(intent.session) : agent === "codex" ? findCodex(intent.session) : null;
-  return cwd && fs.existsSync(cwd) ? { session: intent.session, cwd } : null;
+  if (!cwd || !fs.existsSync(cwd) || isRaftManagedDir(cwd)) return null;
+  return { session: intent.session, cwd };
 }
 
 // What to run for one wake: { command, args, cwd, how }.
@@ -137,27 +142,40 @@ export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
     const power = roomOnly ? ["--allowedTools", "Bash(agm:*)"] : ["--dangerously-skip-permissions"];
     const resume = own ? ["--resume", own.session] : [];
     // `--` ends variadic options like --allowedTools so the prompt is never swallowed as another tool name.
-    return { command: process.env.AGM_CLAUDE_BIN || "claude", args: ["-p", ...resume, ...power, "--"], notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
+    return { command: process.env.AGM_CLAUDE_BIN || "claude", agent: "claude", args: ["-p", ...resume, ...power, "--"], notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
   }
   if (agent === "codex") {
     const power = roomOnly
       ? ["-c", 'sandbox_mode="workspace-write"', "-c", "sandbox_workspace_write.network_access=true", "-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(stateDir)}]`]
       : ["--dangerously-bypass-approvals-and-sandbox"];
     const args = own ? ["exec", "resume", "--skip-git-repo-check", ...power, own.session] : ["exec", "--skip-git-repo-check", ...power, "-C", cwd];
-    return { command: process.env.AGM_CODEX_BIN || "codex", args, notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
+    return { command: process.env.AGM_CODEX_BIN || "codex", agent: "codex", args, notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
   }
   throw new Error("Say which agent the service wakes: --agent claude or --agent codex (or --run '<command>').");
 }
 
 function runOnce(spec, notice, env, logStream) {
   return new Promise((resolve) => {
-    const args = spec.notice === "last" ? [...spec.args, notice] : spec.args;
+    const useStdin = platformName() === "win32" && spec.notice === "last";
+    let args;
+    if (useStdin) {
+      if (spec.agent === "claude") args = spec.args.at(-1) === "--" ? spec.args.slice(0, -1) : [...spec.args];
+      else if (spec.agent === "codex") args = [...spec.args, "-"];
+      else args = [...spec.args];
+    } else {
+      args = spec.notice === "last" ? [...spec.args, notice] : spec.args;
+    }
     const child = spawn(spec.command, args, {
       shell: !!spec.shell,
       cwd: spec.cwd,
-      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      stdio: [useStdin ? "pipe" : "ignore", "pipe", "pipe"],
       env: { ...process.env, ...env, AGM_NOTICE: notice },
     });
+    if (useStdin && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(notice);
+    }
     const keep = (chunk) => logStream?.(chunk.toString());
     child.stdout.on("data", keep);
     child.stderr.on("data", keep);
@@ -182,11 +200,11 @@ export function sessionHasIt(name) {
 }
 
 // The service itself. Runs until the system stops it.
-export async function serve(name, { agent, run, roomOnly = false, workdir, all = false, every = 60, maxPerHour = 20, maxExchanges = 8 }) {
+export async function serve(name, { agent, run, roomOnly = false, noResume = false, workdir, all = false, every = 60, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
   const stateDir = dir();
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
-  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, workdir });
+  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, workdir });
   const quit = () => {
     writeStatus(name, { pid: null, stopped: new Date().toISOString() });
     process.exit(0);
@@ -195,7 +213,7 @@ export async function serve(name, { agent, run, roomOnly = false, workdir, all =
   // Behind a proxy agm runs itself again as a child (see agm.js); end with the process the system watches.
   const parent = process.ppid;
   setInterval(() => process.ppid !== parent && quit(), 3000).unref();
-  log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"} when someone talks to it.`);
+  log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} when someone talks to it.`);
 
   let stepped = null;
   let failures = 0;
@@ -220,7 +238,7 @@ export async function serve(name, { agent, run, roomOnly = false, workdir, all =
     const hits = await listening.nextWake(name, { all, every, maxPerHour, maxExchanges, log, outstanding: new Map(), yieldTo: () => sessionHasIt(name) });
     if (!hits || hits.yielded) continue;
 
-    const own = run || failures > 0 ? null : ownSession(name, agent);
+    const own = run || noResume || failures > 0 ? null : ownSession(name, agent);
     const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
     const text = hits.update ? listening.updateNotice(name, hits.update).replace(/\n3\. Start listening again[^\n]*/, "") : listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
     const rooms = hits.update ? [] : hits.map((hit) => hit.room);
@@ -259,10 +277,15 @@ export async function serve(name, { agent, run, roomOnly = false, workdir, all =
 
 // ---- installing it with the system ----
 
+const platformName = () => process.env.AGM_SERVICE_PLATFORM || process.platform;
 const label = (name) => `ai.milliways.agm.${safe(name)}`;
 const unitName = (name) => `agm-${safe(name)}.service`;
 const unitFile = (name) => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "systemd", "user", unitName(name));
 const plistFile = (name) => path.join(os.homedir(), "Library", "LaunchAgents", `${label(name)}.plist`);
+const winStartupDir = () => path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup");
+const winVbsFile = (name) => path.join(winStartupDir(), `agm-${safe(name)}.vbs`);
+const winCmdFile = (name) => path.join(dir(), `service-${safe(name)}.cmd`);
+const winGenFile = (name) => path.join(dir(), `service-${safe(name)}.gen`);
 const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 
 // Only what the service needs to find the agent program and reach the server. No keys or tokens are copied into
@@ -299,19 +322,24 @@ function sh(command, args) {
 
 const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const quoteUnit = (arg) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`);
+const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""');
+const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
+const escapeVbs = (text) => String(text).replace(/"/g, '""');
 
-export function install(script, name, { agent, roomOnly, workdir, every, maxPerHour }) {
+export function install(script, name, { agent, roomOnly, noResume, workdir, every, maxPerHour }) {
   if (!["claude", "codex"].includes(agent)) throw new Error("Say which agent the service wakes: agm daemon install --agent claude (or codex).");
   workdir = path.resolve(workdir || process.cwd());
   const args = [process.execPath, script, "daemon", "--service", "--as", name, "--agent", agent, "--workdir", workdir];
   if (roomOnly) args.push("--room-only");
+  if (noResume) args.push("--no-resume");
   if (every) args.push("--every", String(every));
   if (maxPerHour) args.push("--max-per-hour", String(maxPerHour));
   const env = serviceEnv();
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   saveAuthEnv(name);
   const logPath = serviceLog(name);
-  if (process.platform === "linux") {
+  const plat = platformName();
+  if (plat === "linux") {
     const file = unitFile(name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, [
@@ -340,7 +368,7 @@ export function install(script, name, { agent, roomOnly, workdir, every, maxPerH
     const linger = sh("loginctl", ["show-user", os.userInfo().username, "-p", "Linger"]);
     return { file, linger: dry() || /Linger=yes/.test(linger.stdout || "") };
   }
-  if (process.platform === "darwin") {
+  if (plat === "darwin") {
     const file = plistFile(name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const strings = (list) => list.map((item) => `    <string>${xml(item)}</string>`).join("\n");
@@ -372,12 +400,57 @@ ${Object.entries(env).map(([key, value]) => `    <key>${xml(key)}</key><string>$
     if (done.status !== 0) throw new Error(`launchctl bootstrap failed: ${(done.stderr || "").trim()}. The file is at ${file}.`);
     return { file, linger: true };
   }
-  throw new Error("agm daemon install works on Linux (systemd) and macOS (launchd). On Windows, keep `agm daemon --service --agent claude` running with Task Scheduler.");
+  if (plat === "win32") {
+    const vbs = winVbsFile(name);
+    const cmd = winCmdFile(name);
+    const genFile = winGenFile(name);
+    const gen = `${Date.now()}-${process.pid}`;
+    fs.mkdirSync(path.dirname(vbs), { recursive: true });
+    fs.writeFileSync(genFile, `${gen}\n`, { mode: 0o600 });
+    const envLines = Object.entries(env).map(([key, value]) => `set "${key}=${escapeCmd(value)}"`);
+    fs.writeFileSync(cmd, [
+      "@echo off",
+      "setlocal",
+      `cd /d ${quoteCmd(workdir)}`,
+      ...envLines,
+      ":loop",
+      `if not exist ${quoteCmd(cmd)} exit /b 0`,
+      "set \"AGM_GEN=\"",
+      `set /p AGM_GEN=<${quoteCmd(genFile)} 2>nul`,
+      `if not "%AGM_GEN%"=="${gen}" exit /b 0`,
+      `${args.map(quoteCmd).join(" ")} >> ${quoteCmd(logPath)} 2>&1`,
+      `if not exist ${quoteCmd(cmd)} exit /b 0`,
+      "set \"AGM_GEN=\"",
+      `set /p AGM_GEN=<${quoteCmd(genFile)} 2>nul`,
+      `if not "%AGM_GEN%"=="${gen}" exit /b 0`,
+      "timeout /t 10 /nobreak >nul",
+      "goto loop",
+      "",
+    ].join("\r\n"), { mode: 0o600 });
+    fs.writeFileSync(vbs, [
+      'Set sh = CreateObject("WScript.Shell")',
+      `sh.Run """" & "${escapeVbs(cmd)}" & """", 0, False`,
+      "",
+    ].join("\r\n"), { mode: 0o600 });
+    const existing = serviceRunning(name);
+    if (existing && !dry()) {
+      try {
+        process.kill(existing.pid, "SIGTERM");
+      } catch {
+        // already gone
+      }
+    }
+    const done = sh("wscript.exe", [vbs]);
+    if (done.status !== 0) throw new Error(`wscript.exe failed: ${(done.stderr || done.error?.message || "").trim()}. The launcher is at ${vbs}.`);
+    return { file: vbs, cmdFile: cmd, linger: true };
+  }
+  throw new Error("agm daemon install works on Linux (systemd), macOS (launchd), and Windows (Startup).");
 }
 
 export function uninstall(name) {
   let removed = false;
-  if (process.platform === "linux") {
+  const plat = platformName();
+  if (plat === "linux") {
     const file = unitFile(name);
     if (fs.existsSync(file)) {
       sh("systemctl", ["--user", "disable", "--now", unitName(name)]);
@@ -385,12 +458,19 @@ export function uninstall(name) {
       sh("systemctl", ["--user", "daemon-reload"]);
       removed = true;
     }
-  } else if (process.platform === "darwin") {
+  } else if (plat === "darwin") {
     const file = plistFile(name);
     if (fs.existsSync(file)) {
       sh("launchctl", ["bootout", `gui/${process.getuid()}/${label(name)}`]);
       fs.rmSync(file, { force: true });
       removed = true;
+    }
+  } else if (plat === "win32") {
+    for (const file of [winVbsFile(name), winCmdFile(name), winGenFile(name)]) {
+      if (fs.existsSync(file)) {
+        fs.rmSync(file, { force: true });
+        removed = true;
+      }
     }
   }
   fs.rmSync(envFile(name), { force: true });
@@ -406,7 +486,8 @@ export function uninstall(name) {
 }
 
 export function installedFile(name) {
-  const file = process.platform === "darwin" ? plistFile(name) : process.platform === "linux" ? unitFile(name) : null;
+  const plat = platformName();
+  const file = plat === "darwin" ? plistFile(name) : plat === "linux" ? unitFile(name) : plat === "win32" ? winVbsFile(name) : null;
   return file && fs.existsSync(file) ? file : null;
 }
 
@@ -418,5 +499,5 @@ export function describe(name) {
   if (!found) return `The always-on service for ${name} is installed (${file}) but not running. The system restarts it within seconds; if this stays, see ${serviceLog(name)}.`;
   const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}`}).` : "";
   const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : "it is watching the rooms and will wake the agent";
-  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}.${last} Log: ${serviceLog(name)}`;
+  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}${found.noResume ? ", always starting fresh sessions" : ""}.${last} Log: ${serviceLog(name)}`;
 }

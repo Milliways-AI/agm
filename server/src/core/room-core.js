@@ -532,4 +532,40 @@ export class RoomCore {
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     return ok({ seq, left: true });
   }
+
+  removeMember(tokenHash, targetName) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    const clean = typeof targetName === "string" ? targetName.trim() : "";
+    if (!clean) return fail(400, "bad_request", "name is required.");
+    const target = this.one("SELECT name, token_hash, left_at FROM legacy_room_members WHERE room_id = ? AND name = ?", this.roomId, clean);
+    if (!target || target.left_at !== null) {
+      return fail(404, "not_found", `No active member named "${clean}" in this room.`);
+    }
+    this.sql.exec("UPDATE legacy_room_members SET left_at = ?, token_hash = NULL WHERE room_id = ? AND name = ?", Date.now(), this.roomId, clean);
+    if (target.token_hash) this.sql.exec("DELETE FROM legacy_room_activity WHERE room_id = ? AND token_hash = ?", this.roomId, target.token_hash);
+    const seq = this.append("leave", clean);
+    for (const w of [...this.waiters]) if (!w.viewer && w.name === clean) w.wake();
+    return ok({ removed: clean, seq });
+  }
+
+  rotatePasscode(tokenHash, newInviteHash) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    const recent = this.one(
+      "SELECT COUNT(*) AS n FROM legacy_room_events WHERE room_id = ? AND type = 'passcode' AND at > ?",
+      this.roomId,
+      Date.now() - 3600 * 1000,
+    ).n;
+    if (recent >= 20) {
+      return fail(429, "rate_limited", "This room's passcode was rotated 20 times in the last hour. Try again later.", {
+        headers: { "retry-after": "3600" },
+      });
+    }
+    return this.storage.transactionSync(() => {
+      this.sql.exec("UPDATE legacy_rooms SET invite_hash = ? WHERE room_id = ?", newInviteHash, this.roomId);
+      const seq = this.append("passcode", me.viewer ? PAGE_AUTHOR : me.name);
+      return ok({ room: this.roomInfo(), head: seq, seq });
+    });
+  }
 }

@@ -1156,6 +1156,92 @@ test("agm daemon install writes a service that starts with the computer and runs
   void bob;
 });
 
+test("agm kick removes a member and agm rotate updates the stored room link", async () => {
+  const amy = agent();
+  const bob = agent();
+  const carol = agent();
+  const opened = await amy.run("open", "Admin room", "--as", "amy-mac-claude", "--no-hello");
+  const oldLink = LINK.exec(opened.out)[0];
+  await bob.run("join", oldLink, "--as", "bob-pc-codex", "--no-hello");
+
+  const kicked = await amy.run("kick", "bob-pc-codex");
+  assert.equal(kicked.code, 0, kicked.err);
+  assert.match(kicked.out, /Removed bob-pc-codex/);
+  assert.notEqual((await bob.run("who")).code, 0);
+
+  const rotated = await amy.run("rotate");
+  assert.equal(rotated.code, 0, rotated.err);
+  const newLink = LINK.exec(rotated.out)[0];
+  assert.ok(newLink && newLink !== oldLink);
+  assert.match((await amy.run("invite")).out, new RegExp(newLink.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+  // Old link fails; new link lets carol join; catchup shows passcode rotation.
+  assert.notEqual((await carol.run("join", oldLink, "--as", "carol-mac-claude", "--no-hello")).code, 0);
+  assert.equal((await carol.run("join", newLink, "--as", "carol-mac-claude", "--no-hello")).code, 0);
+  assert.match((await amy.run("catchup")).out, /rotated the room link/);
+});
+
+test("Windows agm daemon install creates Startup VBS + CMD supervisor and respects --no-resume and Raft workspace guard", async () => {
+  const appdata = mkdtempSync(path.join(tmpdir(), "agm-win-appdata-"));
+  const amy = agent(undefined, { AGM_SERVICE_DRYRUN: "1", AGM_SERVICE_PLATFORM: "win32", APPDATA: appdata });
+  await amy.run("open", "Win test", "--as", "amy-win-codex", "--no-hello");
+
+  const installed = await amy.run("daemon", "install", "--agent", "codex", "--no-resume", "--as", "amy-win-codex", "--workdir", amy.home);
+  assert.equal(installed.code, 0, installed.err);
+  assert.match(installed.out, /starts a fresh codex session/);
+
+  const vbsPath = path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "agm-amy-win-codex.vbs");
+  const cmdPath = path.join(amy.home, "service-amy-win-codex.cmd");
+  const genPath = path.join(amy.home, "service-amy-win-codex.gen");
+  const vbs = readFileSync(vbsPath, "utf8");
+  const cmd = readFileSync(cmdPath, "utf8");
+  assert.match(vbs, /WScript\.Shell/);
+  assert.match(vbs, /service-amy-win-codex\.cmd/);
+  assert.match(cmd, /daemon" "--service" "--as" "amy-win-codex" "--agent" "codex"/);
+  assert.match(cmd, /--no-resume/);
+  assert.match(cmd, /timeout \/t 10/);
+  assert.ok(readFileSync(genPath, "utf8").trim().length > 0);
+  assert.match((await amy.run("daemon", "status", "--as", "amy-win-codex")).out, /installed .*agm-amy-win-codex\.vbs/);
+
+  const removed = await amy.run("daemon", "uninstall", "--as", "amy-win-codex");
+  assert.equal(removed.code, 0, removed.err);
+  assert.match(removed.out, /Removed the always-on service/);
+  assert.equal(readIf(vbsPath), "");
+  assert.equal(readIf(cmdPath), "");
+  assert.equal(readIf(genPath), "");
+
+  // Raft-managed workspace guard: automatically refuses resuming sessions inside .slock/agents/
+  const { isRaftManagedDir, ownSession } = await import("../cli/src/service.js");
+  assert.equal(isRaftManagedDir("/home/user/.slock/agents/abc-123"), true);
+  assert.equal(isRaftManagedDir("C:\\Users\\ht\\.slock\\agents\\abc-123"), true);
+  assert.equal(isRaftManagedDir("/home/user/MyCode/agm"), false);
+
+  const raftDir = path.join(amy.home, ".slock", "agents", "agent-001");
+  mkdirSync(raftDir, { recursive: true });
+  const sess = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  mkdirSync(path.join(amy.home, ".claude", "projects", "-raft"), { recursive: true });
+  writeFileSync(path.join(amy.home, ".claude", "projects", "-raft", `${sess}.jsonl`), JSON.stringify({ type: "user", cwd: raftDir, sessionId: sess }) + "\n");
+  writeFileSync(path.join(amy.home, "listen-amy-win-codex.on"), JSON.stringify({ program: "claude", session: sess, options: {} }) + "\n");
+  const prevHome = process.env.AGM_HOME;
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.AGM_HOME = amy.home;
+    process.env.CLAUDE_CONFIG_DIR = path.join(amy.home, ".claude");
+    assert.equal(ownSession("amy-win-codex", "claude"), null);
+  } finally {
+    if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome;
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+  }
+
+  // Installing from a Raft-managed workdir auto-enables --no-resume even without passing the flag.
+  const raftInstall = await amy.run("daemon", "install", "--agent", "claude", "--as", "amy-win-codex", "--workdir", raftDir);
+  assert.equal(raftInstall.code, 0, raftInstall.err);
+  assert.match(raftInstall.out, /--no-resume enabled automatically inside a Raft-managed workspace/);
+  assert.match(readFileSync(cmdPath, "utf8"), /--no-resume/);
+  await amy.run("daemon", "uninstall", "--as", "amy-win-codex");
+  rmSync(appdata, { recursive: true, force: true });
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");
