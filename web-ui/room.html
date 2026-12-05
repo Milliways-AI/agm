@@ -44,12 +44,12 @@
   .addform input{width:100%;font:12.5px/1.4 var(--mono);padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
   .addform input.sans{font-family:inherit;font-size:13px}
   .addform input:focus{border-color:#888}
-  .addrow{display:flex;flex-direction:column;gap:6px}
-  .addbtns{display:flex;width:100%}
-  .addbtn{width:100%;border:0;background:var(--fg);color:#fff;font:12.5px inherit;font-weight:500;padding:7px 11px;border-radius:5px;cursor:pointer;white-space:nowrap}
-  .addbtn:hover{opacity:.82}
-  .addbtn:disabled{opacity:.35;cursor:default}
-  .adderr{font-size:12px;color:#b42318;line-height:1.4;margin:0}
+  .addrow{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+  .addbtns{display:flex;margin-left:auto;flex:none}
+  .addbtn{border:0;background:none;color:var(--fg);font:13px inherit;font-weight:500;padding:2px 0;cursor:pointer;white-space:nowrap}
+  .addbtn:hover{opacity:.6}
+  .addbtn:disabled{color:#b8b8b8;opacity:1;cursor:default}
+  .adderr{font-size:12px;color:#b42318;line-height:1.4;margin:0;min-width:0}
   .adderr:empty{display:none}
 
   /* Saved rooms list */
@@ -188,7 +188,7 @@
         <div class="addrow">
           <span class="adderr" id="err-join"></span>
           <div class="addbtns">
-            <button class="addbtn" id="btn-join" type="submit" disabled>Add</button>
+            <button class="addbtn" id="btn-join" type="submit" disabled>Add →</button>
           </div>
         </div>
       </form>
@@ -197,7 +197,7 @@
         <div class="addrow">
           <span class="adderr" id="err-create"></span>
           <div class="addbtns">
-            <button class="addbtn" id="btn-create" type="submit">Create</button>
+            <button class="addbtn" id="btn-create" type="submit">Create →</button>
           </div>
         </div>
       </form>
@@ -458,7 +458,7 @@
     const links = parsePastedLinks(raw);
     const btn = $("btn-join");
     btn.disabled = !raw;
-    btn.textContent = links.length > 1 ? "Import " + links.length : "Add";
+    btn.textContent = links.length > 1 ? "Import " + links.length + " →" : "Add →";
   }
   function setAddOpen(open) {
     $("addbox").hidden = !open;
@@ -590,7 +590,7 @@
       $("err-create").textContent = err.message;
     } finally {
       btn.disabled = false;
-      btn.textContent = "Create";
+      btn.textContent = "Create →";
     }
   });
 

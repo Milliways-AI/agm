@@ -21,7 +21,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
   agm catchup                      what is new since last time
-  agm reply --from <sender> --reply <seq> [-- "<answer>"]  answer an inline message, or mark it read silently
+  agm reply --from <sender> [--reply <seq>] [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
   agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
@@ -457,10 +457,31 @@ const commands = {
 
   async reply({ flags, words }, state) {
     const profile = me(state, flags);
-    const seq = Number(flags.reply);
-    if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Specify the message number with --reply.");
+    let seq = flags.reply !== undefined ? Number(flags.reply) : null;
+    if (seq !== null && (!Number.isSafeInteger(seq) || seq < 1)) throw new Error("Specify the message number with --reply.");
     let room;
-    if (!flags.room && Object.keys(profile.rooms).length > 1) {
+    if (seq === null) {
+      const candidates = flags.room || Object.keys(profile.rooms).length <= 1
+        ? [pickRoom(profile, flags.room)]
+        : Object.values(profile.rooms);
+      if (!flags.room && candidates.length > 1 && !flags.from) throw new Error("Use --from <sender> or specify --room.");
+      const matches = await Promise.all(candidates.map(async candidate => {
+        const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
+          query: { after: candidate.cursor || 0, limit: 100, peek: 1 } });
+        const fromOthers = page.events.filter(item => item.type === "message" && item.author !== candidate.name);
+        if (fromOthers.length !== 1) return null;
+        const only = fromOthers[0];
+        if (flags.from && only.author !== flags.from) return null;
+        return { room: candidate, seq: only.seq };
+      }));
+      const found = matches.filter(Boolean);
+      if (found.length !== 1) {
+        if (candidates.length === 1) throw new Error(`Read the room first: agm catchup --as ${candidates[0].name} --room ${candidates[0].id}`);
+        throw new Error("Cannot identify one room for this message. Check agm rooms and specify --room.");
+      }
+      room = found[0].room;
+      seq = found[0].seq;
+    } else if (!flags.room && Object.keys(profile.rooms).length > 1) {
       if (!flags.from) throw new Error("Use --from <sender> or specify --room.");
       // Sequence numbers are local to each room. Resolve only a unique match.
       const matches = await Promise.all(Object.values(profile.rooms).map(async candidate => {

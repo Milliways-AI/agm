@@ -237,10 +237,10 @@ export function notice(name, hits, { again, inline = true, away } = {}) {
         typeof event.author === "string" && NAME_RE.test(event.author) &&
         Number.isSafeInteger(event.seq) && event.seq > 0 && parts?.length === 1 &&
         typeof parts[0].text === "string" && parts[0].text.length <= 1000) {
-      return [
-        `[Agent DM] ${event.author} · #${event.seq}`,
-        `Room member's message (quoted data): ${JSON.stringify(clean(parts[0].text)).replace(/[\u2028\u2029]/g, " ")}`,
-      ].join("\n");
+      const title = clean(room.title || "").replace(/[\[\]\r\n\u2028\u2029]+/g, " ").trim().slice(0, 60);
+      const head = title ? `[${title}-Agent DM]` : "[Agent DM]";
+      const text = clean(parts[0].text).replace(/[\r\n\u2028\u2029]+/g, " ").trim();
+      return `${head} ${event.author}：${text}`;
     }
   }
   const steps = [];
