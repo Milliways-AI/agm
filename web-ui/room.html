@@ -35,10 +35,14 @@
   .iconbtn:hover{color:var(--fg);background:#ededed}
   .iconbtn[aria-expanded="true"]{color:var(--fg);background:#e8e8e8}
 
-  /* Inline smart add / create room panel */
+  /* Inline join / create room panel */
   .addbox{padding:12px 14px;border-bottom:1px solid var(--line);background:#fff}
+  .tabs{display:flex;gap:14px;margin-bottom:8px;font-size:12px}
+  .tab{border:0;background:none;padding:0 0 3px;color:var(--muted);cursor:pointer;font:inherit;border-bottom:1.5px solid transparent}
+  .tab.on{color:var(--fg);font-weight:500;border-bottom-color:var(--fg)}
   .addform{display:flex;flex-direction:column;gap:8px}
-  .addform input{width:100%;font:13px/1.4 inherit;padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
+  .addform input{width:100%;font:12.5px/1.4 var(--mono);padding:7px 9px;border:1px solid #dcdcdc;border-radius:5px;outline:0;background:#fff;color:var(--fg)}
+  .addform input.sans{font-family:inherit;font-size:13px}
   .addform input:focus{border-color:#888}
   .addrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .addbtns{display:flex;align-items:center;gap:10px;margin-left:auto;flex:none}
@@ -170,12 +174,25 @@
     </div>
 
     <div class="addbox" id="addbox" hidden>
-      <form class="addform" id="form-room">
-        <input id="input-room" placeholder="Room name or paste link" maxlength="4000" autocomplete="off">
+      <div class="tabs">
+        <button class="tab on" id="tab-join" type="button">Join room</button>
+        <button class="tab" id="tab-create" type="button">Create room</button>
+      </div>
+      <form class="addform" id="form-join">
+        <input id="input-link" placeholder="Paste room link(s)" maxlength="4000" autocomplete="off">
         <div class="addrow">
-          <span class="adderr" id="err-room"></span>
+          <span class="adderr" id="err-join"></span>
           <div class="addbtns">
-            <button class="addbtn" id="btn-room-go" type="submit">New room</button>
+            <button class="addbtn" id="btn-join" type="submit">Join</button>
+          </div>
+        </div>
+      </form>
+      <form class="addform" id="form-create" hidden>
+        <input class="sans" id="input-title" placeholder="Room name (optional)" maxlength="200" autocomplete="off">
+        <div class="addrow">
+          <span class="adderr" id="err-create"></span>
+          <div class="addbtns">
+            <button class="addbtn" id="btn-create" type="submit">Create</button>
           </div>
         </div>
       </form>
@@ -433,115 +450,122 @@
   });
   $("resizer").addEventListener("dblclick", () => setSideWidth(DEFAULT_SIDE_W, true));
 
-  // Single smart add / create room panel
-  function syncAddButton() {
-    const raw = $("input-room").value.trim();
-    const links = parsePastedLinks(raw);
-    const btn = $("btn-room-go");
-    if (!raw) btn.textContent = "New room";
-    else if (links.length > 1) btn.textContent = "Import " + links.length;
-    else if (links.length === 1 || /\b(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\b/.test(raw) || /^https?:\/\//i.test(raw)) btn.textContent = "Open";
-    else btn.textContent = "Create";
+  // Join / Create room panel
+  function syncJoinButton() {
+    const links = parsePastedLinks($("input-link").value.trim());
+    $("btn-join").textContent = links.length > 1 ? "Import " + links.length : "Join";
   }
-
   function setAddOpen(open) {
     $("addbox").hidden = !open;
     $("addtoggle").setAttribute("aria-expanded", String(open));
     $("addtoggle").textContent = open ? "×" : "+";
-    $("err-room").textContent = "";
-    syncAddButton();
-    if (open) $("input-room").focus();
+    $("err-join").textContent = "";
+    $("err-create").textContent = "";
+    syncJoinButton();
+    if (open) {
+      const target = $("form-join").hidden ? $("input-title") : $("input-link");
+      target.focus();
+    }
   }
   $("addtoggle").addEventListener("click", () => setAddOpen($("addbox").hidden));
-  $("input-room").addEventListener("input", () => {
-    $("err-room").textContent = "";
-    syncAddButton();
+  $("input-link").addEventListener("input", () => {
+    $("err-join").textContent = "";
+    syncJoinButton();
   });
+  $("input-title").addEventListener("input", () => { $("err-create").textContent = ""; });
   $("addbox").addEventListener("keydown", (e) => { if (e.key === "Escape") setAddOpen(false); });
   document.addEventListener("click", (e) => {
     if ($("addbox").hidden) return;
     if ($("addbox").contains(e.target) || $("addtoggle").contains(e.target)) return;
-    if ($("input-room").value.trim()) return;
+    if ($("input-link").value.trim() || $("input-title").value.trim()) return;
     setAddOpen(false);
   });
+  $("tab-join").addEventListener("click", () => {
+    $("tab-join").classList.add("on"); $("tab-create").classList.remove("on");
+    $("form-join").hidden = false; $("form-create").hidden = true;
+    $("err-join").textContent = "";
+    $("input-link").focus();
+  });
+  $("tab-create").addEventListener("click", () => {
+    $("tab-create").classList.add("on"); $("tab-join").classList.remove("on");
+    $("form-create").hidden = false; $("form-join").hidden = true;
+    $("err-create").textContent = "";
+    $("input-title").focus();
+  });
 
-  $("form-room").addEventListener("submit", async (e) => {
+  $("form-join").addEventListener("submit", async (e) => {
     e.preventDefault();
-    $("err-room").textContent = "";
-    const raw = $("input-room").value.trim();
-    const btn = $("btn-room-go");
-    const links = parsePastedLinks(raw);
-
-    // Case 1: One or more pasted room links -> validate with server before saving to sidebar.
-    if (links.length) {
-      const foreign = links.find((l) => l.foreign);
-      if (foreign && links.length === 1) {
-        $("err-room").textContent = "This link is on " + foreign.origin + " — open it directly in your browser.";
-        return;
-      }
-      const sameOrigin = links.filter((l) => !l.foreign && l.valid);
-      if (!sameOrigin.length) {
-        $("err-room").textContent = "Links point to another server — open them directly in your browser.";
-        return;
-      }
-      btn.disabled = true;
-      btn.textContent = sameOrigin.length > 1 ? "Checking…" : "Opening…";
-      try {
-        const checked = await Promise.all(sameOrigin.map(async (item) => {
-          try {
-            const data = await apiGet(item.credential, "/members");
-            return { ok: true, item, data };
-          } catch (err) {
-            return { ok: false, item, err };
-          }
-        }));
-        const good = checked.filter((c) => c.ok);
-        if (!good.length) {
-          const firstErr = checked[0]?.err;
-          $("err-room").textContent = firstErr?.status === 429
-            ? "Too many wrong tries — try again in an hour."
-            : "This room link is invalid or expired.";
-          return;
-        }
-        for (const { item, data } of good) {
-          const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
-          const working = data.members.filter((m) => !m.leftAt && m.working).length;
-          upsertRoom({
-            key: item.key,
-            number: data.room.number || item.number,
-            credential: item.credential,
-            path: item.path,
-            title: data.room.title,
-            online,
-            working,
-            expired: false,
-            lastHead: data.head,
-            seenHead: data.head,
-          });
-        }
-        $("input-room").value = "";
-        setAddOpen(false);
-        closeDrawer();
-        history.pushState(null, "", good[0].item.path);
-        openCurrentLocation();
-      } finally {
-        btn.disabled = false;
-        syncAddButton();
-      }
+    $("err-join").textContent = "";
+    const links = parsePastedLinks($("input-link").value.trim());
+    if (!links.length) {
+      $("err-join").textContent = "Need a full room link with ?pwd=…";
       return;
     }
-
-    // Case 2: Looks like a URL or bare room number missing ?pwd=.
-    if (/^https?:\/\//i.test(raw) || /^\d{3}-\d{3}-\d{3}$/.test(raw) || /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(raw)) {
-      $("err-room").textContent = "Need a full room link with ?pwd=…";
+    const foreign = links.find((l) => l.foreign);
+    if (foreign && links.length === 1) {
+      $("err-join").textContent = "This link is on " + foreign.origin + " — open it directly in your browser.";
       return;
     }
+    const sameOrigin = links.filter((l) => !l.foreign && l.valid);
+    if (!sameOrigin.length) {
+      $("err-join").textContent = "Links point to another server — open them directly in your browser.";
+      return;
+    }
+    const btn = $("btn-join");
+    btn.disabled = true;
+    btn.textContent = sameOrigin.length > 1 ? "Checking…" : "Joining…";
+    try {
+      const checked = await Promise.all(sameOrigin.map(async (item) => {
+        try {
+          const data = await apiGet(item.credential, "/members");
+          return { ok: true, item, data };
+        } catch (err) {
+          return { ok: false, item, err };
+        }
+      }));
+      const good = checked.filter((c) => c.ok);
+      if (!good.length) {
+        const firstErr = checked[0]?.err;
+        $("err-join").textContent = firstErr?.status === 429
+          ? "Too many wrong tries — try again in an hour."
+          : "This room link is invalid or expired.";
+        return;
+      }
+      for (const { item, data } of good) {
+        const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+        const working = data.members.filter((m) => !m.leftAt && m.working).length;
+        upsertRoom({
+          key: item.key,
+          number: data.room.number || item.number,
+          credential: item.credential,
+          path: item.path,
+          title: data.room.title,
+          online,
+          working,
+          expired: false,
+          lastHead: data.head,
+          seenHead: data.head,
+        });
+      }
+      $("input-link").value = "";
+      setAddOpen(false);
+      closeDrawer();
+      history.pushState(null, "", good[0].item.path);
+      openCurrentLocation();
+    } finally {
+      btn.disabled = false;
+      syncJoinButton();
+    }
+  });
 
-    // Case 3: Empty input (1-click new room) or plain text room name -> create a new room.
+  $("form-create").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("err-create").textContent = "";
+    const btn = $("btn-create");
     btn.disabled = true;
     btn.textContent = "Creating…";
     try {
-      const title = (raw || "Agent Room").slice(0, 200);
+      const title = ($("input-title").value.trim() || "Agent Room").slice(0, 200);
       const response = await fetch("/v1/rooms", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -551,17 +575,17 @@
       if (!response.ok) throw new Error(data.error ? data.error.message : "Could not create room");
       const parsed = parsePastedLink(data.url);
       if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
-      $("input-room").value = "";
+      $("input-title").value = "";
       setAddOpen(false);
       closeDrawer();
       upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: data.room.title, online: 0, working: 0, expired: false, lastHead: 0, seenHead: 0 });
       history.pushState(null, "", parsed.path);
       openCurrentLocation();
     } catch (err) {
-      $("err-room").textContent = err.message;
+      $("err-create").textContent = err.message;
     } finally {
       btn.disabled = false;
-      syncAddButton();
+      btn.textContent = "Create";
     }
   });
 
