@@ -884,7 +884,7 @@ test("Room file & image attachments (/v1/files + message file parts): chunked st
   });
   assert.equal(fileOnly.status, 201);
 
-  // Cross-room file reference & nonexistent file reference are rejected; >5 files rejected.
+  // Cross-room file reference & nonexistent file reference are rejected; >15 files rejected.
   const crossRef = await http("POST", "/messages", {
     credential: roomA.token,
     body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ file: { id: upRoomB.data.id } }] } },
@@ -892,7 +892,7 @@ test("Room file & image attachments (/v1/files + message file parts): chunked st
   assert.equal(crossRef.status, 404);
   const tooMany = await http("POST", "/messages", {
     credential: roomA.token,
-    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: Array.from({ length: 6 }, () => ({ file: { id: upPng.data.id } })) } },
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: Array.from({ length: 16 }, () => ({ file: { id: upPng.data.id } })) } },
   });
   assert.equal(tooMany.status, 400);
 

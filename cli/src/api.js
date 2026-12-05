@@ -56,7 +56,7 @@ export async function call(api, method, path, { credential, body, query, timeout
   return data;
 }
 
-export async function uploadFile(api, { credential, filename, mime = "application/octet-stream", bytes, timeoutSeconds = 120 } = {}) {
+export async function uploadFile(api, { credential, filename, mime = "application/octet-stream", bytes, timeoutSeconds = 300 } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + "/files");
   let response;
   try {
@@ -82,7 +82,7 @@ export async function uploadFile(api, { credential, filename, mime = "applicatio
   return data;
 }
 
-export async function downloadFile(api, fileId, { credential, timeoutSeconds = 120 } = {}) {
+export async function downloadFile(api, fileId, { credential, timeoutSeconds = 300 } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + `/files/${encodeURIComponent(fileId)}`);
   let response;
   try {

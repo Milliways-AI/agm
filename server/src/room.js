@@ -16,11 +16,11 @@ const SAFE_INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif",
 export const PROTOCOL = "0.9";
 export const LIMITS = {
   messageBytes: 64 * 1024,
-  fileBytes: 10 * 1024 * 1024,
-  filesPerMessage: 5,
-  filesPerRoom: 500,
-  roomFileBytes: 200 * 1024 * 1024,
-  uploadsPerHour: 60,
+  fileBytes: 95 * 1024 * 1024,
+  filesPerMessage: 15,
+  filesPerRoom: 10000,
+  roomFileBytes: 9 * 1024 * 1024 * 1024,
+  uploadsPerHour: 300,
   titleChars: 200,
   readmeBytes: 16 * 1024,
   members: 100,
@@ -1185,47 +1185,106 @@ export class Room extends DurableObject {
     if (Number.isFinite(declared) && declared > LIMITS.fileBytes) {
       return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
     }
-    const raw = new Uint8Array(await request.arrayBuffer());
-    if (raw.byteLength === 0) {
-      return this.jsonRes({ error: { code: "empty_file", message: "File is empty." } }, 400);
-    }
-    if (raw.byteLength > LIMITS.fileBytes) {
-      return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
-    }
     const now = Date.now();
     const recent = this.one("SELECT COUNT(*) AS n FROM attachments WHERE author = ? AND created_at > ?", me.name, now - 60 * 60 * 1000).n;
     if (recent >= LIMITS.uploadsPerHour) {
       return this.jsonRes({ error: { code: "rate_limited", message: `At most ${LIMITS.uploadsPerHour} file uploads per hour per member.` } }, 429, { "retry-after": "3600" });
     }
     const totals = this.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS total FROM attachments");
-    if (totals.n >= LIMITS.filesPerRoom || totals.total + raw.byteLength > LIMITS.roomFileBytes) {
-      return this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.filesPerRoom} files or ${LIMITS.roomFileBytes / (1024 * 1024)} MB).` } }, 413);
+    if (totals.n >= LIMITS.filesPerRoom || totals.total >= LIMITS.roomFileBytes) {
+      return this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.filesPerRoom} files or ${LIMITS.roomFileBytes / (1024 * 1024 * 1024)} GB).` } }, 413);
     }
+    if (!request.body) {
+      return this.jsonRes({ error: { code: "empty_file", message: "File is empty." } }, 400);
+    }
+    const roomBudget = LIMITS.roomFileBytes - totals.total;
     const name = sanitizeFileName(request.headers.get("x-agm-filename"));
     const mime = sanitizeMime(request.headers.get("content-type"));
-    const sha256 = await sha256HexBytes(raw);
     const id = `att_${randomHex(8)}`;
-    const chunks = Math.ceil(raw.byteLength / FILE_CHUNK_BYTES);
-    this.ctx.storage.transactionSync(() => {
+
+    // Stream incoming bytes into 512 KB SQLite BLOB chunks so Worker memory stays ~1-2 MB even for 95 MB uploads.
+    const digestStream = typeof crypto.DigestStream === "function" ? new crypto.DigestStream("SHA-256") : null;
+    const digestWriter = digestStream ? digestStream.getWriter() : null;
+    const fallbackBufs = digestStream ? null : [];
+    const reader = request.body.getReader();
+    const stage = new Uint8Array(FILE_CHUNK_BYTES);
+    let stageLen = 0;
+    let totalBytes = 0;
+    let chunkIdx = 0;
+
+    const cleanup = () => {
+      try { this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", id); } catch {}
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > LIMITS.fileBytes) {
+          await reader.cancel().catch(() => {});
+          if (digestWriter) await digestWriter.abort().catch(() => {});
+          cleanup();
+          return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
+        }
+        if (totalBytes > roomBudget) {
+          await reader.cancel().catch(() => {});
+          if (digestWriter) await digestWriter.abort().catch(() => {});
+          cleanup();
+          return this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.roomFileBytes / (1024 * 1024 * 1024)} GB).` } }, 413);
+        }
+        if (digestWriter) await digestWriter.write(value);
+        else fallbackBufs.push(value);
+
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const take = Math.min(FILE_CHUNK_BYTES - stageLen, value.byteLength - offset);
+          stage.set(value.subarray(offset, offset + take), stageLen);
+          stageLen += take;
+          offset += take;
+          if (stageLen === FILE_CHUNK_BYTES) {
+            this.sql.exec("INSERT INTO attachment_chunks (attachment_id, idx, data) VALUES (?, ?, ?)", id, chunkIdx++, stage.slice(0, FILE_CHUNK_BYTES));
+            stageLen = 0;
+          }
+        }
+      }
+      if (totalBytes === 0) {
+        if (digestWriter) await digestWriter.abort().catch(() => {});
+        cleanup();
+        return this.jsonRes({ error: { code: "empty_file", message: "File is empty." } }, 400);
+      }
+      if (stageLen > 0) {
+        this.sql.exec("INSERT INTO attachment_chunks (attachment_id, idx, data) VALUES (?, ?, ?)", id, chunkIdx++, stage.slice(0, stageLen));
+      }
+      let sha256;
+      if (digestWriter) {
+        await digestWriter.close();
+        const digest = await digestStream.digest;
+        sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      } else {
+        const merged = new Uint8Array(totalBytes);
+        let pos = 0;
+        for (const b of fallbackBufs) { merged.set(b, pos); pos += b.byteLength; }
+        sha256 = await sha256HexBytes(merged);
+      }
       this.sql.exec(
         "INSERT INTO attachments (id, author, name, mime, size, sha256, chunks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         id,
         me.name,
         name,
         mime,
-        raw.byteLength,
+        totalBytes,
         sha256,
-        chunks,
+        chunkIdx,
         now,
       );
-      for (let i = 0; i < chunks; i++) {
-        const start = i * FILE_CHUNK_BYTES;
-        const slice = raw.subarray(start, Math.min(raw.byteLength, start + FILE_CHUNK_BYTES));
-        this.sql.exec("INSERT INTO attachment_chunks (attachment_id, idx, data) VALUES (?, ?, ?)", id, i, slice);
-      }
-    });
-    this.touch();
-    return this.jsonRes({ id, name, mime, size: raw.byteLength, sha256 }, 201);
+      this.touch();
+      return this.jsonRes({ id, name, mime, size: totalBytes, sha256 }, 201);
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   handleFileDownload(request, fileId) {
@@ -1241,16 +1300,27 @@ export class Room extends DurableObject {
     if (!row) {
       return this.jsonRes({ error: { code: "not_found", message: "Attachment not found in this room." } }, 404);
     }
-    const chunkRows = this.sql.exec("SELECT data FROM attachment_chunks WHERE attachment_id = ? ORDER BY idx", fileId).toArray();
-    const out = new Uint8Array(row.size);
-    let offset = 0;
-    for (const c of chunkRows) {
-      const part = c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data);
-      out.set(part, offset);
-      offset += part.byteLength;
-    }
+    const totalChunks = row.chunks;
+    const sql = this.sql;
+    let idx = 0;
+    // Stream 512 KB chunks on demand so Worker memory stays < 1 MB even for 95 MB downloads.
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (idx >= totalChunks) {
+          controller.close();
+          return;
+        }
+        const c = sql.exec("SELECT data FROM attachment_chunks WHERE attachment_id = ? AND idx = ?", fileId, idx).toArray()[0];
+        idx++;
+        if (!c) {
+          controller.error(new Error("Missing attachment chunk"));
+          return;
+        }
+        controller.enqueue(c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data));
+      },
+    });
     const inline = SAFE_INLINE_IMAGE_MIMES.has(row.mime);
-    return new Response(out, {
+    return new Response(stream, {
       status: 200,
       headers: {
         "content-type": row.mime,

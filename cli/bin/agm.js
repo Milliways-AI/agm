@@ -25,7 +25,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm reply --from <sender> [--reply <seq>] [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
-  agm say ["<text>"] [--file <path> ...] [--to a,b] [--reply <seq>]  send text and/or up to 5 files/images (10 MB each)
+  agm say ["<text>"] [--file <path> ...] [--to a,b] [--reply <seq>]  send text and/or up to 15 files/images (95 MB each)
   agm download <att_id> [--out <path>]  download an image or file attachment from the room
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
@@ -148,8 +148,8 @@ function safeDownloadName(name) {
   return !base || base === "." || base === ".." ? "file" : base.slice(0, 180);
 }
 
-const MAX_CLI_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_CLI_FILES_PER_MSG = 5;
+const MAX_CLI_FILE_BYTES = 95 * 1024 * 1024;
+const MAX_CLI_FILES_PER_MSG = 15;
 
 const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())];
 
