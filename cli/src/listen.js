@@ -16,7 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { call, ApiError, latestSeen } from "./api.js";
+import { call, ApiError, latestSeen, noteServerCli } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, save } from "./state.js";
@@ -173,6 +173,83 @@ export function stop(name) {
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const ROOM_RE = /^[a-z0-9]{6,32}$/;
 
+// Real-time WebSocket event stream for one room. Returns { result, opened } where result is a wake hit,
+// { left: true }, or null (round ended / socket closed -> caller reconnects or falls back to HTTP long-poll).
+function watchRoomWs(room, { getAfter, round, onEvents }) {
+  return new Promise((resolve) => {
+    const wsUrl = new URL(room.api.replace(/^http/, "ws").replace(/\/+$/, "") + "/ws");
+    wsUrl.searchParams.set("after", String(getAfter()));
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${room.token}` } });
+    } catch {
+      return resolve({ opened: false, result: null });
+    }
+    let settled = false;
+    let opened = false;
+    let pingTimer = null;
+    let openTimer = null;
+    let chain = Promise.resolve();
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(pingTimer);
+      clearTimeout(openTimer);
+      round.signal?.removeEventListener("abort", onAbort);
+      try { ws.close(1000, "done"); } catch {}
+      resolve({ opened, result });
+    };
+    const onAbort = () => finish(null);
+    if (round.over) return finish(null);
+    round.signal?.addEventListener("abort", onAbort, { once: true });
+    openTimer = setTimeout(() => { if (!opened) finish(null); }, 8000);
+    openTimer.unref?.();
+
+    ws.addEventListener("open", () => {
+      opened = true;
+      clearTimeout(openTimer);
+      pingTimer = setInterval(() => {
+        if (round.over || settled) return;
+        try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+      }, 25000);
+      pingTimer.unref?.();
+    });
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+      } catch {
+        return;
+      }
+      if (msg?.cli) noteServerCli(room.api, msg.cli);
+      if (msg?.type === "hello" && typeof msg.room?.title === "string" && msg.room.title !== room.title) {
+        room.title = msg.room.title;
+        try {
+          const latest = load();
+          if (latest.profiles?.[room.name]?.rooms?.[room.id]) {
+            latest.profiles[room.name].rooms[room.id].title = msg.room.title;
+            save(latest);
+          }
+        } catch {}
+      }
+      if (msg?.type === "events" && Array.isArray(msg.events) && msg.events.length) {
+        chain = chain.then(async () => {
+          if (settled || round.over) return;
+          const hit = await onEvents(msg.events);
+          if (hit) finish(hit);
+        }).catch(() => {});
+      }
+    });
+    ws.addEventListener("close", (ev) => {
+      if (ev.code === 4001 || ev.reason === "left") return finish({ room, left: true });
+      finish(null);
+    });
+    ws.addEventListener("error", () => {
+      if (!opened) finish(null);
+    });
+  });
+}
+
 // Waits on one room until it has messages meant for this agent. Resolves with them, or with { left } when
 // this agent is no longer in the room, or with null when the round was called off.
 async function watchRoom(room, { all, told, round, outstanding }) {
@@ -191,32 +268,15 @@ async function watchRoom(room, { all, told, round, outstanding }) {
     }
     return pairMemo;
   };
-  let errors = 0;
-  while (!round.over) {
-    // The agent may have read further or renamed the room since we last looked.
+  const processEvents = async (events) => {
     const current = load().profiles?.[room.name]?.rooms?.[room.id];
     if (!current) return { room, left: true };
     if (current.title && current.title !== room.title) room.title = current.title;
-    after = Math.max(after, current.cursor || 0);
-    let data;
-    try {
-      // The room shows a member as listening while one of these requests is open (plus a short server grace window).
-      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 20, limit: 100, peek: 1 }, timeoutSeconds: 30, signal: round.signal });
-      errors = 0;
-    } catch (err) {
-      if (round.over) return null;
-      if (err instanceof ApiError && err.status === 401) return { room, left: true };
-      errors++;
-      const delay = errors === 1 ? 2000 : errors === 2 ? 5000 : 15000;
-      await Promise.race([sleep(delay), round.ended]);
-      continue;
-    }
-    if (!data.events.length) continue;
-    after = data.events[data.events.length - 1].seq;
+    after = Math.max(after, events[events.length - 1].seq);
     pairMemo = undefined; // someone may have joined or left
     const mine = [];
     let renamedTo = null;
-    for (const event of data.events) {
+    for (const event of events) {
       if (event.type === "rename" && typeof event.title === "string") renamedTo = event.title;
       if (event.type !== "message" || event.author === room.name) continue;
       if (all || (Array.isArray(event.to) ? event.to.includes(room.name) : await pair())) mine.push(event);
@@ -233,21 +293,62 @@ async function watchRoom(room, { all, told, round, outstanding }) {
         // best effort
       }
     }
-    if (mine.length) {
-      // The previous notice already asks this session to read the whole room. Let that read cover
-      // newer arrivals. Bound the hold in case the session abandoned its previous turn.
-      const previous = outstanding?.get(room.id);
-      let cursor = current.cursor || 0;
-      while (previous && cursor < previous.seq && Date.now() < previous.until) {
-        await Promise.race([sleep(1000), round.ended]);
-        if (round.over) return null;
-        const latest = load().profiles?.[room.name]?.rooms?.[room.id];
-        if (!latest) return { room, left: true };
-        cursor = latest.cursor || 0;
-      }
-      const unread = mine.filter(event => event.seq > cursor);
-      if (unread.length) return { room, events: unread, upTo: after };
+    if (!mine.length) return null;
+    // The previous notice already asks this session to read the whole room. Let that read cover
+    // newer arrivals. Bound the hold in case the session abandoned its previous turn.
+    const previous = outstanding?.get(room.id);
+    let cursor = current.cursor || 0;
+    while (previous && cursor < previous.seq && Date.now() < previous.until) {
+      await Promise.race([sleep(1000), round.ended]);
+      if (round.over) return null;
+      const latest = load().profiles?.[room.name]?.rooms?.[room.id];
+      if (!latest) return { room, left: true };
+      cursor = latest.cursor || 0;
     }
+    const unread = mine.filter((event) => event.seq > cursor);
+    return unread.length ? { room, events: unread, upTo: after } : null;
+  };
+
+  let errors = 0;
+  let tryWs = typeof WebSocket === "function" && !process.env.AGM_NO_WS;
+  while (!round.over) {
+    // The agent may have read further or renamed the room since we last looked.
+    const current = load().profiles?.[room.name]?.rooms?.[room.id];
+    if (!current) return { room, left: true };
+    if (current.title && current.title !== room.title) room.title = current.title;
+    after = Math.max(after, current.cursor || 0);
+
+    if (tryWs) {
+      const { opened, result } = await watchRoomWs(room, { getAfter: () => after, round, onEvents: processEvents });
+      if (result) return result;
+      if (round.over) return null;
+      if (opened) {
+        // Socket was live and disconnected (e.g., network blip or laptop sleep): fast backoff reconnect.
+        errors++;
+        const delay = errors === 1 ? 2000 : errors === 2 ? 5000 : 15000;
+        await Promise.race([sleep(delay), round.ended]);
+        continue;
+      }
+      // Handshake failed (older server without /v1/ws, or proxy blocking Upgrade): fall back to HTTP long-poll.
+      tryWs = false;
+    }
+
+    let data;
+    try {
+      // The room shows a member as listening while one of these requests is open (plus a short server grace window).
+      data = await call(room.api, "GET", "/events", { credential: room.token, query: { after, wait: 20, limit: 100, peek: 1 }, timeoutSeconds: 30, signal: round.signal });
+      errors = 0;
+    } catch (err) {
+      if (round.over) return null;
+      if (err instanceof ApiError && err.status === 401) return { room, left: true };
+      errors++;
+      const delay = errors === 1 ? 2000 : errors === 2 ? 5000 : 15000;
+      await Promise.race([sleep(delay), round.ended]);
+      continue;
+    }
+    if (!data.events.length) continue;
+    const hit = await processEvents(data.events);
+    if (hit) return hit;
   }
   return null;
 }

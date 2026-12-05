@@ -136,6 +136,8 @@ export function ownSession(name, agent) {
   return { session: intent.session, cwd };
 }
 
+export const SUPPORTED_AGENTS = ["claude", "codex", "gemini", "opencode"];
+
 // What to run for one wake: { command, args, cwd, how }.
 export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
   if (run) return { command: run, args: [], shell: true, cwd: workdir, how: "command" };
@@ -153,7 +155,14 @@ export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
     const args = own ? ["exec", "resume", "--skip-git-repo-check", ...power, own.session] : ["exec", "--skip-git-repo-check", ...power, "-C", cwd];
     return { command: process.env.AGM_CODEX_BIN || "codex", agent: "codex", args, notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
   }
-  throw new Error("Say which agent the service wakes: --agent claude or --agent codex (or --run '<command>').");
+  if (agent === "gemini") {
+    const power = roomOnly ? [] : ["--yolo"];
+    return { command: process.env.AGM_GEMINI_BIN || "gemini", agent: "gemini", args: [...power, "-p"], notice: "last", cwd, how: "new session" };
+  }
+  if (agent === "opencode") {
+    return { command: process.env.AGM_OPENCODE_BIN || "opencode", agent: "opencode", args: ["run"], notice: "last", cwd, how: "new session" };
+  }
+  throw new Error(`Say which agent the service wakes: --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
 }
 
 export function quoteWinShellArg(arg) {
@@ -348,9 +357,9 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 
 // Only what the service needs to find the agent program and reach the server. No keys or tokens are copied into
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
-const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL"];
+const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
@@ -384,10 +393,12 @@ const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""')
 const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
 const escapeVbs = (text) => String(text).replace(/"/g, '""');
 
-export function install(script, name, { agent, roomOnly, noResume, notifyCmd, workdir, every, maxPerHour }) {
-  if (!["claude", "codex"].includes(agent)) throw new Error("Say which agent the service wakes: agm daemon install --agent claude (or codex).");
+export function install(script, name, { agent, run, roomOnly, noResume, notifyCmd, workdir, every, maxPerHour }) {
+  if (!run && !SUPPORTED_AGENTS.includes(agent)) {
+    throw new Error(`Say which agent the service wakes: agm daemon install --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
+  }
   workdir = path.resolve(workdir || process.cwd());
-  const args = [process.execPath, script, "daemon", "--service", "--as", name, "--agent", agent, "--workdir", workdir];
+  const args = [process.execPath, script, "daemon", "--service", "--as", name, ...(run ? ["--run", run] : ["--agent", agent]), "--workdir", workdir];
   if (roomOnly) args.push("--room-only");
   if (noResume) args.push("--no-resume");
   if (notifyCmd) args.push("--notify-cmd", notifyCmd);

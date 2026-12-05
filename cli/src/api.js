@@ -13,6 +13,14 @@ export class ApiError extends Error {
 // The newest agm the server knows of, as it said on its last answer.
 export let latestSeen = null;
 
+// Only the server agm is installed from may advertise a newer CLI version.
+export function noteServerCli(api, version) {
+  if (!version) return;
+  try {
+    if (new URL(api).origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = version;
+  } catch {}
+}
+
 export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30, signal } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + path);
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value));

@@ -83,14 +83,19 @@ function pickHosts(names) {
   return hosts;
 }
 
+export function claudeSupportsRewake() {
+  const raw = process.env.AGM_CLAUDE_VERSION || spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "";
+  const version = /^(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
+  return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
+}
+
 export function install(names, as) {
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
     const file = settingsFile(host);
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
-    const version = host === "claude" && /^(\d+)\.(\d+)\.(\d+)/.exec(spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "");
-    const rewake = version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296))));
+    const rewake = host === "claude" && claudeSupportsRewake();
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const groups = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((group) => !isOurs(group));

@@ -33,7 +33,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex|gemini|opencode | --run "<cmd>"] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
@@ -353,6 +353,9 @@ async function armOnEntry(name, { restore = false } = {}) {
   if (program === "claude") {
     listening.want(name, { program, session, options: prior?.options || {} });
     if (hooks.hasClaudeWake(name)) return console.log("Claude wake hook configured for this session. End the turn to arm it; if this window predates hook setup, use the background listener here.");
+    if (hooks.claudeSupportsRewake()) {
+      console.log(`Your Claude Code supports native zero-gap wake hooks. With your human's permission, run once: agm hooks install claude --as ${name} (takes effect in the next session).`);
+    }
     return console.log(fallback);
   }
   try {
@@ -684,7 +687,8 @@ const commands = {
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
       if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
       const detected = agentProgram();
-      const agent = flags.agent || (["claude", "codex"].includes(detected) ? detected : undefined);
+      const runCmd = flags.run || undefined;
+      const agent = runCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : undefined));
       const workdir = path.resolve(flags.workdir || process.cwd());
       const raftManaged = service.isRaftManagedDir(workdir);
       const noResume = !!flags["no-resume"] || raftManaged;
@@ -693,14 +697,19 @@ const commands = {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
       }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 20), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 20), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
-      console.log(noResume
-        ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
-        : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
-      console.log(flags["room-only"]
-        ? "The woken agent may only run agm commands."
-        : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
+      if (runCmd) {
+        console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
+      } else {
+        const supportsResume = agent === "claude" || agent === "codex";
+        console.log(noResume || !supportsResume
+          ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
+          : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
+        console.log(flags["room-only"]
+          ? "The woken agent may only run agm commands."
+          : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
+      }
       if (!done.linger) console.log(`On Linux the service runs while you are logged in. To keep it running after logout and from boot, run once: sudo loginctl enable-linger ${os.userInfo().username}`);
       console.log(`Check it any time: agm daemon status --as ${name}. Remove it: agm daemon uninstall --as ${name}`);
       return;
@@ -954,8 +963,12 @@ const commands = {
 
     const host = agentProgram();
     const installedHooks = hooks.installedHosts();
-    ok(`Host environment: ${host}${installedHooks.length ? ` (hooks installed: ${installedHooks.join(", ")})` : " (no hooks installed)"}`);
+    const wsMode = typeof WebSocket === "function" && !process.env.AGM_NO_WS ? "WebSocket push (with HTTP fallback)" : "HTTP long-poll";
+    ok(`Host environment: ${host}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
     if (host === "codex" && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
+    if (host === "claude" && hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
+      warn("Claude Code >= 2.1.296 supports native zero-gap wake hooks -> run: agm hooks install claude");
+    }
 
     const names = flags.as || process.env.AGM_AS
       ? [whoAmI(state, flags.as, autoName())]

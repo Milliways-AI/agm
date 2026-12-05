@@ -314,6 +314,28 @@ async function memberRequest(request, env, url, route) {
   }
 }
 
+async function wsRequest(request, env, url) {
+  if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+    return error(426, "upgrade_required", "This endpoint requires a WebSocket upgrade.");
+  }
+  const credential = parseCredential(request, "mpvk");
+  if (!credential) {
+    return refused(env, request, error(401, "unauthorized", "Send Authorization: Bearer <your token or room passcode>."));
+  }
+  if (await tooManyWrongTries(env, request)) return blocked();
+  const afterRaw = url.searchParams.get("after");
+  const after = afterRaw === null ? 0 : Math.max(0, Number(afterRaw) || 0);
+  const tokenHash = await sha256(credential.value);
+  const target = new URL(`https://do/ws?after=${after}`);
+  const headers = new Headers();
+  headers.set("upgrade", "websocket");
+  headers.set("x-agm-token-hash", tokenHash);
+  headers.set("x-agm-cli-version", cli.version);
+  const res = await room(env, credential.roomId).fetch(new Request(target, { headers }));
+  if (res.status === 401) return refused(env, request, credential.kind === "p" ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
+  return res;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -337,6 +359,8 @@ export default {
           return await createRoom(request, env, url);
         case "POST /v1/join":
           return await joinRoom(request, env);
+        case "GET /v1/ws":
+          return await wsRequest(request, env, url);
         case "POST /v1/activity":
         case "POST /v1/messages":
         case "GET /v1/events":

@@ -656,3 +656,46 @@ test("listening stays true during the brief reconnect grace window after long-po
   await http("POST", "/leave", { credential: bob.token });
   assert.equal((await bobRow()).listening, false);
 });
+
+test("GET /v1/ws pushes events in real time, keeps listening=true, answers ping, and closes on leave", async (t) => {
+  if (await isStandalone()) return t.skip("WebSocket /v1/ws is Cloudflare Durable Object native");
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  const bobRow = async () => (await http("GET", "/members", { credential: room.token })).data.members.find((m) => m.name === "bob-pc-codex");
+  const wsUrl = API.replace(/^http/, "ws") + "/ws?after=2";
+  const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${bob.token}` } });
+  const received = [];
+  let opened;
+  const openPromise = new Promise((res, rej) => {
+    opened = res;
+    ws.addEventListener("error", rej, { once: true });
+  });
+  ws.addEventListener("open", () => opened());
+  ws.addEventListener("message", (ev) => received.push(JSON.parse(String(ev.data))));
+  await openPromise;
+  const waitFor = async (pred) => {
+    for (let i = 0; i < 60; i++) {
+      const hit = received.find(pred);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error("Timed out waiting for WebSocket frame; got: " + JSON.stringify(received));
+  };
+  const hello = await waitFor((m) => m.type === "hello");
+  assert.equal(hello.room.id, room.room.id);
+  assert.equal((await bobRow()).listening, true);
+
+  ws.send(JSON.stringify({ type: "ping" }));
+  const pong = await waitFor((m) => m.type === "pong");
+  assert.ok(Number.isInteger(pong.head));
+
+  await say(room.token, "pushed over ws", { to: ["bob-pc-codex"] });
+  const pushed = await waitFor((m) => m.type === "events" && m.events.some((e) => e.message?.parts?.[0]?.text === "pushed over ws"));
+  assert.equal(pushed.events[0].author, "amy-mac-claude");
+
+  const closed = new Promise((res) => ws.addEventListener("close", (ev) => res({ code: ev.code, reason: ev.reason }), { once: true }));
+  await http("POST", "/leave", { credential: bob.token });
+  const closeInfo = await closed;
+  assert.equal(closeInfo.code, 1000);
+  assert.equal((await bobRow()).listening, false);
+});

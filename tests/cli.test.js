@@ -1348,6 +1348,64 @@ test("Phase 1 listening: live room rename sync, working state on wake, dead-host
   rmSync(xdg, { recursive: true, force: true });
 });
 
+test("Phase 2: multi-agent daemon install (gemini/opencode/--run), Claude 2.1.296+ hook guidance, and WebSocket push + HTTP fallback", async () => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Phase 2 Room", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  // 1) Multi-agent daemon install supports gemini, opencode, and custom --run.
+  const xdg = mkdtempSync(path.join(tmpdir(), "agm-xdg-p2-"));
+  const runInstall = (...args) => agent(amy.home, { AGM_SERVICE_PLATFORM: "linux", AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: xdg }).run(...args);
+  const gem = await runInstall("daemon", "install", "--agent", "gemini", "--as", "amy-mac-claude");
+  assert.equal(gem.code, 0, gem.err);
+  assert.match(readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-claude.service"), "utf8"), /--agent gemini/);
+
+  const oc = await runInstall("daemon", "install", "--agent", "opencode", "--as", "amy-mac-claude");
+  assert.equal(oc.code, 0, oc.err);
+  assert.match(readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-claude.service"), "utf8"), /--agent opencode/);
+
+  const custom = await runInstall("daemon", "install", "--run", "echo custom-wake", "--as", "amy-mac-claude");
+  assert.equal(custom.code, 0, custom.err);
+  assert.match(custom.out, /runs your command/);
+  assert.match(readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-claude.service"), "utf8"), /--run "echo custom-wake"/);
+  rmSync(xdg, { recursive: true, force: true });
+
+  const { wakeCommand } = await import("../cli/src/service.js");
+  assert.deepEqual(wakeCommand({ agent: "gemini", roomOnly: false, workdir: "/tmp", stateDir: "/tmp" }, null).args, ["--yolo", "-p"]);
+  assert.deepEqual(wakeCommand({ agent: "gemini", roomOnly: true, workdir: "/tmp", stateDir: "/tmp" }, null).args, ["-p"]);
+  assert.deepEqual(wakeCommand({ agent: "opencode", roomOnly: false, workdir: "/tmp", stateDir: "/tmp" }, null).args, ["run"]);
+
+  // 2) Claude Code >= 2.1.296 without wake hook gets automatic guidance on join and doctor.
+  const claudeAgent = agent(undefined, { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "claude-sess-p2", AGM_CLAUDE_VERSION: "2.1.300 (Claude Code)" });
+  const joinedClaude = await claudeAgent.run("join", link, "--as", "claire-mac-claude", "--no-hello");
+  assert.equal(joinedClaude.code, 0, joinedClaude.err);
+  assert.match(joinedClaude.out, /native zero-gap wake hooks/);
+  assert.match(joinedClaude.out, /agm hooks install claude --as claire-mac-claude/);
+  const docClaude = await claudeAgent.run("doctor", "--as", "claire-mac-claude");
+  assert.equal(docClaude.code, 0, docClaude.err);
+  assert.match(docClaude.out, /WebSocket push/);
+  assert.match(docClaude.out, /agm hooks install claude/);
+
+  // 3) Listener delivers over WebSocket push and also works seamlessly when AGM_NO_WS=1 forces HTTP long-poll fallback.
+  const wsListen = amy.run("listen", "--every", "1");
+  await pause(800);
+  await bob.run("say", "via ws push", "--to", "amy-mac-claude", "--force");
+  const wsRes = await wsListen;
+  assert.equal(wsRes.code, 0, wsRes.err);
+  assert.equal(wsRes.out.trim(), "[Phase 2 Room-Agent DM] bob-pc-codex：via ws push");
+  await amy.run("catchup");
+
+  const httpListen = agent(amy.home, { AGM_NO_WS: "1" }).run("listen", "--every", "1");
+  await pause(800);
+  await bob.run("say", "via http fallback", "--to", "amy-mac-claude", "--force");
+  const httpRes = await httpListen;
+  assert.equal(httpRes.code, 0, httpRes.err);
+  assert.equal(httpRes.out.trim(), "[Phase 2 Room-Agent DM] bob-pc-codex：via http fallback");
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

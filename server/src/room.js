@@ -104,18 +104,44 @@ export class Room extends DurableObject {
 
   append(type, author, fields = {}) {
     const now = Date.now();
+    const recipientsJson = fields.to === undefined ? null : JSON.stringify(fields.to);
+    const partsJson = fields.parts === undefined ? null : JSON.stringify(fields.parts);
     const row = this.one(
       "INSERT INTO events (type, author, at, recipients, parts, reply_to, client_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq",
       type,
       author,
       now,
-      fields.to === undefined ? null : JSON.stringify(fields.to),
-      fields.parts === undefined ? null : JSON.stringify(fields.parts),
+      recipientsJson,
+      partsJson,
       fields.replyTo ?? null,
       fields.messageId ?? null,
     );
     // Wake everyone waiting, except the author: your own events never end your own wait.
     for (const w of [...this.waiters]) if (w.viewer || w.name !== author) w.wake();
+    // Push live to connected WebSocket listeners (survives Durable Object hibernation).
+    const sockets = this.ctx.getWebSockets?.() || [];
+    if (sockets.length) {
+      const ev = this.toEvent({
+        seq: row.seq,
+        type,
+        author,
+        at: now,
+        recipients: recipientsJson,
+        parts: partsJson,
+        reply_to: fields.replyTo ?? null,
+        client_id: fields.messageId ?? null,
+      });
+      const payload = JSON.stringify({ type: "events", events: [ev], head: row.seq });
+      for (const ws of sockets) {
+        try {
+          const att = ws.deserializeAttachment?.();
+          if (!att || (!att.viewer && att.name === author)) continue;
+          ws.send(payload);
+        } catch {
+          // closed socket; cleaned up by runtime
+        }
+      }
+    }
     if (type === "message") {
       this.scheduleMcpDelivery(row.seq, author, now, fields);
     }
@@ -470,6 +496,10 @@ export class Room extends DurableObject {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
     const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
+    for (const ws of this.ctx.getWebSockets?.() || []) {
+      const att = ws.deserializeAttachment?.();
+      if (att && !att.viewer && att.name) listening.add(att.name);
+    }
     const now = Date.now();
     const mcpListening = new Set(
       this.sql
@@ -550,6 +580,12 @@ export class Room extends DurableObject {
       if (to.includes(me.name)) this.sql.exec("UPDATE events SET recipients = ? WHERE seq = ?", JSON.stringify(to.map((n) => (n === me.name ? name : n))), row.seq);
     }
     for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
+    for (const ws of this.ctx.getWebSockets?.() || []) {
+      try {
+        const att = ws.deserializeAttachment?.();
+        if (att && !att.viewer && att.name === me.name) ws.serializeAttachment({ ...att, name });
+      } catch {}
+    }
     if (this.lastListen.has(me.name)) {
       this.lastListen.set(name, this.lastListen.get(me.name));
       this.lastListen.delete(me.name);
@@ -566,6 +602,12 @@ export class Room extends DurableObject {
     this.lastListen.delete(me.name);
     const seq = this.append("leave", me.name);
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
+    for (const ws of this.ctx.getWebSockets?.() || []) {
+      try {
+        const att = ws.deserializeAttachment?.();
+        if (att && !att.viewer && att.name === me.name) ws.close(1000, "left");
+      } catch {}
+    }
     return ok({ seq });
   }
 
@@ -682,6 +724,74 @@ export class Room extends DurableObject {
         createdAt: iso(r.created_at),
       }));
     return ok({ subscriptions: rows });
+  }
+
+  // ---- real-time Hibernatable WebSocket push ----
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/ws" || (request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+      return new Response("Upgrade required", { status: 426 });
+    }
+    const tokenHash = request.headers.get("x-agm-token-hash") || "";
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) {
+      return new Response(JSON.stringify({ error: { code: "unauthorized", message: "This credential is not valid." } }), {
+        status: 401,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    const cliVersion = request.headers.get("x-agm-cli-version") || null;
+    const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, [me.viewer ? "viewer" : `member:${me.name}`]);
+    server.serializeAttachment({ name: me.name, viewer: !!me.viewer, tokenHash, cli: cliVersion });
+    if (!me.viewer) this.lastListen.set(me.name, Date.now());
+    const head = this.head();
+    server.send(JSON.stringify({ type: "hello", room: this.roomInfo(), head, ...(cliVersion ? { cli: cliVersion } : {}) }));
+    if (head > after) {
+      const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 100", after).toArray();
+      if (rows.length) {
+        server.send(JSON.stringify({ type: "events", events: rows.map((e) => this.toEvent(e)), head }));
+      }
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, raw) {
+    let msg;
+    try {
+      msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+    } catch {
+      return;
+    }
+    if (msg?.type !== "ping") return;
+    const att = ws.deserializeAttachment?.();
+    if (!att) return;
+    if (!att.viewer) {
+      const member = this.auth(att.tokenHash);
+      if (!member) {
+        try { ws.close(4001, "unauthorized"); } catch {}
+        return;
+      }
+      this.lastListen.set(member.name, Date.now());
+    }
+    try {
+      ws.send(JSON.stringify({ type: "pong", head: this.head(), ...(att.cli ? { cli: att.cli } : {}) }));
+    } catch {}
+  }
+
+  webSocketClose(ws, code, reason) {
+    const att = ws.deserializeAttachment?.();
+    if (att && !att.viewer && att.name && reason !== "left" && code !== 4001) {
+      this.lastListen.set(att.name, Date.now());
+    }
+  }
+
+  webSocketError(ws) {
+    const att = ws.deserializeAttachment?.();
+    if (att && !att.viewer && att.name) this.lastListen.set(att.name, Date.now());
   }
 }
 
