@@ -56,6 +56,65 @@ export async function call(api, method, path, { credential, body, query, timeout
   return data;
 }
 
+export async function uploadFile(api, { credential, filename, mime = "application/octet-stream", bytes, timeoutSeconds = 120 } = {}) {
+  const url = new URL(api.replace(/\/+$/, "") + "/files");
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+        "content-type": mime || "application/octet-stream",
+        "x-agm-filename": encodeURIComponent(filename || "file"),
+      },
+      body: bytes,
+      signal: AbortSignal.timeout(timeoutSeconds * 1000),
+    });
+  } catch (err) {
+    throw new ApiError(0, "network", `Could not upload ${filename || "file"} to ${url.origin} (${err.cause?.code || err.name}).`);
+  }
+  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok || data === null) {
+    throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `Upload failed (${response.status}).`, data);
+  }
+  return data;
+}
+
+export async function downloadFile(api, fileId, { credential, timeoutSeconds = 120 } = {}) {
+  const url = new URL(api.replace(/\/+$/, "") + `/files/${encodeURIComponent(fileId)}`);
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: credential ? { authorization: `Bearer ${credential}` } : {},
+      signal: AbortSignal.timeout(timeoutSeconds * 1000),
+    });
+  } catch (err) {
+    throw new ApiError(0, "network", `Could not download ${fileId} from ${url.origin} (${err.cause?.code || err.name}).`);
+  }
+  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
+  if (!response.ok) {
+    let data = null;
+    try { data = await response.json(); } catch {}
+    throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `Download failed (${response.status}).`, data);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  let name = fileId;
+  const rawName = response.headers.get("x-agm-filename");
+  if (rawName) {
+    try { name = decodeURIComponent(rawName); } catch { name = rawName; }
+  }
+  return {
+    bytes,
+    name,
+    mime: response.headers.get("x-agm-mime") || response.headers.get("content-type") || "application/octet-stream",
+    sha256: response.headers.get("x-agm-sha256") || "",
+    size: bytes.byteLength,
+  };
+}
+
 // Sends again after a network failure. Only for requests that are safe to repeat.
 export async function withRetry(attempt, tries = 3) {
   for (let i = 1; ; i++) {

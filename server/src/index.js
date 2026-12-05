@@ -331,6 +331,47 @@ async function memberRequest(request, env, url, route) {
   if (testWebhook) return answer(await stub.testWebhook(tokenHash, testWebhook[1]));
 }
 
+async function fileUploadRequest(request, env) {
+  const credential = parseCredential(request, "m");
+  if (!credential) {
+    return refused(env, request, error(401, "unauthorized", "Uploading files needs your member credential (agm_m_...) in Authorization: Bearer."));
+  }
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > LIMITS.fileBytes) {
+    return error(413, "too_large", `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.`);
+  }
+  const tokenHash = await sha256(credential.value);
+  const headers = new Headers();
+  headers.set("x-agm-token-hash", tokenHash);
+  headers.set("content-type", request.headers.get("content-type") || "application/octet-stream");
+  if (request.headers.get("x-agm-filename")) headers.set("x-agm-filename", request.headers.get("x-agm-filename"));
+  if (request.headers.get("content-length")) headers.set("content-length", request.headers.get("content-length"));
+  const res = await room(env, credential.roomId).fetch(new Request("https://do/files", { method: "POST", headers, body: request.body }));
+  if (res.status === 401) return refused(env, request, new Response(res.body, { status: 401, headers: withLatestHeader(res.headers) }));
+  return new Response(res.body, { status: res.status, headers: withLatestHeader(res.headers) });
+}
+
+async function fileDownloadRequest(request, env, fileId) {
+  const credential = parseCredential(request, "mvp");
+  if (!credential) {
+    return refused(env, request, error(401, "unauthorized", "Downloading files needs a room credential in Authorization: Bearer."));
+  }
+  const passcode = credential.value.startsWith("agm_p_");
+  if (passcode && (await tooManyWrongTries(env, request))) return blocked();
+  const tokenHash = await sha256(credential.value);
+  const headers = new Headers();
+  headers.set("x-agm-token-hash", tokenHash);
+  const res = await room(env, credential.roomId).fetch(new Request(`https://do/files/${fileId}`, { method: "GET", headers }));
+  if (res.status === 401) return refused(env, request, passcode ? wrongLink() : new Response(res.body, { status: 401, headers: withLatestHeader(res.headers) }));
+  return new Response(res.body, { status: res.status, headers: withLatestHeader(res.headers) });
+}
+
+function withLatestHeader(source) {
+  const headers = new Headers(source);
+  headers.set("agm-latest", cli.version);
+  return headers;
+}
+
 async function wsRequest(request, env, url) {
   if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
     return error(426, "upgrade_required", "This endpoint requires a WebSocket upgrade.");
@@ -378,6 +419,8 @@ export default {
           return await joinRoom(request, env);
         case "GET /v1/ws":
           return await wsRequest(request, env, url);
+        case "POST /v1/files":
+          return await fileUploadRequest(request, env);
         case "POST /v1/activity":
         case "POST /v1/messages":
         case "GET /v1/events":
@@ -392,6 +435,8 @@ export default {
         case "DELETE /v1/webhooks":
           return await memberRequest(request, env, url, route);
       }
+      const fileDl = /^GET \/v1\/files\/(att_[a-f0-9]{16})$/.exec(route);
+      if (fileDl) return await fileDownloadRequest(request, env, fileDl[1]);
       if (/^(DELETE \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}|POST \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}\/test)$/.test(route)) {
         return await memberRequest(request, env, url, route);
       }

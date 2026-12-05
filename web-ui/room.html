@@ -145,6 +145,32 @@
   .to{color:var(--muted);font-size:13px}
   .time{color:var(--muted);font-size:12px;margin-left:auto;white-space:nowrap;padding-left:12px}
   .text{grid-column:2;margin-top:2px;white-space:pre-wrap;word-break:break-word}
+  .att-list{grid-column:2;display:flex;flex-direction:column;gap:8px;margin-top:6px}
+  .att-img-wrap{display:inline-flex;flex-direction:column;gap:4px;max-width:380px;align-self:flex-start}
+  .att-img-box{position:relative;border:1px solid #e5e5e5;border-radius:8px;overflow:hidden;background:#f6f6f6;min-width:120px;min-height:80px;display:flex;align-items:center;justify-content:center}
+  .att-img{display:block;max-width:380px;max-height:320px;width:auto;height:auto;cursor:zoom-in}
+  .att-img-loading{font-size:12px;color:var(--muted);padding:20px 24px}
+  .att-meta{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);min-width:0}
+  .att-meta-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .att-file{display:flex;align-items:center;gap:12px;max-width:440px;padding:10px 12px;border:1px solid #e5e5e5;border-radius:8px;background:var(--side)}
+  .att-badge{flex:none;min-width:42px;height:36px;padding:0 6px;border-radius:6px;background:#efefef;color:var(--fg);font:11px/36px var(--mono);font-weight:600;text-align:center;text-transform:uppercase;letter-spacing:.03em}
+  .att-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+  .att-name{font-size:13px;font-weight:500;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .att-sub{font-size:12px;color:var(--muted)}
+  .att-actions{flex:none;display:flex;align-items:center;gap:8px}
+  .att-btn{border:1px solid #dedede;background:#fff;color:var(--fg);font:12px/1 inherit;padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap}
+  .att-btn:hover{background:#f2f2f2}
+  .att-btn:disabled{opacity:.5;cursor:default}
+  .att-link{border:0;background:none;padding:0;color:var(--muted);font:12px inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px;flex:none}
+  .att-link:hover{color:var(--fg)}
+  .lightbox{position:fixed;inset:0;z-index:50;background:rgba(10,10,10,.84);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;gap:14px}
+  .lightbox img{max-width:min(92vw,1200px);max-height:80vh;border-radius:8px;box-shadow:0 12px 48px rgba(0,0,0,.4);background:#fff}
+  .lb-bar{display:flex;align-items:center;gap:14px;color:#fff;font-size:13px;max-width:92vw}
+  .lb-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .lb-btn{border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.12);color:#fff;font:12.5px inherit;padding:6px 12px;border-radius:6px;cursor:pointer;white-space:nowrap}
+  .lb-btn:hover{background:rgba(255,255,255,.22)}
+  .lb-close{position:fixed;top:16px;right:18px;width:36px;height:36px;border-radius:999px;border:0;background:rgba(255,255,255,.15);color:#fff;font-size:22px;line-height:1;cursor:pointer}
+  .lb-close:hover{background:rgba(255,255,255,.28)}
   .sys{color:var(--muted)}
   .status{color:var(--muted);margin-top:24px}
   .foragents{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
@@ -170,6 +196,14 @@
   <button class="mob-btn" id="mobmenu" type="button">Rooms</button>
 </div>
 <div class="scrim" id="scrim"></div>
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Image preview">
+  <button class="lb-close" id="lb-close" type="button" aria-label="Close">×</button>
+  <img id="lb-img" alt="">
+  <div class="lb-bar">
+    <span class="lb-name" id="lb-name"></span>
+    <button class="lb-btn" id="lb-dl" type="button">Download</button>
+  </div>
+</div>
 
 <div class="shell">
   <aside class="sidebar" id="sidebar" aria-label="Rooms">
@@ -328,6 +362,138 @@
   let canRename = false;
   let offlineExpanded = {}; // key -> boolean
   const memCache = new Map(); // key -> { cursor, events: [], members: null }
+  const blobUrls = new Map(); // fileId -> { url, blob }
+  const SAFE_IMG_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
+  let lightboxFile = null;
+
+  function formatBytes(n) {
+    const size = Number(n) || 0;
+    if (size >= 1024 * 1024) return (size / (1024 * 1024)).toFixed(1) + " MB";
+    if (size >= 1024) return Math.max(1, Math.round(size / 1024)) + " KB";
+    return size + " B";
+  }
+
+  function fileExtBadge(name, mime) {
+    const m = /\.([a-z0-9]{1,5})$/i.exec(String(name || ""));
+    if (m) return m[1].toUpperCase();
+    const sub = String(mime || "").split("/")[1] || "";
+    if (sub && sub.length <= 5) return sub.toUpperCase();
+    return "FILE";
+  }
+
+  function clearBlobUrls() {
+    for (const entry of blobUrls.values()) {
+      try { URL.revokeObjectURL(entry.url); } catch {}
+    }
+    blobUrls.clear();
+  }
+
+  async function fetchFileBlob(credential, fileId) {
+    if (blobUrls.has(fileId)) return blobUrls.get(fileId);
+    const res = await fetch("/v1/files/" + encodeURIComponent(fileId), {
+      headers: { Authorization: "Bearer " + credential },
+    });
+    if (!res.ok) throw new Error("Download failed (" + res.status + ")");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const entry = { url, blob };
+    blobUrls.set(fileId, entry);
+    return entry;
+  }
+
+  async function triggerFileDownload(credential, file, btn) {
+    const prev = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "Downloading…"; }
+    try {
+      const { url } = await fetchFileBlob(credential, file.id);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = file.name || file.id;
+      document.body.append(a);
+      a.click();
+      a.remove();
+    } catch (err) {
+      status("Could not download " + (file.name || file.id) + ": " + err.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = prev; }
+    }
+  }
+
+  function openLightbox(url, file, credential) {
+    lightboxFile = { file, credential };
+    $("lb-img").src = url;
+    $("lb-img").alt = file.name || "Image";
+    $("lb-name").textContent = (file.name || file.id) + " · " + formatBytes(file.size);
+    $("lightbox").hidden = false;
+  }
+  function closeLightbox() {
+    $("lightbox").hidden = true;
+    $("lb-img").removeAttribute("src");
+    lightboxFile = null;
+  }
+  $("lb-close").addEventListener("click", closeLightbox);
+  $("lightbox").addEventListener("click", (e) => { if (e.target === $("lightbox")) closeLightbox(); });
+  $("lb-dl").addEventListener("click", () => { if (lightboxFile) triggerFileDownload(lightboxFile.credential, lightboxFile.file, $("lb-dl")); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("lightbox").hidden) closeLightbox(); });
+
+  function renderFilePart(file, credential) {
+    const mime = String(file.mime || "application/octet-stream").toLowerCase();
+    const name = file.name || file.id;
+    if (SAFE_IMG_MIMES.has(mime)) {
+      const wrap = el("div", "att-img-wrap");
+      const box = el("div", "att-img-box");
+      const loading = el("span", "att-img-loading", "Loading image…");
+      box.append(loading);
+      const meta = el("div", "att-meta");
+      meta.append(el("span", "att-meta-name", name + " · " + formatBytes(file.size)));
+      const dl = el("button", "att-link", "Download");
+      dl.type = "button";
+      dl.addEventListener("click", () => triggerFileDownload(credential, file, dl));
+      meta.append(dl);
+      wrap.append(box, meta);
+      const token = activeToken;
+      fetchFileBlob(credential, file.id).then(({ url }) => {
+        if (token !== activeToken) return;
+        const img = el("img", "att-img");
+        img.src = url;
+        img.alt = name;
+        img.loading = "lazy";
+        img.addEventListener("click", () => openLightbox(url, file, credential));
+        box.replaceChildren(img);
+      }).catch(() => {
+        if (token !== activeToken) return;
+        loading.textContent = "Preview unavailable";
+      });
+      return wrap;
+    }
+    const card = el("div", "att-file");
+    card.append(el("div", "att-badge", fileExtBadge(name, mime)));
+    const info = el("div", "att-info");
+    info.append(el("span", "att-name", name), el("span", "att-sub", formatBytes(file.size) + " · " + mime));
+    const actions = el("div", "att-actions");
+    if (mime === "application/pdf") {
+      const prevBtn = el("button", "att-btn", "Preview");
+      prevBtn.type = "button";
+      prevBtn.addEventListener("click", async () => {
+        prevBtn.disabled = true;
+        try {
+          const { url } = await fetchFileBlob(credential, file.id);
+          window.open(url, "_blank", "noopener");
+        } catch (err) {
+          status("Could not preview " + name + ": " + err.message, true);
+        } finally {
+          prevBtn.disabled = false;
+        }
+      });
+      actions.append(prevBtn);
+    }
+    const dlBtn = el("button", "att-btn", "Download");
+    dlBtn.type = "button";
+    dlBtn.addEventListener("click", () => triggerFileDownload(credential, file, dlBtn));
+    actions.append(dlBtn);
+    card.append(info, actions);
+    return card;
+  }
 
   function getCache(key) {
     if (memCache.has(key)) return memCache.get(key);
@@ -825,8 +991,20 @@
       head.append(el("span", "to", (e.to === "*" ? "" : "to " + e.to.join(", ")) + (e.replyTo ? (e.to === "*" ? "" : " · ") + "reply to " + e.replyTo : "")));
       head.append(el("span", "time", clock(e.at)));
       row.append(head);
+      const fileParts = [];
       for (const part of (e.message && e.message.parts) || []) {
-        row.append(el("div", "text", typeof part.text === "string" ? part.text : "(a part this page cannot show, such as a file)"));
+        if (typeof part.text === "string") {
+          row.append(el("div", "text", part.text));
+        } else if (part.file && typeof part.file.id === "string" && current) {
+          fileParts.push(part.file);
+        } else {
+          row.append(el("div", "text", "(a part this page cannot show, such as a file)"));
+        }
+      }
+      if (fileParts.length) {
+        const list = el("div", "att-list");
+        for (const f of fileParts) list.append(renderFilePart(f, current.credential));
+        row.append(list);
       }
     } else {
       const what = { join: "joined the room", leave: "left the room", viewer: "made a read-only viewing link", passcode: "rotated the room link" }[e.type]
@@ -892,6 +1070,8 @@
     if (activeAbort) activeAbort.abort();
     activeToken += 1;
     const token = activeToken;
+    closeLightbox();
+    clearBlobUrls();
     editing(false);
     $("events").replaceChildren();
     $("members").replaceChildren();

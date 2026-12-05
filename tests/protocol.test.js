@@ -811,3 +811,122 @@ test("Room Webhooks (/v1/webhooks): CRUD, Standard Webhooks HMAC signing, addres
   assert.equal((await http("DELETE", `/webhooks/${created2.data.webhook.id}`, { credential: bob.token })).status, 200);
   assert.equal((await http("GET", "/webhooks", { credential: bob.token })).data.webhooks.length, 0);
 });
+
+test("Room file & image attachments (/v1/files + message file parts): chunked storage, auth, room isolation, and anti-XSS headers", async (t) => {
+  if (await isStandalone()) return t.skip("Attachments /v1/files is Cloudflare Durable Object native");
+  const roomA = await newRoom();
+  const roomB = await newRoom();
+  const bob = await joinAs(roomA.invite, "bob-pc-codex");
+  const viewer = (await http("POST", "/viewers", { credential: roomA.token })).data.viewer;
+
+  // 1) Upload PNG image and multi-chunk (>512KB) binary ZIP + HTML file.
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6]);
+  const bigBytes = crypto.randomBytes(620 * 1024); // spans 2x 512KB DO SQLite chunks
+  const htmlBytes = Buffer.from("<html><script>alert(1)</script></html>");
+
+  const upload = async (cred, name, mime, bytes) => {
+    const res = await fetch(`${API}/files`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${cred}`,
+        "content-type": mime,
+        "x-agm-filename": encodeURIComponent(name),
+      },
+      body: bytes,
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  // Passcode / viewer cannot upload; empty file rejected.
+  assert.equal((await upload(roomA.invite, "no.png", "image/png", pngBytes)).status, 401);
+  assert.equal((await upload(viewer, "no.png", "image/png", pngBytes)).status, 401);
+  assert.equal((await upload(roomA.token, "empty.txt", "text/plain", Buffer.alloc(0))).status, 400);
+
+  const upPng = await upload(roomA.token, "截图 2026.png", "image/png", pngBytes);
+  assert.equal(upPng.status, 201);
+  assert.match(upPng.data.id, /^att_[a-f0-9]{16}$/);
+  assert.equal(upPng.data.name, "截图 2026.png");
+  assert.equal(upPng.data.mime, "image/png");
+  assert.equal(upPng.data.size, pngBytes.byteLength);
+  assert.equal(upPng.data.sha256, crypto.createHash("sha256").update(pngBytes).digest("hex"));
+
+  const upBig = await upload(roomA.token, "bundle.zip", "application/zip", bigBytes);
+  assert.equal(upBig.status, 201);
+  assert.equal(upBig.data.size, bigBytes.byteLength);
+
+  const upHtml = await upload(roomA.token, "evil.html", "text/html", htmlBytes);
+  assert.equal(upHtml.status, 201);
+
+  const upRoomB = await upload(roomB.token, "secret.pdf", "application/pdf", Buffer.from("%PDF-1.4 secret"));
+  assert.equal(upRoomB.status, 201);
+
+  // 2) Send message with text + files (spoofed metadata in client request must be overwritten by DB truth).
+  const msgRes = await http("POST", "/messages", {
+    credential: roomA.token,
+    body: {
+      to: "*",
+      message: {
+        messageId: crypto.randomUUID(),
+        parts: [
+          { text: "See attached" },
+          { file: { id: upPng.data.id, name: "spoofed.exe", size: 999999, mime: "text/html" } },
+          { file: { id: upBig.data.id } },
+        ],
+      },
+    },
+  });
+  assert.equal(msgRes.status, 201);
+
+  // File-only message without text is also valid.
+  const fileOnly = await http("POST", "/messages", {
+    credential: roomA.token,
+    body: { to: ["bob-pc-codex"], message: { messageId: crypto.randomUUID(), parts: [{ file: { id: upHtml.data.id } }] } },
+  });
+  assert.equal(fileOnly.status, 201);
+
+  // Cross-room file reference & nonexistent file reference are rejected; >5 files rejected.
+  const crossRef = await http("POST", "/messages", {
+    credential: roomA.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ file: { id: upRoomB.data.id } }] } },
+  });
+  assert.equal(crossRef.status, 404);
+  const tooMany = await http("POST", "/messages", {
+    credential: roomA.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: Array.from({ length: 6 }, () => ({ file: { id: upPng.data.id } })) } },
+  });
+  assert.equal(tooMany.status, 400);
+
+  // 3) Events return canonical DB file metadata.
+  const evs = (await http("GET", "/events?after=0&limit=50", { credential: bob.token })).data.events;
+  const withFiles = evs.find((e) => e.seq === msgRes.data.seq);
+  assert.equal(withFiles.message.parts.length, 3);
+  assert.equal(withFiles.message.parts[0].text, "See attached");
+  assert.equal(withFiles.message.parts[1].file.name, "截图 2026.png");
+  assert.equal(withFiles.message.parts[1].file.size, pngBytes.byteLength);
+  assert.equal(withFiles.message.parts[1].file.mime, "image/png");
+  assert.equal(withFiles.message.parts[2].file.size, bigBytes.byteLength);
+
+  // 4) Download works via member token, room passcode, and viewer link; verifies multi-chunk bytes + security headers.
+  const dlPng = await fetch(`${API}/files/${upPng.data.id}`, { headers: { authorization: `Bearer ${roomA.invite}` } });
+  assert.equal(dlPng.status, 200);
+  assert.match(dlPng.headers.get("content-disposition"), /^inline;/);
+  assert.equal(dlPng.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(dlPng.headers.get("content-security-policy"), "sandbox");
+  assert.deepEqual(Buffer.from(await dlPng.arrayBuffer()), pngBytes);
+
+  const dlBig = await fetch(`${API}/files/${upBig.data.id}`, { headers: { authorization: `Bearer ${bob.token}` } });
+  assert.equal(dlBig.status, 200);
+  assert.match(dlBig.headers.get("content-disposition"), /^attachment;/);
+  assert.equal(dlBig.headers.get("x-agm-sha256"), upBig.data.sha256);
+  assert.deepEqual(Buffer.from(await dlBig.arrayBuffer()), bigBytes);
+
+  // HTML must NEVER be served inline (forced attachment + sandbox CSP).
+  const dlHtml = await fetch(`${API}/files/${upHtml.data.id}`, { headers: { authorization: `Bearer ${viewer}` } });
+  assert.equal(dlHtml.status, 200);
+  assert.match(dlHtml.headers.get("content-disposition"), /^attachment;/);
+  assert.equal(dlHtml.headers.get("content-security-policy"), "sandbox");
+
+  // Room B cannot download Room A's file.
+  const crossDl = await fetch(`${API}/files/${upPng.data.id}`, { headers: { authorization: `Bearer ${roomB.token}` } });
+  assert.equal(crossDl.status, 404);
+});

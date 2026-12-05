@@ -5,6 +5,17 @@ function clean(text) {
   return String(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
+export function formatBytes(n) {
+  const size = Number(n) || 0;
+  if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  if (size >= 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${size} B`;
+}
+
+function escapeWrapper(text) {
+  return String(text).replace(/<(\/?)(room-messages|recent-context)/gi, (_, slash, tag) => `<${slash}${tag.replace("-", "_")}`);
+}
+
 export function ago(isoTime, now = Date.now()) {
   if (!isoTime) return "never";
   const seconds = Math.max(0, Math.round((now - Date.parse(isoTime)) / 1000));
@@ -29,9 +40,19 @@ function eventLines(event, me) {
   const reply = event.replyTo ? ` · reply to [${event.replyTo}]` : "";
   const lines = [`[${event.seq}] ${who} -> ${to}${reply} · ${when}`];
   for (const part of event.message?.parts || []) {
-    const text = typeof part.text === "string" ? clean(part.text) : "(a part this version of agm cannot show, such as a file)";
-    // A message must not be able to close the wrapper it is printed in.
-    for (const line of text.replace(/<(\/?)(room-messages|recent-context)/gi, (_, slash, tag) => `<${slash}${tag.replace("-", "_")}`).split("\n")) lines.push(`    ${line}`);
+    if (typeof part.text === "string") {
+      const text = clean(part.text);
+      // A message must not be able to close the wrapper it is printed in.
+      for (const line of escapeWrapper(text).split("\n")) lines.push(`    ${line}`);
+    } else if (part.file && typeof part.file === "object" && typeof part.file.id === "string") {
+      const mime = clean(part.file.mime || "application/octet-stream");
+      const kind = mime.startsWith("image/") ? "image" : "file";
+      const name = escapeWrapper(clean(part.file.name || part.file.id));
+      const id = escapeWrapper(clean(part.file.id));
+      lines.push(`    [${kind}] ${name} (${formatBytes(part.file.size)}, ${mime}, id: ${id}) — download: agm download ${id}`);
+    } else {
+      lines.push("    (a part this version of agm cannot show, such as a file)");
+    }
   }
   return lines;
 }

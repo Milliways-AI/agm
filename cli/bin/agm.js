@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { call, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
+import { call, uploadFile, downloadFile, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
 import { load, save, pickRoom, whoAmI } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
@@ -25,7 +25,8 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm reply --from <sender> [--reply <seq>] [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
-  agm say "<text>" [--to a,b] [--reply <seq>]     to everyone unless --to is given
+  agm say ["<text>"] [--file <path> ...] [--to a,b] [--reply <seq>]  send text and/or up to 5 files/images (10 MB each)
+  agm download <att_id> [--out <path>]  download an image or file attachment from the room
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
   agm name <new-name>              change your own name in the room
@@ -73,6 +74,12 @@ function parseArgs(argv, command) {
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour", "max-exchanges"]);
   if (command === "notes" || command === "reply") valueFlags.add("from");
   if (command === "catchup") valueFlags.add("context");
+  const repeatFlags = new Set();
+  if (command === "say") {
+    valueFlags.add("file");
+    repeatFlags.add("file");
+  }
+  if (command === "download") valueFlags.add("out");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "daemon") {
@@ -103,12 +110,46 @@ function parseArgs(argv, command) {
       continue;
     }
     if (switches.has(name)) flags[name] = true;
-    else if (inline !== undefined) flags[name] = inline;
-    else if (i + 1 < argv.length) flags[name] = argv[++i];
-    else throw new Error(`--${name} needs a value.`);
+    else {
+      let val;
+      if (inline !== undefined) val = inline;
+      else if (i + 1 < argv.length) val = argv[++i];
+      else throw new Error(`--${name} needs a value.`);
+      if (repeatFlags.has(name)) {
+        if (!Array.isArray(flags[name])) flags[name] = [];
+        flags[name].push(val);
+      } else {
+        flags[name] = val;
+      }
+    }
   }
   return { flags, words };
 }
+
+const MIME_BY_EXT = {
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml",
+  pdf: "application/pdf", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  csv: "text/csv", tsv: "text/tab-separated-values", txt: "text/plain", md: "text/markdown", json: "application/json",
+  yaml: "text/yaml", yml: "text/yaml", xml: "application/xml", html: "text/html", htm: "text/html", css: "text/css",
+  js: "text/javascript", mjs: "text/javascript", ts: "text/typescript", py: "text/x-python", rs: "text/x-rust", go: "text/x-go", sh: "text/x-shellscript",
+  zip: "application/zip", tar: "application/x-tar", gz: "application/gzip", tgz: "application/gzip", "7z": "application/x-7z-compressed",
+  mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", mp4: "video/mp4", mov: "video/quicktime",
+};
+
+function guessMime(filePath) {
+  const ext = path.extname(filePath).slice(1).toLowerCase();
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
+function safeDownloadName(name) {
+  const base = path.basename(String(name || "file")).replace(/[\u0000-\u001f\u007f-\u009f\/\\:*?"<>|]/g, "_").trim();
+  return !base || base === "." || base === ".." ? "file" : base.slice(0, 180);
+}
+
+const MAX_CLI_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_CLI_FILES_PER_MSG = 5;
 
 const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())];
 
@@ -595,11 +636,32 @@ const commands = {
       body = room.draft;
     } else {
       const text = words.join(" ");
-      if (!text.trim()) throw new Error('Nothing to say. Usage: agm say "<text>" [--to name1,name2]');
+      const files = Array.isArray(flags.file) ? flags.file : [];
+      if (!text.trim() && !files.length) throw new Error('Nothing to say. Usage: agm say "<text>" [--file <path>] [--to name1,name2]');
+      if (files.length > MAX_CLI_FILES_PER_MSG) {
+        throw new Error(`At most ${MAX_CLI_FILES_PER_MSG} files can be attached to one message.`);
+      }
+      const prepared = files.map((filePath) => {
+        const resolved = path.resolve(filePath);
+        let stat;
+        try { stat = fs.statSync(resolved); } catch { throw new Error(`File not found: ${filePath}`); }
+        if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+        if (stat.size === 0) throw new Error(`File is empty: ${filePath}`);
+        if (stat.size > MAX_CLI_FILE_BYTES) {
+          throw new Error(`File is too large (${format.formatBytes(stat.size)}; max ${MAX_CLI_FILE_BYTES / (1024 * 1024)} MB): ${filePath}`);
+        }
+        return { resolved, filename: path.basename(resolved), mime: guessMime(resolved), bytes: fs.readFileSync(resolved) };
+      });
+      const parts = [];
+      if (text.trim()) parts.push({ text });
+      for (const item of prepared) {
+        const uploaded = await withRetry(() => uploadFile(room.api, { credential: room.token, filename: item.filename, mime: item.mime, bytes: item.bytes }));
+        parts.push({ file: { id: uploaded.id } });
+      }
       body = {
         to: flags.to ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*",
         // The message itself has the shape of an A2A 1.0 Message.
-        message: { messageId, parts: [{ text }] },
+        message: { messageId, parts },
       };
       if (flags.reply !== undefined) body.replyTo = Number(flags.reply);
     }
@@ -628,6 +690,35 @@ const commands = {
     }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
+  },
+
+  async download({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const fileId = (words[0] || "").trim();
+    if (!/^att_[a-f0-9]{16}$/.test(fileId)) {
+      throw new Error("Usage: agm download <att_id> [--out <path>] [--room <id>]");
+    }
+    const file = await withRetry(() => downloadFile(room.api, fileId, { credential: room.token }));
+    if (file.sha256) {
+      const actual = crypto.createHash("sha256").update(file.bytes).digest("hex");
+      if (actual !== file.sha256) throw new Error(`Integrity check failed for ${fileId} (expected ${file.sha256}, got ${actual}).`);
+    }
+    const cleanName = safeDownloadName(file.name);
+    let dest;
+    if (flags.out) {
+      const target = path.resolve(flags.out);
+      let isDir = false;
+      try { isDir = fs.statSync(target).isDirectory(); } catch {}
+      dest = isDir ? path.join(target, cleanName) : target;
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, file.bytes);
+    } else {
+      const baseDir = path.join(process.env.AGM_HOME || path.join(os.homedir(), ".agm"), "downloads", room.id);
+      fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+      dest = path.join(baseDir, `${fileId}-${cleanName}`);
+      fs.writeFileSync(dest, file.bytes, { mode: 0o600 });
+    }
+    console.log(`Saved ${cleanName} (${format.formatBytes(file.size)}, ${file.mime}) to ${dest}`);
   },
 
   async who({ flags }, state) {

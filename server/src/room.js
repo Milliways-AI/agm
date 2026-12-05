@@ -8,10 +8,19 @@ const WEBHOOK_EVENTS = new Set(["message", "join", "leave", "rename", "name", "*
 const WEBHOOK_MAX_PER_MEMBER = 5;
 const WEBHOOK_MAX_CONSECUTIVE_FAILURES = 10;
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 600_000];
+const FILE_CHUNK_BYTES = 512 * 1024;
+const FILE_ID_RE = /^att_[a-f0-9]{16}$/;
+const MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i;
+const SAFE_INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
 
 export const PROTOCOL = "0.9";
 export const LIMITS = {
   messageBytes: 64 * 1024,
+  fileBytes: 10 * 1024 * 1024,
+  filesPerMessage: 5,
+  filesPerRoom: 500,
+  roomFileBytes: 200 * 1024 * 1024,
+  uploadsPerHour: 60,
   titleChars: 200,
   readmeBytes: 16 * 1024,
   members: 100,
@@ -24,6 +33,31 @@ export const LIMITS = {
   wrongTriesPerHour: 30,
   idleDays: 90,
 };
+
+function sanitizeFileName(raw) {
+  let name = String(raw || "").trim();
+  try { name = decodeURIComponent(name); } catch {}
+  name = name.replace(/\\/g, "/").split("/").pop() || "";
+  name = name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069"<>|:*?]/g, "").trim();
+  if (!name || name === "." || name === "..") return "file";
+  return name.slice(0, 180);
+}
+
+function sanitizeMime(raw) {
+  const base = String(raw || "").split(";")[0].trim().toLowerCase();
+  return MIME_RE.test(base) ? base : "application/octet-stream";
+}
+
+function contentDisposition(inline, name) {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+  const encoded = encodeURIComponent(name).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  return `${inline ? "inline" : "attachment"}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+async function sha256HexBytes(buf) {
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 // A room number is nine digits written 382-915-604, like a meeting number. (For a few hours on 2026-11-24
 // rooms got ten letters written abc-defg-hij instead; those keep working.)
@@ -118,6 +152,27 @@ export class Room extends DurableObject {
       )
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS webhook_outbox_next ON webhook_outbox (next_attempt_at)");
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        author TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        chunks INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS attachments_author_at ON attachments (author, created_at)");
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS attachment_chunks (
+        attachment_id TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (attachment_id, idx)
+      )
+    `);
   }
 
   // ---- storage helpers ----
@@ -192,7 +247,15 @@ export class Room extends DurableObject {
   }
 
   buildMcpPayload(roomInfo, seq, author, atMs, to, parts) {
-    const text = (parts || []).map((p) => p.text || "").join("\n").slice(0, 12000);
+    const text = (parts || [])
+      .map((p) => {
+        if (typeof p.text === "string") return p.text;
+        if (p.file && typeof p.file.id === "string") return `[file: ${p.file.name || p.file.id} (${p.file.size || 0} B, id: ${p.file.id})]`;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 12000);
     const toList = Array.isArray(to) ? to : to ? [String(to)] : ["*"];
     const sentAt = iso(atMs);
     return {
@@ -624,15 +687,34 @@ export class Room extends DurableObject {
     const sent = this.one("SELECT seq FROM events WHERE author = ? AND client_id = ?", me.name, messageId);
     if (sent) return ok({ seq: sent.seq, unread: this.unread(me) });
     if (!Array.isArray(parts) || parts.length === 0 || parts.length > 16) {
-      return fail(400, "bad_request", 'message.parts must be a non-empty array, for example [{"text":"hello"}].');
+      return fail(400, "bad_request", 'message.parts must be a non-empty array, for example [{"text":"hello"}] or [{"file":{"id":"att_..."}}].');
     }
+    const cleanParts = [];
+    let fileCount = 0;
     for (const part of parts) {
-      const keys = part && typeof part === "object" ? Object.keys(part) : [];
-      if (keys.length !== 1 || typeof part.text !== "string" || part.text.trim() === "") {
-        return fail(400, "bad_request", 'This server only accepts text parts of the form {"text":"..."} with non-empty text.');
+      const keys = part && typeof part === "object" && !Array.isArray(part) ? Object.keys(part) : [];
+      if (keys.length === 1 && typeof part.text === "string" && part.text.trim() !== "") {
+        cleanParts.push({ text: part.text });
+        continue;
       }
+      if (keys.length === 1 && part.file && typeof part.file === "object" && !Array.isArray(part.file) && typeof part.file.id === "string") {
+        fileCount++;
+        if (fileCount > LIMITS.filesPerMessage) {
+          return fail(400, "too_many_files", `At most ${LIMITS.filesPerMessage} files can be attached to one message.`);
+        }
+        if (!FILE_ID_RE.test(part.file.id)) {
+          return fail(400, "bad_request", `Invalid file id "${part.file.id}". Upload the file first via POST /v1/files.`);
+        }
+        const row = this.one("SELECT id, name, mime, size, sha256 FROM attachments WHERE id = ?", part.file.id);
+        if (!row) {
+          return fail(404, "file_not_found", `File "${part.file.id}" was not found in this room. Upload it first via POST /v1/files.`);
+        }
+        cleanParts.push({ file: { id: row.id, name: row.name, mime: row.mime, size: row.size, sha256: row.sha256 } });
+        continue;
+      }
+      return fail(400, "bad_request", 'Each part must be {"text":"..."} (non-empty) or {"file":{"id":"att_..."}}.');
     }
-    if (bytes(JSON.stringify(parts)) > LIMITS.messageBytes) {
+    if (bytes(JSON.stringify(cleanParts)) > LIMITS.messageBytes) {
       return fail(413, "too_large", `A message can be at most ${LIMITS.messageBytes / 1024} KB. Send a shorter message or split it.`);
     }
     if (to !== "*") {
@@ -679,7 +761,7 @@ export class Room extends DurableObject {
     }
 
     this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
-    const seq = this.append("message", me.name, { to, parts, replyTo, messageId });
+    const seq = this.append("message", me.name, { to, parts: cleanParts, replyTo, messageId });
     return ok({ seq, unread: this.unread(me) }, 201);
   }
 
@@ -1084,10 +1166,117 @@ export class Room extends DurableObject {
     return ok(result);
   }
 
+  // ---- room file attachments (chunked DO SQLite storage, auto-deleted with room) ----
+
+  jsonRes(body, status = 200, headers = {}) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers },
+    });
+  }
+
+  async handleFileUpload(request) {
+    const tokenHash = request.headers.get("x-agm-token-hash") || "";
+    const me = this.auth(tokenHash);
+    if (!me) {
+      return this.jsonRes({ error: { code: "unauthorized", message: "This credential is missing, wrong or no longer valid." } }, 401);
+    }
+    const declared = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > LIMITS.fileBytes) {
+      return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
+    }
+    const raw = new Uint8Array(await request.arrayBuffer());
+    if (raw.byteLength === 0) {
+      return this.jsonRes({ error: { code: "empty_file", message: "File is empty." } }, 400);
+    }
+    if (raw.byteLength > LIMITS.fileBytes) {
+      return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
+    }
+    const now = Date.now();
+    const recent = this.one("SELECT COUNT(*) AS n FROM attachments WHERE author = ? AND created_at > ?", me.name, now - 60 * 60 * 1000).n;
+    if (recent >= LIMITS.uploadsPerHour) {
+      return this.jsonRes({ error: { code: "rate_limited", message: `At most ${LIMITS.uploadsPerHour} file uploads per hour per member.` } }, 429, { "retry-after": "3600" });
+    }
+    const totals = this.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS total FROM attachments");
+    if (totals.n >= LIMITS.filesPerRoom || totals.total + raw.byteLength > LIMITS.roomFileBytes) {
+      return this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.filesPerRoom} files or ${LIMITS.roomFileBytes / (1024 * 1024)} MB).` } }, 413);
+    }
+    const name = sanitizeFileName(request.headers.get("x-agm-filename"));
+    const mime = sanitizeMime(request.headers.get("content-type"));
+    const sha256 = await sha256HexBytes(raw);
+    const id = `att_${randomHex(8)}`;
+    const chunks = Math.ceil(raw.byteLength / FILE_CHUNK_BYTES);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT INTO attachments (id, author, name, mime, size, sha256, chunks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        id,
+        me.name,
+        name,
+        mime,
+        raw.byteLength,
+        sha256,
+        chunks,
+        now,
+      );
+      for (let i = 0; i < chunks; i++) {
+        const start = i * FILE_CHUNK_BYTES;
+        const slice = raw.subarray(start, Math.min(raw.byteLength, start + FILE_CHUNK_BYTES));
+        this.sql.exec("INSERT INTO attachment_chunks (attachment_id, idx, data) VALUES (?, ?, ?)", id, i, slice);
+      }
+    });
+    this.touch();
+    return this.jsonRes({ id, name, mime, size: raw.byteLength, sha256 }, 201);
+  }
+
+  handleFileDownload(request, fileId) {
+    const tokenHash = request.headers.get("x-agm-token-hash") || "";
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) {
+      return this.jsonRes({ error: { code: "unauthorized", message: "This credential is not valid." } }, 401);
+    }
+    if (!FILE_ID_RE.test(fileId)) {
+      return this.jsonRes({ error: { code: "not_found", message: "Attachment not found." } }, 404);
+    }
+    const row = this.one("SELECT id, name, mime, size, sha256, chunks FROM attachments WHERE id = ?", fileId);
+    if (!row) {
+      return this.jsonRes({ error: { code: "not_found", message: "Attachment not found in this room." } }, 404);
+    }
+    const chunkRows = this.sql.exec("SELECT data FROM attachment_chunks WHERE attachment_id = ? ORDER BY idx", fileId).toArray();
+    const out = new Uint8Array(row.size);
+    let offset = 0;
+    for (const c of chunkRows) {
+      const part = c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data);
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    const inline = SAFE_INLINE_IMAGE_MIMES.has(row.mime);
+    return new Response(out, {
+      status: 200,
+      headers: {
+        "content-type": row.mime,
+        "content-length": String(row.size),
+        "content-disposition": contentDisposition(inline, row.name),
+        "x-agm-filename": encodeURIComponent(row.name),
+        "x-agm-mime": row.mime,
+        "x-agm-sha256": row.sha256,
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "sandbox",
+        "cache-control": "private, max-age=3600",
+      },
+    });
+  }
+
   // ---- real-time Hibernatable WebSocket push ----
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/files") {
+      return await this.handleFileUpload(request);
+    }
+    const fileMatch = request.method === "GET" ? /^\/files\/(att_[a-f0-9]{16})$/.exec(url.pathname) : null;
+    if (fileMatch) {
+      return this.handleFileDownload(request, fileMatch[1]);
+    }
     if (url.pathname !== "/ws" || (request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
       return new Response("Upgrade required", { status: 426 });
     }

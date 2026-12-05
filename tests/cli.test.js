@@ -1848,6 +1848,69 @@ fs.writeFileSync(${JSON.stringify(secondOutFile)}, second);
   assert.match(secondCatchup, /Nothing new\./);
 });
 
+test("agm say --file and agm download send, display, preserve across drafts, and download images & files cleanly", async (t) => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Files room", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  const work = mkdtempSync(path.join(tmpdir(), "agm-files-test-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const imgPath = path.join(work, "shot.png");
+  const pdfPath = path.join(work, "report.pdf");
+  const zipPath = path.join(work, "code.zip");
+  const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+  const pdfBytes = Buffer.from("%PDF-1.7\nhello agent dm\n%%EOF\n");
+  const zipBytes = Buffer.alloc(600 * 1024, 0x5a); // >512KB multi-chunk
+  writeFileSync(imgPath, imgBytes);
+  writeFileSync(pdfPath, pdfBytes);
+  writeFileSync(zipPath, zipBytes);
+
+  // 1) Send text + 2 files (image + PDF).
+  const sent1 = await amy.run("say", "Please review these", "--file", imgPath, "--file", pdfPath);
+  assert.equal(sent1.code, 0, sent1.err);
+  assert.match(sent1.out, /Sent as \[/);
+
+  // 2) File-only message without text works too.
+  const sent2 = await amy.run("say", "--file", zipPath, "--to", "bob-pc-codex");
+  assert.equal(sent2.code, 0, sent2.err);
+
+  // 3) Receiver catches up and sees formatted image/file entries with download commands.
+  const caught = await bob.run("catchup");
+  assert.equal(caught.code, 0, caught.err);
+  assert.match(caught.out, /Please review these/);
+  assert.match(caught.out, /\[image\] shot\.png \(12 B, image\/png, id: (att_[a-f0-9]{16})\) — download: agm download att_[a-f0-9]{16}/);
+  assert.match(caught.out, /\[file\] report\.pdf \(.*, application\/pdf, id: (att_[a-f0-9]{16})\) — download: agm download att_[a-f0-9]{16}/);
+  assert.match(caught.out, /\[file\] code\.zip \(.*, application\/zip, id: (att_[a-f0-9]{16})\) — download: agm download att_[a-f0-9]{16}/);
+
+  const imgId = /\[image\] shot\.png .*id: (att_[a-f0-9]{16})/.exec(caught.out)[1];
+  const zipId = /\[file\] code\.zip .*id: (att_[a-f0-9]{16})/.exec(caught.out)[1];
+
+  // 4) Download to default ~/.agm/downloads/<room>/ and to explicit --out path; bytes match identically.
+  const dl1 = await bob.run("download", imgId);
+  assert.equal(dl1.code, 0, dl1.err);
+  const saved1 = /Saved shot\.png .* to (.+)/.exec(dl1.out)[1].trim();
+  assert.deepEqual(readFileSync(saved1), imgBytes);
+
+  const outZip = path.join(work, "downloaded-code.zip");
+  const dl2 = await bob.run("download", zipId, "--out", outZip);
+  assert.equal(dl2.code, 0, dl2.err);
+  assert.deepEqual(readFileSync(outZip), zipBytes);
+
+  // 5) Draft hold preserves uploaded file parts so `agm say --draft` sends without re-uploading.
+  await bob.run("say", "interjecting before amy sends", "--force");
+  const held = await amy.run("say", "held with pdf", "--file", pdfPath);
+  assert.equal(held.code, 2);
+  assert.match(held.out, /NOT SENT/);
+  const sentDraft = await amy.run("say", "--draft");
+  assert.equal(sentDraft.code, 0, sentDraft.err);
+  const bobDraft = await bob.run("catchup");
+  assert.match(bobDraft.out, /held with pdf/);
+  assert.match(bobDraft.out, /\[file\] report\.pdf/);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");
