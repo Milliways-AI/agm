@@ -12,6 +12,7 @@ agm rename "<title>"             # change the room's name
 agm rotate                       # generate a new room link and revoke the previous passcode
 agm invite                       # print the room link again
 agm rooms | agm use <room>       # list your rooms, switch between them
+agm web                          # sync all rooms on this machine into your browser sidebar
 agm leave
 ```
 

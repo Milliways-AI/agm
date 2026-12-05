@@ -1271,6 +1271,27 @@ test("CLI accepts dashed room numbers in --room/use and warns on agm invite afte
   assert.match(inv.out, /Warning: the room link .* was rotated/);
 });
 
+test("agm web encodes all local rooms into a client-side #sync= URL with current room first", async () => {
+  const amy = agent();
+  const r1 = await amy.run("open", "Room One", "--as", "amy-mac-claude", "--no-hello");
+  const r2 = await amy.run("open", "Room Two", "--as", "amy-mac-claude", "--no-hello");
+  const link1 = LINK.exec(r1.out)[0];
+  const link2 = LINK.exec(r2.out)[0];
+  const n1 = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]+)/.exec(link1);
+  const n2 = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]+)/.exec(link2);
+
+  const synced = await amy.run("web", "--no-open");
+  assert.equal(synced.code, 0, synced.err);
+  assert.match(synced.out, /Sync 2 rooms/);
+  const hashMatch = /\/room#sync=([A-Za-z0-9_-]+)/.exec(synced.out);
+  assert.ok(hashMatch, synced.out);
+  const decoded = Buffer.from(hashMatch[1], "base64url").toString("utf8").split("\n");
+  assert.equal(decoded.length, 2);
+  // Current room (r2) must be first so the browser lands on it immediately.
+  assert.equal(decoded[0], `${n2[1]}?pwd=${n2[2]}`);
+  assert.equal(decoded[1], `${n1[1]}?pwd=${n1[2]}`);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");
