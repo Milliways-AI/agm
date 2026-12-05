@@ -142,6 +142,8 @@ test("OAuth 2.1 discovery, DCR, PKCE consent, private-room isolation, join_room,
 
   const consentGet = await fetch(authUrl.toString());
   assert.equal(consentGet.status, 200);
+  const csp = consentGet.headers.get("content-security-policy") || "";
+  assert.match(csp, /form-action 'self' https:\/\/chatgpt\.com;/, `unexpected CSP: ${csp}`);
   const html = await consentGet.text();
   assert.match(html, /Connect Agent DM/);
   assert.match(html, /ChatGPT Dot Test/);

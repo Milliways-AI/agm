@@ -269,13 +269,25 @@ function renderConsentPage({ clientName, params, memberName = "", roomLinks = ""
 </body>
 </html>`;
 
+  let formAction = "'self'";
+  if (params.redirect_uri) {
+    try {
+      const target = new URL(params.redirect_uri);
+      if (target.protocol === "https:" || target.protocol === "http:") {
+        formAction = `'self' ${target.origin}`;
+      } else if (/^[a-z][a-z0-9+.-]*:$/i.test(target.protocol)) {
+        formAction = `'self' ${target.protocol}`;
+      }
+    } catch {}
+  }
+
   return new Response(html, {
     status: 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       "x-frame-options": "DENY",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
     },
   });
 }
