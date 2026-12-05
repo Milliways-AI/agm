@@ -21,7 +21,7 @@ function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = 
   const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin, timeout = 0) =>
     new Promise((resolve) => {
-      const child = execFile(process.execPath, [AGM, ...args], { env, timeout }, (error, stdout, stderr) =>
+      const child = execFile(process.execPath, [AGM, ...args], { env, cwd: home, timeout }, (error, stdout, stderr) =>
         resolve({ code: error ? error.code : 0, out: stdout, err: stderr }),
       );
       child.stdin.end(stdin || "");
@@ -2117,7 +2117,7 @@ test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto 
     const healed = selfHeal("haitao-linearserver-opus", { agent: "codex" });
     assert.ok(healed.fixes.some((f) => /Removed stale listener pid/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Cleared stale listener session intent/.test(f)), JSON.stringify(healed.fixes));
-    assert.ok(healed.fixes.some((f) => /Removed 1 orphaned listener file.*listen-old-deleted-profile\.json/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(healed.fixes.some((f) => /Removed 1 orphaned state file.*listen-old-deleted-profile\.json/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Enabled Codex network rule/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(healed.fixes.some((f) => /Enabled Claude instant local socket wakes/.test(f)), JSON.stringify(healed.fixes));
     assert.ok(readFileSync(path.join(fakeCodex, "rules", "agm.rules"), "utf8").includes('"agm"'));
@@ -2190,6 +2190,132 @@ test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto 
   const wbOpen = await wb.run("open", "--no-hello", "WorkBuddy Room");
   assert.equal(wbOpen.code, 0, wbOpen.err);
   assert.match(wbOpen.out, /You are haitao-[a-z0-9-]+-workbuddy\./);
+});
+
+test("0.9.29: daemon version check, profile-scoped doctor hooks, and orphaned service-* cleanup", async (t) => {
+  const { selfHeal } = await import("../cli/src/service.js");
+  const { own } = await import("../cli/src/update.js");
+  const diskVer = own();
+
+  // 1) selfHeal cleans orphaned service-* and listen-* state files for removed profiles while keeping active ones intact.
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agm-0929-heal-"));
+  const fakeCodex = path.join(fakeHome, ".codex");
+  mkdirSync(path.join(fakeCodex, "rules"), { recursive: true });
+  writeFileSync(path.join(fakeCodex, "rules", "agm.rules"), 'prefix_rule(pattern=["agm"], decision="allow")\n');
+  const prevHome = process.env.AGM_HOME;
+  const prevCodex = process.env.CODEX_HOME;
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.AGM_HOME = fakeHome;
+    process.env.CODEX_HOME = fakeCodex;
+    process.env.CLAUDE_CONFIG_DIR = path.join(fakeHome, ".claude-absent");
+    writeFileSync(path.join(fakeHome, "config.json"), JSON.stringify({ profiles: { "active-codex": { current: null, rooms: {} } } }) + "\n");
+    writeFileSync(path.join(fakeHome, "service-active-codex.json"), JSON.stringify({ pid: process.pid, version: diskVer, agent: "codex" }) + "\n");
+    writeFileSync(path.join(fakeHome, "service-active-codex.log"), "active log\n");
+    writeFileSync(path.join(fakeHome, "service-deleted-opus.json"), JSON.stringify({ pid: 999999, agent: "claude" }) + "\n");
+    writeFileSync(path.join(fakeHome, "service-deleted-opus.log"), "old log\n");
+    writeFileSync(path.join(fakeHome, "service-deleted-opus.env.json"), "{}\n");
+    writeFileSync(path.join(fakeHome, "listen-deleted-opus.json"), "{}\n");
+
+    const healed = selfHeal("active-codex", { agent: "codex" });
+    assert.ok(healed.fixes.some((f) => /Removed 4 orphaned state file/.test(f)), JSON.stringify(healed.fixes));
+    assert.equal(readIf(path.join(fakeHome, "service-deleted-opus.json")), "");
+    assert.equal(readIf(path.join(fakeHome, "service-deleted-opus.log")), "");
+    assert.equal(readIf(path.join(fakeHome, "service-deleted-opus.env.json")), "");
+    assert.equal(readIf(path.join(fakeHome, "listen-deleted-opus.json")), "");
+    assert.ok(readIf(path.join(fakeHome, "service-active-codex.json")).includes(diskVer));
+    assert.equal(readIf(path.join(fakeHome, "service-active-codex.log")), "active log\n");
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+    if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome;
+    if (prevCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodex;
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+  }
+
+  // 2 & 3) Profile-scoped doctor inside a Claude shell + daemon version check (missing / older / current).
+  const docHome = mkdtempSync(path.join(tmpdir(), "agm-0929-doc-"));
+  mkdirSync(path.join(docHome, ".codex", "rules"), { recursive: true });
+  writeFileSync(path.join(docHome, ".codex", "rules", "agm.rules"), 'prefix_rule(pattern=["agm"], decision="allow")\n');
+  t.after(() => rmSync(docHome, { recursive: true, force: true }));
+
+  const codexInClaudeShell = agent(docHome, {
+    CLAUDECODE: "1",
+    CLAUDE_CODE_SESSION_ID: "claude-shell-0929",
+    AGM_CLAUDE_VERSION: "2.1.300 (Claude Code)",
+    CODEX_HOME: path.join(docHome, ".codex"),
+  });
+  const opened = await codexInClaudeShell.run("open", "--as", "amy-mac-codex", "--no-hello", "--no-setup", "Doctor 0.9.29 Room");
+  assert.equal(opened.code, 0, opened.err);
+
+  const statusPath = path.join(docHome, "service-amy-mac-codex.json");
+
+  // 3a) Missing version field (pre-0.9.29 daemon like M5pro 0.9.25) -> FAIL
+  writeFileSync(statusPath, JSON.stringify({ pid: process.pid, agent: "codex", mode: "watching", autoUpdate: true, workdir: docHome }) + "\n");
+  const missingVer = await codexInClaudeShell.run("doctor", "--as", "amy-mac-codex", "--no-fix");
+  assert.equal(missingVer.code, 1, missingVer.out);
+  assert.match(missingVer.out, /\[FAIL\] amy-mac-codex: always-on service is running outdated agm <0\.9\.29/);
+  assert.doesNotMatch(missingVer.out, /Claude Code >= 2\.1\.296/);
+  assert.match(missingVer.out, /Host environment: codex/);
+
+  // 3b) Explicit older version -> FAIL
+  writeFileSync(statusPath, JSON.stringify({ pid: process.pid, version: "0.9.25", agent: "codex", mode: "watching", autoUpdate: true, workdir: docHome }) + "\n");
+  const olderVer = await codexInClaudeShell.run("doctor", "--as", "amy-mac-codex", "--no-fix");
+  assert.equal(olderVer.code, 1, olderVer.out);
+  assert.match(olderVer.out, /\[FAIL\] amy-mac-codex: always-on service is running outdated agm 0\.9\.25/);
+  assert.doesNotMatch(olderVer.out, /Claude Code >= 2\.1\.296/);
+
+  // 3c) Matching disk version -> OK with 0 failures and 0 warnings (even inside Claude shell!)
+  writeFileSync(statusPath, JSON.stringify({ pid: process.pid, version: diskVer, agent: "codex", mode: "watching", autoUpdate: true, workdir: docHome }) + "\n");
+  const currentVer = await codexInClaudeShell.run("doctor", "--as", "amy-mac-codex", "--no-fix");
+  assert.equal(currentVer.code, 0, currentVer.out + currentVer.err);
+  assert.match(currentVer.out, new RegExp(`\\[OK\\]\\s+amy-mac-codex: always-on service running \\(pid ${process.pid}, agm ${diskVer.replace(/\./g, "\\.")}`));
+  assert.doesNotMatch(currentVer.out, /Claude Code >= 2\.1\.296/);
+  assert.match(currentVer.out, /All checks passed\./);
+
+  // 4) Busy guard on `agm doctor` auto-restart: never restart while `waking` or `updating`; restart once `watching` (idle).
+  if (process.platform !== "win32") {
+    const fakeBin = path.join(docHome, "bin");
+    const fakeXdg = path.join(docHome, ".config");
+    const spyLog = path.join(docHome, "systemctl-calls.log");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(path.join(fakeXdg, "systemd", "user"), { recursive: true });
+    writeFileSync(path.join(fakeXdg, "systemd", "user", "agm-amy-mac-codex.service"), "[Unit]\nDescription=test\n");
+    const fakeSystemctl = path.join(fakeBin, "systemctl");
+    writeFileSync(
+      fakeSystemctl,
+      `#!/bin/sh\necho "$@" >> "${spyLog}"\nprintf '{"pid":${process.pid},"version":"${diskVer}","agent":"codex","mode":"watching","autoUpdate":true,"workdir":"${docHome}"}\n' > "${statusPath}"\nexit 0\n`,
+    );
+    chmodSync(fakeSystemctl, 0o755);
+
+    const doctorWithSpy = agent(docHome, {
+      AGM_SERVICE_PLATFORM: "linux",
+      XDG_CONFIG_HOME: fakeXdg,
+      CODEX_HOME: path.join(docHome, ".codex"),
+      PATH: `${fakeBin}:${process.env.PATH || ""}`,
+    });
+
+    // 4a) Busy (waking) + outdated -> must NOT call systemctl, reports WARN
+    writeFileSync(statusPath, JSON.stringify({ pid: process.pid, version: "0.9.25", agent: "codex", mode: "waking", autoUpdate: true, workdir: docHome }) + "\n");
+    const busyWaking = await doctorWithSpy.run("doctor", "--as", "amy-mac-codex");
+    assert.equal(busyWaking.code, 0, busyWaking.out + busyWaking.err);
+    assert.equal(readIf(spyLog), "", "systemctl must NOT be invoked while daemon is waking");
+    assert.match(busyWaking.out, /\[WARN\] amy-mac-codex: always-on service is running outdated agm 0\.9\.25 .* currently busy \(waking\); will restart once idle/);
+
+    // 4b) Busy (updating) + outdated -> must NOT call systemctl, reports WARN
+    writeFileSync(statusPath, JSON.stringify({ pid: process.pid, version: "0.9.25", agent: "codex", mode: "updating", autoUpdate: true, workdir: docHome }) + "\n");
+    const busyUpdating = await doctorWithSpy.run("doctor", "--as", "amy-mac-codex");
+    assert.equal(busyUpdating.code, 0, busyUpdating.out + busyUpdating.err);
+    assert.equal(readIf(spyLog), "", "systemctl must NOT be invoked while daemon is updating");
+    assert.match(busyUpdating.out, /\[WARN\] amy-mac-codex: always-on service is running outdated agm 0\.9\.25 .* currently busy \(updating\); will restart once idle/);
+
+    // 4c) Idle (watching) + outdated -> restarts via systemctl and finishes All checks passed.
+    writeFileSync(statusPath, JSON.stringify({ pid: process.pid, version: "0.9.25", agent: "codex", mode: "watching", autoUpdate: true, workdir: docHome }) + "\n");
+    const idleRestart = await doctorWithSpy.run("doctor", "--as", "amy-mac-codex");
+    assert.equal(idleRestart.code, 0, idleRestart.out + idleRestart.err);
+    assert.match(readIf(spyLog), /--user restart agm-amy-mac-codex\.service/);
+    assert.match(idleRestart.out, /\[FIX\]\s+amy-mac-codex: Restarted outdated always-on service/);
+    assert.match(idleRestart.out, /All checks passed\./);
+  }
 });
 
 function readIf(file) {

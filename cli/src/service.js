@@ -66,6 +66,12 @@ export function serviceRunning(name) {
   return found && Number.isInteger(found.pid) && alive(found.pid) ? found : null;
 }
 
+// True while the daemon is mid-wake or mid-self-update, so external callers (like `agm doctor`)
+// must not restart it and kill an active woken agent session.
+export function serviceBusy(status) {
+  return status?.mode === "waking" || status?.mode === "updating";
+}
+
 // ---- where the agent's own session lives ----
 
 function firstCwd(file, pick) {
@@ -265,9 +271,14 @@ function runNotify(notifyCmd, workdir, env) {
 // detects newer agm on disk, and optionally restarts a stopped OS service.
 export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = false } = {}) {
   const fixes = [];
+  const deferred = [];
   let needsRestart = false;
   const note = (msg) => {
     fixes.push(msg);
+    log(`[self-heal] ${msg}`);
+  };
+  const defer = (msg) => {
+    deferred.push(msg);
     log(`[self-heal] ${msg}`);
   };
   const effectiveWorkdir = workdir || readStatus(name)?.workdir || null;
@@ -299,24 +310,25 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
     }
   } catch {}
 
-  // 2b) Orphaned listener state files for deleted/unknown profiles in AGM_HOME
+  // 2b) Orphaned listener & service state files for deleted/unknown profiles in AGM_HOME
   try {
     const activeProfiles = new Set(Object.keys(load().profiles || {}).map(safe));
     const stateDir = dir();
     const removedOrphans = [];
     for (const entry of fs.readdirSync(stateDir)) {
-      const m = /^listen-(.+)\.(json|on|pid|starting|log)$/.exec(entry);
+      const m = /^(listen|service)-(.+?)\.(env\.json|json|on|pid|starting|log|cmd|gen)$/.exec(entry);
       if (!m) continue;
-      const safeProfile = m[1];
+      const safeProfile = m[2];
       if (activeProfiles.has(safeProfile)) continue;
       if (listening.running(safeProfile)) continue;
+      if (serviceRunning(safeProfile) || installedFile(safeProfile)) continue;
       try {
         fs.rmSync(path.join(stateDir, entry), { force: true });
         removedOrphans.push(entry);
       } catch {}
     }
     if (removedOrphans.length) {
-      note(`Removed ${removedOrphans.length} orphaned listener file(s) for removed profile(s): ${removedOrphans.join(", ")}.`);
+      note(`Removed ${removedOrphans.length} orphaned state file(s) for removed profile(s): ${removedOrphans.join(", ")}.`);
     }
   } catch {}
 
@@ -377,19 +389,47 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
     }
   } catch {}
 
-  // 7) Stopped installed OS service (used by `agm doctor`)
-  if (fixDaemon && !dry() && installedFile(name) && !serviceRunning(name)) {
-    const plat = platformName();
-    if (plat === "linux") {
-      const done = sh("systemctl", ["--user", "restart", unitName(name)]);
-      if (done.status === 0) note(`Restarted stopped always-on service (${unitName(name)}).`);
-    } else if (plat === "darwin") {
-      const done = sh("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${label(name)}`]);
-      if (done.status === 0) note(`Restarted stopped always-on service (${label(name)}).`);
+  // 7) Stopped OR outdated installed OS service (used by `agm doctor`)
+  // Never restart a daemon that is actively handling a wake (`waking`) or self-updating (`updating`),
+  // because systemctl/launchctl restart kills the entire process group / active agent session.
+  if (fixDaemon && installedFile(name)) {
+    const running = serviceRunning(name);
+    let onDisk = null;
+    try { onDisk = update.own(); } catch {}
+    const isOutdated = !!(running && onDisk && (!running.version || update.newer(onDisk, running.version)));
+    if (isOutdated && serviceBusy(running)) {
+      defer(`Always-on service for ${name} is running outdated agm ${running.version || "<0.9.29"} (disk is ${onDisk}) while busy (${running.mode}); skipping restart until idle.`);
+    } else if ((!running || isOutdated) && !dry()) {
+      const plat = platformName();
+      let restarted = false;
+      if (plat === "linux") {
+        const done = sh("systemctl", ["--user", "restart", unitName(name)]);
+        restarted = done.status === 0;
+      } else if (plat === "darwin") {
+        const done = sh("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${label(name)}`]);
+        restarted = done.status === 0;
+      }
+      if (restarted) {
+        // Give the restarted daemon a brief moment to write its fresh PID and version so an immediate
+        // post-heal `agm doctor` check observes the updated status instead of racing process startup.
+        const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          const fresh = serviceRunning(name);
+          const ready = fresh && (!onDisk || (fresh.version && !update.newer(onDisk, fresh.version)));
+          if (ready) break;
+          Atomics.wait(waitBuf, 0, 0, 100);
+        }
+        if (isOutdated) {
+          note(`Restarted outdated always-on service for ${name} (was running ${running.version || "<0.9.29"}, disk is ${onDisk}).`);
+        } else {
+          note(`Restarted stopped always-on service (${plat === "darwin" ? label(name) : unitName(name)}).`);
+        }
+      }
     }
   }
 
-  return { fixes, needsRestart };
+  return { fixes, deferred, needsRestart };
 }
 
 // The service itself. Runs until the system stops it.
@@ -401,7 +441,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
   const AUTO_UPDATE_BACKOFF_MS = 30 * 60 * 1000;
   const SELF_HEAL_INTERVAL_MS = 10 * 60 * 1000;
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
-  writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
+  writeStatus(name, { pid: process.pid, version: update.BOOT_VERSION, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
   const quit = () => {
     writeStatus(name, { pid: null, stopped: new Date().toISOString() });
     process.exit(0);

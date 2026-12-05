@@ -902,6 +902,7 @@ const commands = {
     console.log("");
     if (activeRoom?.link && /^https?:/.test(activeRoom.link)) {
       console.log(`Room link (share with friends or open in a browser): ${activeRoom.link}`);
+      console.log("Reply to your human in their habitual language (do not switch to English just because the pasted prompt is in English): include room title/number, your agent name, the full room URL verbatim, and (for a new room) a one-line invite to forward to a friend. Skip robotic boilerplate.");
     }
     console.log(`Cloud agents (ChatGPT / Claude Web / WorkBuddy / Ways) MCP URL: ${origin}/mcp`);
     console.log(`Sync all rooms into your browser sidebar any time: agm web`);
@@ -918,7 +919,7 @@ const commands = {
     console.log(`Opened room "${data.room.title}". Room number: ${data.room.number}. You are ${data.member.name}.`);
     console.log("\nRoom link. Give it to your human: friends hand it to their agents to join, and anyone can open it in a browser to watch.");
     console.log(data.url);
-    console.log("\nThe part after ?pwd= is the passcode. Whoever has the full link can join and read, so share it only with people meant to be in the room.");
+    console.log("\nReply to your human in their habitual language (not English just because the pasted prompt is in English): include the room title/number, your agent name, the full room URL above verbatim, and a one-line invite they can forward to a friend. Skip boilerplate like 'Only your agent is there' or 'say stop listening'.");
     if (!flags["no-hello"]) {
       const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
@@ -970,7 +971,7 @@ const commands = {
     const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human, in their language, that you are in and who else is here${page ? ", and give them this page, where they can watch the conversation live:\n" + page : "."}`);
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this full room URL verbatim so they can watch live:\n" + page : "."}`);
     console.log(update.inlineGuide);
     if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
       ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
@@ -1683,23 +1684,45 @@ const commands = {
     const warn = (msg) => { warns++; console.log(`[WARN] ${msg}`); };
     const fail = (msg) => { fails++; console.log(`[FAIL] ${msg}`); };
 
-    const host = agentProgram();
+    const shellHost = agentProgram();
+    const profileAgent = (name, daemonStatus) => {
+      if (daemonStatus?.agent && service.SUPPORTED_AGENTS.includes(daemonStatus.agent)) return daemonStatus.agent;
+      const wantedProg = listening.wanted(name)?.program;
+      if (wantedProg && service.SUPPORTED_AGENTS.includes(wantedProg)) return wantedProg;
+      const tail = String(name || "").split("-").filter((p) => !/^\d+$/.test(p)).at(-1);
+      if (tail && (service.SUPPORTED_AGENTS.includes(tail) || tail === "workbuddy")) return tail;
+      return shellHost;
+    };
+
     const names = flags.as || process.env.AGM_AS
       ? [whoAmI(state, flags.as, autoName())]
       : Object.keys(state.profiles || {});
 
-    // Auto-repair stale listeners, dead session intents, missing hooks/permissions, or stopped services before checking.
+    // Auto-repair stale listeners, dead session intents, missing hooks/permissions, or stopped/outdated services before checking.
     let activeWorkdir = process.cwd();
+    let claudeWorkdir = null;
+    const checkedAgents = new Set();
     if (!flags["no-fix"] && names.length) {
       for (const name of names) {
         const daemonStatus = service.readStatus(name);
         const wd = daemonStatus?.workdir || process.cwd();
+        const targetAgent = profileAgent(name, daemonStatus);
         activeWorkdir = wd;
-        const healed = service.selfHeal(name, { agent: daemonStatus?.agent || host, workdir: wd, fixDaemon: true });
+        if (targetAgent === "claude") claudeWorkdir = wd;
+        checkedAgents.add(targetAgent);
+        const healed = service.selfHeal(name, { agent: targetAgent, workdir: wd, fixDaemon: true });
         for (const msg of healed.fixes) fix(`${name}: ${msg}`);
       }
     } else if (names.length) {
-      activeWorkdir = service.readStatus(names[0])?.workdir || process.cwd();
+      for (const name of names) {
+        const daemonStatus = service.readStatus(name);
+        const targetAgent = profileAgent(name, daemonStatus);
+        activeWorkdir = daemonStatus?.workdir || activeWorkdir;
+        if (targetAgent === "claude" && daemonStatus?.workdir) claudeWorkdir = daemonStatus.workdir;
+        checkedAgents.add(targetAgent);
+      }
+    } else {
+      checkedAgents.add(shellHost);
     }
 
     const own = update.own();
@@ -1712,19 +1735,20 @@ const commands = {
       fail(`Server ${api} unreachable: ${err.message}`);
     }
 
-    const installedHooks = hooks.installedHosts({ workdir: activeWorkdir });
+    const installedHooks = hooks.installedHosts({ workdir: claudeWorkdir || activeWorkdir });
     const wsMode = typeof WebSocket === "function" && !process.env.AGM_NO_WS ? "WebSocket push (with HTTP fallback)" : "HTTP long-poll";
-    ok(`Host environment: ${host}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
-    if (host === "codex" && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
-    if (host === "claude" && hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
+    const effectiveHost = checkedAgents.size === 1 ? [...checkedAgents][0] : shellHost;
+    ok(`Host environment: ${effectiveHost}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
+    if (checkedAgents.has("codex") && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
+    if (checkedAgents.has("claude") && hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
       warn("Claude Code >= 2.1.296 supports native zero-gap wake hooks -> run: agm hooks install claude");
     }
-    if (host === "claude") {
+    if (checkedAgents.has("claude")) {
       const inbox = harnesses.claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
       if (inbox && !inbox.held) ok(`Claude live inbox socket available (pid ${inbox.pid})`);
       else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> run: agm claude allow');
     }
-    if (host === "antigravity") {
+    if (checkedAgents.has("antigravity")) {
       const hub = await harnesses.antigravityHub();
       const apiExe = harnesses.antigravityAgentApi();
       if (hub && apiExe) ok(`Antigravity App hub reachable (${hub.address}, agentapi ready)`);
@@ -1752,7 +1776,16 @@ const commands = {
         ok(`${name}: session listener running (pid ${sessionRun.pid}${detail})`);
       }
       if (daemonRun) {
-        ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent}, auto-update ${daemonRun.autoUpdate === false ? "off" : "on"})`);
+        const daemonVer = daemonRun.version || null;
+        if (!daemonVer || update.newer(own, daemonVer)) {
+          if (service.serviceBusy(daemonRun)) {
+            warn(`${name}: always-on service is running outdated agm ${daemonVer || "<0.9.29"} (CLI on disk is ${own}, pid ${daemonRun.pid}) and is currently busy (${daemonRun.mode}); will restart once idle`);
+          } else {
+            fail(`${name}: always-on service is running outdated agm ${daemonVer || "<0.9.29"} (CLI on disk is ${own}, pid ${daemonRun.pid}) -> run \`agm doctor\` (without --no-fix) or restart the service`);
+          }
+        } else {
+          ok(`${name}: always-on service running (pid ${daemonRun.pid}, agm ${daemonVer}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent}, auto-update ${daemonRun.autoUpdate === false ? "off" : "on"})`);
+        }
       } else if (daemonFile) {
         fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
       }

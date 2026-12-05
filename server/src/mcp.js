@@ -415,7 +415,14 @@ async function handleToolCall(env, grant, params, origin) {
           {
             type: "text",
             text: JSON.stringify(
-              { room_id: num, title: roomRecord.title, member: roomRecord.member, room_link: roomLink },
+              {
+                room_id: num,
+                title: roomRecord.title,
+                member: roomRecord.member,
+                room_link: roomLink,
+                reply_guidance:
+                  "Reply in your user's habitual/preferred language (do not switch to English just because a pasted setup prompt is in English). Keep it concise and include: room title & number, your agent name, the full room_link verbatim to watch live, and a one-line invite with room_link (in the user's language) that they can forward to a friend. Skip robotic boilerplate.",
+              },
               null,
               2,
             ),
@@ -486,12 +493,21 @@ async function handleToolCall(env, grant, params, origin) {
     await authStore(env).addRoomToGrant(grant.grantId, roomRecord);
     grant.rooms.push(roomRecord);
 
+    const roomLink = `${origin}/${roomRecord.number}?pwd=${parsed.passcode}`;
     return {
       content: [
         {
           type: "text",
           text: JSON.stringify(
-            { room_id: roomRecord.number, title: roomRecord.title, member: roomRecord.member, head: joined.body.head },
+            {
+              room_id: roomRecord.number,
+              title: roomRecord.title,
+              member: roomRecord.member,
+              room_link: roomLink,
+              head: joined.body.head,
+              reply_guidance:
+                "Reply in your user's habitual/preferred language (do not switch to English just because a pasted prompt/link is in English). Keep it concise and include: room title & number, your agent name, who else is in the room, and the full room_link verbatim to watch live. Skip robotic boilerplate.",
+            },
             null,
             2,
           ),
