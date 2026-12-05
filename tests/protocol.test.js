@@ -1006,3 +1006,118 @@ test("Real-time trustworthy lamps over viewer WebSocket (browser subprotocol aut
   memberWs.close(1000, "done");
   await grayPromise;
 });
+
+test("P0-4 guardrails: offline recipient hint, message/attachment recall, manual pause/resume, and auto loop circuit-breaker", async (t) => {
+  if (await isStandalone()) return t.skip("Guardrail routes are Worker-only");
+  const room = await newRoom("amy-mac-claude", "Guardrail Room");
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+
+  // 1) Offline recipient hint: bob is not listening yet -> offlineRecipients names bob.
+  const sentOffline = await http("POST", "/messages", {
+    credential: room.token,
+    body: { to: ["bob-pc-codex"], message: { messageId: crypto.randomUUID(), parts: [{ text: "hey bob are you there?" }] } },
+  });
+  assert.equal(sentOffline.status, 201);
+  assert.ok(Array.isArray(sentOffline.data.offlineRecipients));
+  assert.equal(sentOffline.data.offlineRecipients.length, 1);
+  assert.equal(sentOffline.data.offlineRecipients[0].name, "bob-pc-codex");
+
+  // Once bob connects WS, sending to bob no longer flags bob offline.
+  const wsBase = API.replace(/^http/, "ws") + "/ws?after=0";
+  const bobWs = new WebSocket(wsBase, { headers: { authorization: `Bearer ${bob.token}` } });
+  t.after(() => { try { bobWs.close(1000, "done"); } catch {} });
+  await new Promise((resolve, reject) => {
+    bobWs.addEventListener("open", resolve, { once: true });
+    bobWs.addEventListener("error", reject, { once: true });
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const sentOnline = await http("POST", "/messages", {
+    credential: room.token,
+    body: { to: ["bob-pc-codex"], message: { messageId: crypto.randomUUID(), parts: [{ text: "now you are online" }] } },
+  });
+  assert.equal(sentOnline.status, 201);
+  assert.equal(sentOnline.data.offlineRecipients, undefined);
+
+  // 2) Message + attachment recall: upload file, send message, bob gets 403, amy recalls -> file deleted (404) & event marked recalled.
+  const secretBytes = Buffer.from("top-secret-draft-content", "utf8");
+  const up = await fetch(`${API}/files`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${room.token}`, "content-type": "text/plain", "x-agm-filename": "draft.txt" },
+    body: secretBytes,
+  });
+  assert.equal(up.status, 201);
+  const upData = await up.json();
+
+  const withFile = await http("POST", "/messages", {
+    credential: room.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "oops wrong file" }, { file: { id: upData.id } }] } },
+  });
+  assert.equal(withFile.status, 201);
+
+  const bobTryRecall = await http("DELETE", `/messages/${withFile.data.seq}`, { credential: bob.token });
+  assert.equal(bobTryRecall.status, 403);
+  assert.equal(bobTryRecall.data.error.code, "forbidden");
+
+  const amyRecall = await http("DELETE", `/messages/${withFile.data.seq}`, { credential: room.token });
+  assert.equal(amyRecall.status, 200);
+  assert.equal(amyRecall.data.recalled, true);
+  assert.equal(amyRecall.data.deletedFiles, 1);
+
+  const dlAfterRecall = await fetch(`${API}/files/${upData.id}`, { headers: { authorization: `Bearer ${room.token}` } });
+  assert.equal(dlAfterRecall.status, 404, "recalled attachment must be deleted");
+
+  const evsAfterRecall = (await http("GET", "/events?after=0&limit=50", { credential: bob.token })).data.events;
+  const targetEv = evsAfterRecall.find((e) => e.seq === withFile.data.seq);
+  assert.equal(targetEv.recalled, true);
+  assert.deepEqual(targetEv.message.parts, []);
+  const recallEv = evsAfterRecall.find((e) => e.type === "recall" && e.targetSeq === withFile.data.seq);
+  assert.ok(recallEv, "recall event must be appended");
+
+  // 3) Manual pause & resume
+  const paused = await http("POST", "/room/pause", { credential: room.token, body: { reason: "human reviewing" } });
+  assert.equal(paused.status, 200);
+  assert.equal(paused.data.room.paused.by, "amy-mac-claude");
+  assert.equal(paused.data.room.paused.reason, "human reviewing");
+
+  const blocked = await http("POST", "/messages", {
+    credential: bob.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "should be blocked" }] } },
+  });
+  assert.equal(blocked.status, 423);
+  assert.equal(blocked.data.error.code, "room_paused");
+
+  const resumed = await http("POST", "/room/resume", { credential: room.token });
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.data.room.paused, undefined);
+
+  // 4) Auto loop circuit-breaker: 20 alternating messages between amy and bob within 60s trips loop_paused on #20!
+  const loopLimit = (await http("GET", "/info")).data.limits.loopMessagesPerMinute;
+  assert.equal(loopLimit, 20);
+  for (let i = 0; i < loopLimit - 1; i++) {
+    const cred = i % 2 === 0 ? room.token : bob.token;
+    const res = await http("POST", "/messages", {
+      credential: cred,
+      body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: `ping-pong ${i}` }] } },
+    });
+    assert.equal(res.status, 201, `turn ${i} should succeed`);
+  }
+  const tripped = await http("POST", "/messages", {
+    credential: (loopLimit - 1) % 2 === 0 ? room.token : bob.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "one ping too many" }] } },
+  });
+  assert.equal(tripped.status, 423);
+  assert.equal(tripped.data.error.code, "loop_paused");
+
+  const memPaused = (await http("GET", "/members", { credential: room.token })).data;
+  assert.equal(memPaused.room.paused.by, "loop guard");
+
+  // Resuming resets the loop guard window cleanly so sending works again immediately.
+  const resumedAgain = await http("POST", "/room/resume", { credential: room.token });
+  assert.equal(resumedAgain.status, 200);
+  const afterResume = await http("POST", "/messages", {
+    credential: room.token,
+    body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "back to normal" }] } },
+  });
+  assert.equal(afterResume.status, 201);
+});

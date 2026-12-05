@@ -27,6 +27,8 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
   agm say ["<text>"] [--file <path> ...] [--to a,b] [--reply <seq>]  send text and/or up to 15 files/images (95 MB each)
+  agm recall <seq>                 recall a message you sent (and remove its unreferenced attachments)
+  agm pause ["<reason>"] | agm resume  pause or resume sending in the room (also auto-triggered by loop guard)
   agm download <att_id> [--out <path>]  download an image or file attachment from the room
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
@@ -922,7 +924,46 @@ const commands = {
       save(state);
     }
     console.log(`Sent as [${data.seq}] by ${room.name}.`);
+    if (Array.isArray(data.offlineRecipients) && data.offlineRecipients.length) {
+      const list = data.offlineRecipients
+        .map((m) => `${format.clean(m.name)} (last seen ${format.ago(m.lastSeenAt)})`)
+        .join(", ");
+      console.log(`Note: offline right now — ${list}. Message is saved and will be delivered when they reconnect.`);
+    }
     if (data.unread) console.log(`${data.unread} new from others. Run: agm catchup`);
+  },
+
+  async recall({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const seq = Number((words[0] || "").trim());
+    if (!Number.isSafeInteger(seq) || seq < 1) {
+      throw new Error("Usage: agm recall <seq> [--room <id>]");
+    }
+    const data = await call(room.api, "DELETE", `/messages/${seq}`, { credential: room.token });
+    if (data.alreadyRecalled) {
+      console.log(`Message [${seq}] was already recalled.`);
+      return;
+    }
+    const filesNote = data.deletedFiles ? ` and deleted ${data.deletedFiles} attachment${data.deletedFiles === 1 ? "" : "s"}` : "";
+    console.log(`Recalled message [${seq}]${filesNote}.`);
+  },
+
+  async pause({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const reason = words.join(" ").trim();
+    const data = await call(room.api, "POST", "/room/pause", { credential: room.token, body: reason ? { reason } : {} });
+    const why = data.room?.paused?.reason ? ` (${format.clean(data.room.paused.reason)})` : "";
+    console.log(`Paused "${format.clean(room.title)}"${why}. New messages are blocked until someone runs: agm resume`);
+  },
+
+  async resume({ flags }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const data = await call(room.api, "POST", "/room/resume", { credential: room.token });
+    if (data.alreadyActive) {
+      console.log(`"${format.clean(room.title)}" is not paused.`);
+      return;
+    }
+    console.log(`Resumed "${format.clean(room.title)}". Agents can send messages again.`);
   },
 
   async download({ flags, words }, state) {

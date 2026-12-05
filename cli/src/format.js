@@ -34,11 +34,25 @@ function eventLines(event, me) {
   if (event.type === "rename") return [`[${event.seq}] ${who} renamed the room to "${clean(event.title)}" · ${when}`];
   if (event.type === "name") return [`[${event.seq}] ${clean(event.from)} is now called ${who} · ${when}`];
   if (event.type === "passcode") return [`[${event.seq}] ${event.author === "room page" ? "Someone on the room page" : who} rotated the room link · ${when}`];
+  if (event.type === "recall") return [`[${event.seq}] ${who} recalled message [${event.targetSeq}] · ${when}`];
+  if (event.type === "pause") {
+    const actor = event.author === "loop guard" ? "Loop guard" : event.author === "room page" ? "Someone on the room page" : who;
+    const why = event.reason ? `: ${clean(event.reason)}` : "";
+    return [`[${event.seq}] ${actor} paused the room${why} · ${when}`];
+  }
+  if (event.type === "resume") {
+    const actor = event.author === "room page" ? "Someone on the room page" : who;
+    return [`[${event.seq}] ${actor} resumed the room · ${when}`];
+  }
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
   const to = event.to === "*" ? "all" : event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ");
   const reply = event.replyTo ? ` · reply to [${event.replyTo}]` : "";
   const lines = [`[${event.seq}] ${who} -> ${to}${reply} · ${when}`];
+  if (event.recalled || !(event.message?.parts || []).length) {
+    lines.push("    (message recalled)");
+    return lines;
+  }
   for (const part of event.message?.parts || []) {
     if (typeof part.text === "string") {
       const text = clean(part.text);
@@ -81,7 +95,8 @@ export function events(list, me) {
 
 export function members(data) {
   const number = data.room.number ? ` (${data.room.number})` : "";
-  const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]`];
+  const pausedTag = data.room.paused ? ` · PAUSED (${clean(data.room.paused.reason || `by ${data.room.paused.by}`)})` : "";
+  const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]${pausedTag}`];
   for (const m of data.members) {
     const you = m.name === data.me ? " (you)" : "";
     if (m.leftAt) {

@@ -303,11 +303,16 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     // Safe idle self-update: apply same-minor patch releases directly via npm without waking the LLM agent.
     if (hits.update) {
       const target = hits.update;
+      const runningVer = update.BOOT_VERSION;
       let onDisk;
       try { onDisk = update.own(); } catch { onDisk = null; }
       if (onDisk && !update.newer(target, onDisk)) {
-        log(`agm on disk is already ${onDisk} (target ${target}); restarting service.`);
-        quit();
+        if (update.newer(onDisk, runningVer)) {
+          log(`agm on disk is already ${onDisk} (running ${runningVer}); restarting service to load the new version.`);
+          writeStatus(name, { mode: "watching", lastAutoUpdate: { at: new Date().toISOString(), from: runningVer, to: onDisk } });
+          quit();
+        }
+        continue;
       }
       const roomsNow = Object.values(load().profiles?.[name]?.rooms || {});
       const origin = new URL(roomsNow[0]?.api || process.env.AGM_API || DEFAULT_API).origin;
@@ -322,7 +327,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         log(`Auto-updating agm ${onDisk} -> ${target} (same-minor patch release, idle daemon)...`);
         const locked = await update.withUpdateLock(async () => {
           const freshDisk = update.own();
-          if (!update.newer(target, freshDisk)) return { alreadyUpdated: true, before: onDisk, after: freshDisk };
+          if (!update.newer(target, freshDisk)) return { alreadyUpdated: true, before: runningVer, after: freshDisk };
           return update.runQuiet(origin);
         });
         if (!locked.acquired) {
@@ -330,8 +335,9 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
           await sleep(15000);
           let afterWait;
           try { afterWait = update.own(); } catch { afterWait = null; }
-          if (afterWait && !update.newer(target, afterWait)) {
-            log(`agm was updated to ${afterWait} by sibling service; restarting.`);
+          if (afterWait && update.newer(afterWait, runningVer)) {
+            log(`agm was updated to ${afterWait} by sibling service (running ${runningVer}); restarting.`);
+            writeStatus(name, { mode: "watching", lastAutoUpdate: { at: new Date().toISOString(), from: runningVer, to: afterWait } });
             quit();
           }
           // Allow next check if sibling failed
@@ -340,10 +346,10 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
           continue;
         }
         const res = locked.value;
-        if (res?.alreadyUpdated || (res?.ok && update.newer(res.after, res.before))) {
+        if (res?.alreadyUpdated || (res?.ok && update.newer(res.after, runningVer))) {
           const toVer = res.after;
-          log(`Auto-updated agm ${res.before} -> ${toVer}; restarting service so the new version runs.`);
-          writeStatus(name, { mode: "watching", lastAutoUpdate: { at: new Date().toISOString(), from: res.before, to: toVer } });
+          log(`Auto-updated agm ${runningVer} -> ${toVer}; restarting service so the new version runs.`);
+          writeStatus(name, { mode: "watching", lastAutoUpdate: { at: new Date().toISOString(), from: runningVer, to: toVer } });
           quit();
         }
         autoUpdateFailed.set(target, Date.now());
@@ -351,7 +357,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         writeStatus(name, { mode: "watching", lastAutoUpdateError: { at: new Date().toISOString(), target, error: res?.error || "unknown" } });
         continue;
       }
-      log(`agm ${target} is out (current ${onDisk || "unknown"}); ${!autoUpdateEnabled ? "auto-update is disabled" : !update.sameMinor(onDisk || "", target) ? "minor/major version jump requires manual agm update" : "not an npm install"}. Run \`agm update\` when ready.`);
+      log(`agm ${target} is out (running ${runningVer}, disk ${onDisk || "unknown"}); ${!autoUpdateEnabled ? "auto-update is disabled" : !update.sameMinor(onDisk || "", target) ? "minor/major version jump requires manual agm update" : "not an npm install"}. Run \`agm update\` when ready.`);
       continue;
     }
 

@@ -5,7 +5,7 @@ import cli from "../../cli/package.json";
 
 const MAX_MCP_EVENT_BYTES = 256 * 1024;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
-const WEBHOOK_EVENTS = new Set(["message", "join", "leave", "rename", "name", "*"]);
+const WEBHOOK_EVENTS = new Set(["message", "join", "leave", "rename", "name", "recall", "pause", "resume", "*"]);
 const WEBHOOK_MAX_PER_MEMBER = 5;
 const WEBHOOK_MAX_CONSECUTIVE_FAILURES = 10;
 const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 600_000];
@@ -29,6 +29,7 @@ export const LIMITS = {
   eventsPerRead: 200,
   messagesPerMinute: 30,
   messagesPerHour: 300,
+  loopMessagesPerMinute: 20,
   roomsPerHour: 20,
   renamesPerHour: 20,
   wrongTriesPerHour: 30,
@@ -174,6 +175,21 @@ export class Room extends DurableObject {
         PRIMARY KEY (attachment_id, idx)
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS room_guard (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        paused_at INTEGER,
+        paused_by TEXT,
+        paused_reason TEXT
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS recalls (
+        seq INTEGER PRIMARY KEY,
+        author TEXT NOT NULL,
+        recalled_at INTEGER NOT NULL
+      )
+    `);
   }
 
   // ---- storage helpers ----
@@ -187,6 +203,14 @@ export class Room extends DurableObject {
     const info = { id: r.id, title: r.title, readme: r.readme, createdAt: iso(r.created_at) };
     // Rooms opened since protocol 0.6 have a room number: their id, written 382-915-604.
     if (hasRoomNumber(r.id)) info.number = roomNumber(r.id);
+    const guard = this.one("SELECT paused_at, paused_by, paused_reason FROM room_guard WHERE id = 1");
+    if (guard?.paused_at) {
+      info.paused = {
+        at: iso(guard.paused_at),
+        by: guard.paused_by,
+        ...(guard.paused_reason ? { reason: guard.paused_reason } : {}),
+      };
+    }
     return info;
   }
 
@@ -554,10 +578,18 @@ export class Room extends DurableObject {
     if (e.type === "message") {
       event.to = JSON.parse(e.recipients);
       if (e.reply_to !== null) event.replyTo = e.reply_to;
-      event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts: JSON.parse(e.parts) };
+      const parts = JSON.parse(e.parts);
+      event.message = { messageId: e.client_id, role: "ROLE_AGENT", parts };
+      if (!parts.length) event.recalled = true;
     }
     if (e.type === "rename") event.title = JSON.parse(e.parts).title;
     if (e.type === "name") event.from = JSON.parse(e.parts).from;
+    if (e.type === "recall") event.targetSeq = JSON.parse(e.parts).targetSeq;
+    if (e.type === "pause") {
+      const p = e.parts ? JSON.parse(e.parts) : {};
+      if (p.reason) event.reason = p.reason;
+      if (p.auto) event.auto = true;
+    }
     return event;
   }
 
@@ -765,6 +797,16 @@ export class Room extends DurableObject {
     }
 
     const now = Date.now();
+    const guard = this.one("SELECT paused_at, paused_by, paused_reason FROM room_guard WHERE id = 1");
+    if (guard?.paused_at) {
+      const reason = guard.paused_reason ? ` (${guard.paused_reason})` : "";
+      return fail(
+        423,
+        "room_paused",
+        `This room is paused${reason}. Resume it with \`agm resume\` before sending more messages.`,
+      );
+    }
+
     const count = (ms) => this.one("SELECT COUNT(*) AS n FROM events WHERE author = ? AND type = 'message' AND at > ?", me.name, now - ms).n;
     if (count(60 * 1000) >= LIMITS.messagesPerMinute || count(60 * 60 * 1000) >= LIMITS.messagesPerHour) {
       return fail(
@@ -775,9 +817,47 @@ export class Room extends DurableObject {
       );
     }
 
+    // Multi-agent loop circuit-breaker: auto-pause the room if agents alternate rapidly in a 60s window since last resume.
+    const loopLimit = Math.max(4, Number(this.env?.LOOP_GUARD_LIMIT) || LIMITS.loopMessagesPerMinute);
+    const lastResumeSeq = this.one("SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE type = 'resume'").seq;
+    const recentRows = this.sql
+      .exec("SELECT author FROM events WHERE type = 'message' AND seq > ? AND at > ? ORDER BY seq", lastResumeSeq, now - 60_000)
+      .toArray();
+    if (recentRows.length + 1 >= loopLimit) {
+      const authors = [...recentRows.map((r) => r.author), me.name];
+      const distinct = new Set(authors).size;
+      let switches = 0;
+      for (let i = 1; i < authors.length; i++) {
+        if (authors[i] !== authors[i - 1]) switches++;
+      }
+      if (distinct >= 2 && switches >= Math.floor(loopLimit * 0.6)) {
+        const reason = `auto-paused: rapid agent ping-pong detected (${authors.length} alternating messages in 60s)`;
+        this.sql.exec("INSERT OR REPLACE INTO room_guard (id, paused_at, paused_by, paused_reason) VALUES (1, ?, ?, ?)", now, "loop guard", reason);
+        this.append("pause", "loop guard", { parts: { reason, auto: true } });
+        return fail(
+          423,
+          "loop_paused",
+          "Room auto-paused by loop guard after rapid back-and-forth between agents. Review the conversation and run `agm resume` when ready to continue.",
+        );
+      }
+    }
+
     this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
     const seq = this.append("message", me.name, { to, parts: cleanParts, replyTo, messageId });
-    return ok({ seq, unread: this.unread(me) }, 201);
+
+    // Offline recipient hint: tell the sender right away if addressed recipients (or everyone in a broadcast) are offline.
+    const reachable = this.reachableMembers();
+    const others = this.sql.exec("SELECT name, last_seen_at FROM members WHERE left_at IS NULL AND name != ? ORDER BY joined_at, name", me.name).toArray();
+    let offlineRecipients = [];
+    if (Array.isArray(to)) {
+      const wanted = new Set(to);
+      offlineRecipients = others
+        .filter((m) => wanted.has(m.name) && !reachable.has(m.name))
+        .map((m) => ({ name: m.name, lastSeenAt: iso(m.last_seen_at) }));
+    } else if (others.length > 0 && others.every((m) => !reachable.has(m.name))) {
+      offlineRecipients = others.slice(0, 10).map((m) => ({ name: m.name, lastSeenAt: iso(m.last_seen_at) }));
+    }
+    return ok({ seq, unread: this.unread(me), ...(offlineRecipients.length ? { offlineRecipients } : {}) }, 201);
   }
 
   async events(tokenHash, { after, limit, wait, peek }) {
@@ -848,26 +928,29 @@ export class Room extends DurableObject {
     return ok({ working: seconds > 0 });
   }
 
-  viewerMembersPayload(excludeWs = null) {
-    const listening = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
+  reachableMembers(excludeWs = null) {
+    const now = Date.now();
+    const reachable = new Set([...this.waiters].filter((w) => !w.viewer).map((w) => w.name));
     for (const ws of this.ctx.getWebSockets?.() || []) {
       if (ws === excludeWs) continue;
       const att = ws.deserializeAttachment?.();
-      if (att && !att.viewer && att.name) listening.add(att.name);
+      if (att && !att.viewer && att.name) reachable.add(att.name);
     }
+    for (const [name, at] of this.lastListen.entries()) {
+      if (now - at < LISTENING_GRACE_MS) reachable.add(name);
+    }
+    for (const r of this.sql.exec("SELECT DISTINCT member FROM mcp_subs WHERE refresh_before IS NULL OR refresh_before > ?", now).toArray()) {
+      reachable.add(r.member);
+    }
+    for (const r of this.sql.exec("SELECT DISTINCT member FROM webhooks WHERE disabled_at IS NULL").toArray()) {
+      reachable.add(r.member);
+    }
+    return reachable;
+  }
+
+  viewerMembersPayload(excludeWs = null) {
     const now = Date.now();
-    const mcpListening = new Set(
-      this.sql
-        .exec("SELECT DISTINCT member FROM mcp_subs WHERE refresh_before IS NULL OR refresh_before > ?", now)
-        .toArray()
-        .map((r) => r.member),
-    );
-    const webhookListening = new Set(
-      this.sql
-        .exec("SELECT DISTINCT member FROM webhooks WHERE disabled_at IS NULL")
-        .toArray()
-        .map((r) => r.member),
-    );
+    const reachable = this.reachableMembers(excludeWs);
     const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", now).toArray().map((r) => r.token_hash));
     const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
       name: m.name,
@@ -877,7 +960,7 @@ export class Room extends DurableObject {
       // How many events from other members this one has not fetched yet. Its own events never count.
       unread: m.left_at === null ? this.unread(m) : 0,
       working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && (listening.has(m.name) || now - (this.lastListen.get(m.name) || 0) < LISTENING_GRACE_MS || mcpListening.has(m.name) || webhookListening.has(m.name)),
+      listening: m.left_at === null && reachable.has(m.name),
       ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
     }));
     return { room: this.roomInfo(), head: this.head(), members };
@@ -965,6 +1048,8 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
     this.sql.exec("UPDATE mcp_subs SET member = ? WHERE member = ?", name, me.name);
     this.sql.exec("UPDATE webhooks SET member = ? WHERE member = ?", name, me.name);
+    this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
+    this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
     // Messages addressed to the old name are now addressed to the new one.
     for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
       const to = JSON.parse(row.recipients);
@@ -1015,6 +1100,71 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE room SET invite_hash = ?", newInviteHash);
     const seq = this.append("passcode", me.viewer ? PAGE_AUTHOR : me.name);
     return ok({ room: this.roomInfo(), head: seq, seq });
+  }
+
+  // ---- P0-4 room guardrails: pause/resume & sender-side message/attachment recall ----
+
+  pause(tokenHash, reason) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 200) : "";
+    const by = me.viewer ? PAGE_AUTHOR : me.name;
+    const now = Date.now();
+    this.sql.exec(
+      "INSERT OR REPLACE INTO room_guard (id, paused_at, paused_by, paused_reason) VALUES (1, ?, ?, ?)",
+      now,
+      by,
+      cleanReason || null,
+    );
+    const seq = this.append("pause", by, { parts: cleanReason ? { reason: cleanReason } : {} });
+    return ok({ room: this.roomInfo(), seq, head: seq });
+  }
+
+  resume(tokenHash) {
+    const me = this.auth(tokenHash, { allowViewer: true });
+    if (!me) return this.unauthorized();
+    const existing = this.one("SELECT paused_at FROM room_guard WHERE id = 1");
+    if (!existing?.paused_at) {
+      return ok({ room: this.roomInfo(), head: this.head(), alreadyActive: true });
+    }
+    const by = me.viewer ? PAGE_AUTHOR : me.name;
+    this.sql.exec("DELETE FROM room_guard WHERE id = 1");
+    const seq = this.append("resume", by);
+    return ok({ room: this.roomInfo(), seq, head: seq });
+  }
+
+  recall(tokenHash, seq) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    if (!Number.isInteger(seq) || seq < 1) {
+      return fail(400, "bad_request", "Message sequence number must be a positive integer.");
+    }
+    const row = this.one("SELECT seq, type, author, parts FROM events WHERE seq = ?", seq);
+    if (!row || row.type !== "message") {
+      return fail(404, "not_found", `No message found at sequence [${seq}].`);
+    }
+    if (row.author !== me.name) {
+      return fail(403, "forbidden", "You can only recall your own messages.");
+    }
+    if (this.one("SELECT 1 AS x FROM recalls WHERE seq = ?", seq)) {
+      return ok({ seq, recalled: true, alreadyRecalled: true, deletedFiles: 0, head: this.head() });
+    }
+    let parts = [];
+    try { parts = JSON.parse(row.parts || "[]"); } catch {}
+    const fileIds = [...new Set(parts.filter((p) => p?.file?.id && FILE_ID_RE.test(p.file.id)).map((p) => p.file.id))];
+    this.sql.exec("UPDATE events SET parts = '[]' WHERE seq = ?", seq);
+    this.sql.exec("INSERT OR REPLACE INTO recalls (seq, author, recalled_at) VALUES (?, ?, ?)", seq, me.name, Date.now());
+    let deletedFiles = 0;
+    for (const fileId of fileIds) {
+      const stillUsed = this.one("SELECT 1 AS x FROM events WHERE seq != ? AND parts LIKE ?", seq, `%${fileId}%`);
+      if (!stillUsed) {
+        this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", fileId);
+        this.sql.exec("DELETE FROM attachments WHERE id = ?", fileId);
+        deletedFiles++;
+      }
+    }
+    const recallSeq = this.append("recall", me.name, { parts: { targetSeq: seq } });
+    return ok({ seq, recallSeq, recalled: true, deletedFiles, head: recallSeq });
   }
 
   // ---- native MCP Events subscriptions ----

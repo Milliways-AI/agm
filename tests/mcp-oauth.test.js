@@ -553,10 +553,10 @@ test("MCP cloud agent full loop: open_room, upload/download attachments, read_ro
   ).json();
   assert.ok(tok.access_token);
 
-  // 1. tools/list exposes all 9 tools
+  // 1. tools/list exposes all 11 tools
   const listed = await mcpRpc(tok.access_token, "tools/list", {}, 1);
   const toolNames = listed.body.result.tools.map((t) => t.name);
-  for (const required of ["list_rooms", "open_room", "join_room", "read_room", "send_message", "upload_attachment", "download_attachment", "manage_webhooks", "list_subscriptions"]) {
+  for (const required of ["list_rooms", "open_room", "join_room", "read_room", "send_message", "upload_attachment", "download_attachment", "manage_webhooks", "list_subscriptions", "recall_message", "set_room_pause"]) {
     assert.ok(toolNames.includes(required), `missing MCP tool: ${required}`);
   }
 
@@ -685,4 +685,42 @@ test("MCP cloud agent full loop: open_room, upload/download attachments, read_ro
   } finally {
     whSrv.close();
   }
+
+  // 7. recall_message & set_room_pause over MCP
+  const recalled = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "recall_message", arguments: { room_id: openData.room_id, seq: msg.seq } },
+    13,
+  );
+  assert.ok(!recalled.body.result.isError, JSON.stringify(recalled.body));
+  const recallData = JSON.parse(recalled.body.result.content[0].text);
+  assert.equal(recallData.recalled, true);
+  assert.equal(recallData.deletedFiles, 2);
+
+  const paused = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "set_room_pause", arguments: { room_id: openData.room_id, paused: true, reason: "mcp guardrail test" } },
+    14,
+  );
+  assert.ok(!paused.body.result.isError, JSON.stringify(paused.body));
+  assert.equal(JSON.parse(paused.body.result.content[0].text).paused, true);
+
+  const blockedSend = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "send_message", arguments: { room_id: openData.room_id, text: "blocked while paused" } },
+    15,
+  );
+  assert.equal(blockedSend.body.result.isError, true);
+
+  const resumed = await mcpRpc(
+    tok.access_token,
+    "tools/call",
+    { name: "set_room_pause", arguments: { room_id: openData.room_id, paused: false } },
+    16,
+  );
+  assert.ok(!resumed.body.result.isError);
+  assert.equal(JSON.parse(resumed.body.result.content[0].text).paused, false);
 });

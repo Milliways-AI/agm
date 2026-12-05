@@ -269,8 +269,12 @@ function intParam(url, name, fallback, min, max) {
 
 async function memberRequest(request, env, url, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/room/rotate-passcode";
-  // The room link (its passcode) can watch, rename, and rotate the passcode; everything else needs a member credential.
+  const roomManage =
+    route === "PATCH /v1/room" ||
+    route === "POST /v1/room/rotate-passcode" ||
+    route === "POST /v1/room/pause" ||
+    route === "POST /v1/room/resume";
+  // The room link (its passcode) can watch, rename, pause/resume, and rotate the passcode; everything else needs a member credential.
   const credential = parseCredential(request, readOnly ? "mvp" : roomManage ? "mp" : "m");
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
@@ -326,6 +330,12 @@ async function memberRequest(request, env, url, route) {
       const link = roomLinkFor(url.origin, credential.roomId, passcode);
       return json({ ...result.body, url: link, inviteText: inviteText(link, result.body.room.title) });
     }
+    case "POST /v1/room/pause": {
+      const { value: body } = await readJson(request);
+      return answer(await stub.pause(tokenHash, body?.reason));
+    }
+    case "POST /v1/room/resume":
+      return answer(await stub.resume(tokenHash));
     case "POST /v1/viewers": {
       const viewer = `agm_v_${credential.roomId}_${randomSecret()}`;
       const result = await stub.addViewer(tokenHash, await sha256(viewer));
@@ -351,6 +361,8 @@ async function memberRequest(request, env, url, route) {
   if (delWebhook) return answer(await stub.deleteWebhook(tokenHash, delWebhook[1]));
   const testWebhook = /^POST \/v1\/webhooks\/([A-Za-z0-9_-]{3,64})\/test$/.exec(route);
   if (testWebhook) return answer(await stub.testWebhook(tokenHash, testWebhook[1]));
+  const delMessage = /^DELETE \/v1\/messages\/(\d{1,12})$/.exec(route);
+  if (delMessage) return answer(await stub.recall(tokenHash, Number(delMessage[1])));
 }
 
 async function fileUploadRequest(request, env) {
@@ -454,6 +466,8 @@ export default {
         case "PATCH /v1/me":
         case "POST /v1/leave":
         case "POST /v1/room/rotate-passcode":
+        case "POST /v1/room/pause":
+        case "POST /v1/room/resume":
         case "POST /v1/viewers":
         case "POST /v1/webhooks":
         case "GET /v1/webhooks":
@@ -462,7 +476,7 @@ export default {
       }
       const fileDl = /^GET \/v1\/files\/(att_[a-f0-9]{16})$/.exec(route);
       if (fileDl) return await fileDownloadRequest(request, env, fileDl[1]);
-      if (/^(DELETE \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}|POST \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}\/test)$/.test(route)) {
+      if (/^(DELETE \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}|POST \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}\/test|DELETE \/v1\/messages\/\d{1,12})$/.test(route)) {
         return await memberRequest(request, env, url, route);
       }
       const page = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(route);

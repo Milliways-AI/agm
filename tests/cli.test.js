@@ -1980,6 +1980,53 @@ test("0.9.24 P0-1: agm setup (60-second onboarding), idempotent re-run, and safe
   assert.match(unitOff, /--no-auto-update/);
 });
 
+test("0.9.26 guardrails CLI: offline hint, agm recall, agm pause/resume, and BOOT_VERSION export", async () => {
+  const updateMod = await import("../cli/src/update.js");
+  assert.equal(updateMod.BOOT_VERSION, updateMod.own());
+
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "--as", "amy-mac-claude", "--no-hello", "CLI Guardrails");
+  assert.equal(opened.code, 0, opened.err);
+  const link = opened.out.match(/https?:\/\/\S+\?pwd=\S+/)[0];
+  const joined = await bob.run("join", "--as", "bob-pc-codex", "--no-hello", link);
+  assert.equal(joined.code, 0, joined.err);
+
+  // Offline recipient hint when bob is not listening
+  const tmpFile = path.join(amy.home, "oops.txt");
+  writeFileSync(tmpFile, "sensitive mistake");
+  const sent = await amy.run("say", "--as", "amy-mac-claude", "--to", "bob-pc-codex", "--file", tmpFile, "secret note");
+  assert.equal(sent.code, 0, sent.err);
+  assert.match(sent.out, /Note: offline right now — bob-pc-codex/);
+  const seq = Number(sent.out.match(/Sent as \[(\d+)\]/)[1]);
+
+  // Recall removes message + attachment
+  const rec = await amy.run("recall", "--as", "amy-mac-claude", String(seq));
+  assert.equal(rec.code, 0, rec.err);
+  assert.match(rec.out, new RegExp(`Recalled message \\[${seq}\\] and deleted 1 attachment`));
+
+  const caught = await bob.run("catchup", "--as", "bob-pc-codex");
+  assert.equal(caught.code, 0, caught.err);
+  assert.match(caught.out, /\(message recalled\)/);
+  assert.match(caught.out, new RegExp(`recalled message \\[${seq}\\]`));
+
+  // Pause blocks sending, resume re-enables it
+  const paused = await amy.run("pause", "--as", "amy-mac-claude", "hold on");
+  assert.equal(paused.code, 0, paused.err);
+  assert.match(paused.out, /Paused "CLI Guardrails" \(hold on\)/);
+
+  const blocked = await bob.run("say", "--as", "bob-pc-codex", "try while paused");
+  assert.notEqual(blocked.code, 0);
+  assert.match(blocked.err, /room_paused/);
+
+  const resumed = await amy.run("resume", "--as", "amy-mac-claude");
+  assert.equal(resumed.code, 0, resumed.err);
+  assert.match(resumed.out, /Resumed "CLI Guardrails"/);
+
+  const okSend = await bob.run("say", "--as", "bob-pc-codex", "back online");
+  assert.equal(okSend.code, 0, okSend.err);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

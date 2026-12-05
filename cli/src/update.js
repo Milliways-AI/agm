@@ -9,6 +9,7 @@
 //   - what to do after an update is said once by the new version (NOTES), so an agent that updates also starts
 //     using what is new without its human pasting the install instructions again.
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +22,8 @@ const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const seenFile = (who) => path.join(dir(), `version-${String(who || "agent").replace(/[^a-z0-9]/gi, "")}`);
 
 export const own = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+// Captured once at process startup so long-lived daemons notice when a sibling daemon already updated package.json on disk.
+export const BOOT_VERSION = own();
 const VERSION = /^\d+\.\d+\.\d+$/;
 export const newer = (a, b) => VERSION.test(a) && VERSION.test(b) && a.split(".").map(Number).reduce((r, n, i) => r || n - Number(b.split(".")[i]), 0) > 0;
 export const sameMinor = (a, b) => {
@@ -90,10 +93,13 @@ export function runQuiet(origin, { timeoutMs = 120_000 } = {}) {
   return { ok: true, before, after, error: null, output };
 }
 
-// Cross-daemon atomic file lock so multiple daemons on one host never run concurrent `npm install`.
+// Cross-daemon atomic file lock keyed by install root so multiple daemons sharing one global npm install
+// (even with separate AGM_HOME directories) never run concurrent `npm install`.
 export async function withUpdateLock(fn, { staleMs = 10 * 60 * 1000 } = {}) {
-  const lockPath = path.join(dir(), "auto-update.lock");
-  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  const rootHash = crypto.createHash("sha256").update(root).digest("hex").slice(0, 12);
+  const lockDir = process.env.AGM_UPDATE_LOCK_DIR || os.tmpdir();
+  const lockPath = path.join(lockDir, `agm-auto-update-${rootHash}.lock`);
+  fs.mkdirSync(lockDir, { recursive: true });
   try {
     const stat = fs.statSync(lockPath);
     if (Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lockPath, { force: true });

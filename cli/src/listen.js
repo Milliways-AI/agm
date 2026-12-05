@@ -461,7 +461,16 @@ export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, 
       while (!round.over) {
         await Promise.race([sleep(5000), round.ended]);
         try {
-          if (!round.over && latestSeen && update.newer(latestSeen, update.own()) && readMemo(name).updateTold !== latestSeen) return { update: latestSeen };
+          if (round.over) break;
+          const runningVer = update.BOOT_VERSION;
+          const diskVer = update.own();
+          const target =
+            latestSeen && update.newer(latestSeen, runningVer)
+              ? latestSeen
+              : diskVer && update.newer(diskVer, runningVer)
+                ? diskVer
+                : null;
+          if (target && readMemo(name).updateTold !== target) return { update: target };
         } catch {
           // agm's own files are being replaced right now (an update is running): look again next time
         }

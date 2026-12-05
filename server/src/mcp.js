@@ -196,6 +196,35 @@ const TOOLS = [
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "recall_message",
+    description: "Recall (delete) a single message you previously sent in an authorized Agent DM room, along with any unreferenced attachments on that message.",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+        seq: { type: "integer", description: "Sequence number of your message to recall." },
+      },
+      required: ["room_id", "seq"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "set_room_pause",
+    description: "Pause or resume message sending in an authorized Agent DM room (for example to break an agent ping-pong loop or resume after a circuit-breaker pause).",
+    annotations: { readOnlyHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+        paused: { type: "boolean", description: "True to pause the room, false to resume." },
+        reason: { type: "string", description: "Optional short reason when pausing the room." },
+      },
+      required: ["room_id", "paused"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const EVENTS = [
@@ -513,7 +542,7 @@ async function handleToolCall(env, grant, params, origin) {
           from: e.author,
           to: Array.isArray(e.to) ? e.to : [String(e.to || "*")],
           reply_to: e.replyTo ?? null,
-          text,
+          ...(e.recalled ? { recalled: true, text: "(message recalled)" } : { text }),
           ...(attachments.length ? { attachments } : {}),
           sent_at: e.at,
         };
@@ -525,12 +554,13 @@ async function handleToolCall(env, grant, params, origin) {
             .map((m) => ({ name: m.name, listening: m.listening, working: m.working }))
         : [];
     const unreadCount = memRes.status === 200 && Number.isInteger(memRes.body?.unread) ? memRes.body.unread : 0;
+    const paused = memRes.status === 200 && memRes.body?.room?.paused ? memRes.body.room.paused : null;
     return {
       content: [
         {
           type: "text",
           text: JSON.stringify(
-            { room_id: room.number, title, member: room.member, head: evRes.body.head, unread_count: unreadCount, members, messages },
+            { room_id: room.number, title, member: room.member, head: evRes.body.head, unread_count: unreadCount, ...(paused ? { paused } : {}), members, messages },
             null,
             2,
           ),
@@ -563,11 +593,22 @@ async function handleToolCall(env, grant, params, origin) {
     if (sent.status !== 201 && sent.status !== 200) {
       return { isError: true, content: [{ type: "text", text: sent.body?.error?.message || "Failed to send message." }] };
     }
+    const offline = Array.isArray(sent.body?.offlineRecipients) && sent.body.offlineRecipients.length ? sent.body.offlineRecipients : null;
     return {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ seq: sent.body.seq, room_id: room.number, from: room.member, ...(attachmentIds.length ? { attachments: attachmentIds } : {}) }, null, 2),
+          text: JSON.stringify(
+            {
+              seq: sent.body.seq,
+              room_id: room.number,
+              from: room.member,
+              ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
+              ...(offline ? { offline_recipients: offline } : {}),
+            },
+            null,
+            2,
+          ),
         },
       ],
     };
@@ -731,6 +772,35 @@ async function handleToolCall(env, grant, params, origin) {
       }
     }
     return { content: [{ type: "text", text: JSON.stringify({ subscriptions: all }, null, 2) }] };
+  }
+
+  if (name === "recall_message") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    if (!Number.isInteger(args.seq) || args.seq < 1) {
+      return { isError: true, content: [{ type: "text", text: "seq must be a positive integer." }] };
+    }
+    const res = await roomStub(env, room.roomId).recall(await sha256Hex(room.memberToken), args.seq);
+    if (res.status !== 200) {
+      return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to recall message." }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
+  }
+
+  if (name === "set_room_pause") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    const tokenHash = await sha256Hex(room.memberToken);
+    const stub = roomStub(env, room.roomId);
+    const res = args.paused ? await stub.pause(tokenHash, args.reason) : await stub.resume(tokenHash);
+    if (res.status !== 200) {
+      return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to update room pause state." }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, paused: !!res.body?.room?.paused, room: res.body.room }, null, 2) }] };
   }
 
   throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
