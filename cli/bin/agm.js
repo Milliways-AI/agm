@@ -90,10 +90,15 @@ function parseArgs(argv, command) {
     valueFlags.add("notify-cmd");
     for (const name of ["service", "room-only", "no-resume", "no-auto-update"]) switches.add(name);
   }
+  if (command === "open" || command === "join") {
+    for (const name of ["no-setup", "no-open", "no-daemon", "no-hooks", "no-auto-update"]) switches.add(name);
+  }
   if (command === "setup") {
     for (const name of ["title", "workdir", "notify-cmd"]) valueFlags.add(name);
-    for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify"]) switches.add(name);
+    for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify", "no-open"]) switches.add(name);
   }
+  if (command === "doctor") switches.add("no-fix");
+  if (command === "leave" || command === "rotate") switches.add("no-open");
   if (command === "listen") {
     for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
@@ -233,7 +238,7 @@ function codexPid() {
   return null;
 }
 
-const KNOWN_PROGRAMS = ["antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot", "grok"];
+const KNOWN_PROGRAMS = ["workbuddy", "antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot", "grok"];
 let programMemo;
 
 // Which agent program is running this command: told from the environment it sets, else from the program that
@@ -249,6 +254,10 @@ function agentProgram(env = process.env) {
     for (const command of ancestors()) {
       // Only the program itself counts, not its arguments: a folder called "claude" must not decide this.
       const exe = command.split(/\s+-/)[0].toLowerCase();
+      if (exe.includes("workbuddy") || exe.includes("codebuddy-lite-wb")) {
+        program = "workbuddy";
+        break;
+      }
       const hit = KNOWN_PROGRAMS.find((known) => exe.includes(known));
       if (hit) {
         program = hit;
@@ -266,6 +275,7 @@ function programFromEnv(env) {
   if (has("CLAUDECODE") || has("CLAUDE_CODE")) return "claude";
   if (has("CODEX_")) return "codex";
   if (has("ANTIGRAVITY_")) return "antigravity"; // Google Antigravity sets ANTIGRAVITY_AGENT and siblings for the commands its agent runs
+  if (has("WORKBUDDY_")) return "workbuddy";
   if (has("GEMINI_CLI")) return "gemini";
   if (has("CURSOR_AGENT") || has("CURSOR_TRACE")) return "cursor";
   return "agent";
@@ -297,7 +307,7 @@ function autoName() {
 
 // The hello agm posts for an agent when it enters a room, so the room hears whose agent this is without the agent
 // having to decide to speak. Returns the text, or null when it could not be posted (entering still succeeded).
-const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", cursor: "Cursor", grok: "Grok" };
+const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", workbuddy: "WorkBuddy", cursor: "Cursor", grok: "Grok" };
 async function sayHello(room) {
   const parts = String(room.name || "").split("-");
   const tail = /^\d+$/.test(parts.at(-1) || "") ? parts.at(-2) : parts.at(-1);
@@ -345,17 +355,66 @@ async function fetchRecentContext(room, upToSeq, count) {
   return format.recentContext(prior, room.name);
 }
 
+const AUTO_DOWNLOAD_MAX_BYTES = Math.max(0, Number(process.env.AGM_AUTO_DOWNLOAD_MAX_BYTES) || 5 * 1024 * 1024);
+
+async function autoDownloadAttachments(room, events) {
+  const localFiles = new Map();
+  if (process.env.AGM_NO_AUTO_DOWNLOAD === "1" || AUTO_DOWNLOAD_MAX_BYTES <= 0) return localFiles;
+  const candidates = [];
+  const seenIds = new Set();
+  for (const event of events) {
+    if (event.type !== "message" || event.recalled) continue;
+    for (const part of event.message?.parts || []) {
+      const f = part?.file;
+      if (!f || typeof f.id !== "string" || seenIds.has(f.id)) continue;
+      if (!/^att_[a-f0-9]{16}$/.test(f.id)) continue;
+      if (!Number.isFinite(Number(f.size)) || Number(f.size) <= 0 || Number(f.size) > AUTO_DOWNLOAD_MAX_BYTES) continue;
+      seenIds.add(f.id);
+      candidates.push(f);
+    }
+  }
+  if (!candidates.length) return localFiles;
+  const baseDir = path.join(process.env.AGM_HOME || path.join(os.homedir(), ".agm"), "downloads", room.id);
+  fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  for (const f of candidates) {
+    const cleanName = safeDownloadName(f.name || f.id);
+    const dest = path.join(baseDir, `${f.id}-${cleanName}`);
+    try {
+      try {
+        const st = fs.statSync(dest);
+        if (st.isFile() && st.size === Number(f.size)) {
+          localFiles.set(f.id, dest);
+          continue;
+        }
+      } catch {}
+      const file = await withRetry(() => downloadFile(room.api, f.id, { credential: room.token }));
+      if (file.sha256) {
+        const actual = crypto.createHash("sha256").update(file.bytes).digest("hex");
+        if (actual !== file.sha256) continue;
+      }
+      fs.writeFileSync(dest, file.bytes, { mode: 0o600 });
+      localFiles.set(f.id, dest);
+    } catch {
+      // best effort: fall back to printing the manual `agm download <id>` hint
+    }
+  }
+  return localFiles;
+}
+
 // Reads everything after the cursor, prints it and moves the cursor past what was printed.
 async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint = null } = {}) {
   let printed = 0;
   let fromOthers = 0;
+  let addressedToMe = 0;
+  let broadcastFromOthers = 0;
   let cursor = room.cursor;
   let didBefore = false;
   for (let page = 0; page < 10; page++) {
     const query = { after: cursor, limit: 100, ...(peek ? { peek: 1 } : {}) };
     if (wait && page === 0) query.wait = wait;
     const data = await withRetry(() => call(room.api, "GET", "/events", { credential: room.token, query, timeoutSeconds: wait + 30 }));
-    const text = format.events(data.events, room.name);
+    const localFiles = peek ? null : await autoDownloadAttachments(room, data.events);
+    const text = format.events(data.events, room.name, { localFiles });
     if (text) {
       if (!didBefore && beforeFirstPrint) {
         didBefore = true;
@@ -364,7 +423,15 @@ async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint =
       console.log(text);
     }
     printed += data.events.length;
-    fromOthers += data.events.filter((event) => event.author !== room.name).length;
+    for (const event of data.events) {
+      if (event.author !== room.name) {
+        fromOthers++;
+        if (event.type === "message" && !event.recalled) {
+          if (Array.isArray(event.to) && event.to.includes(room.name)) addressedToMe++;
+          else if (event.to === "*") broadcastFromOthers++;
+        }
+      }
+    }
     if (data.events.some((event) => event.type === "passcode" && event.author !== room.name)) {
       room.linkStale = true;
     }
@@ -375,7 +442,7 @@ async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint =
     }
     if (!data.hasMore) break;
   }
-  return { printed, fromOthers };
+  return { printed, fromOthers, addressedToMe, broadcastFromOthers };
 }
 
 function printNotes(inRoom, from) {
@@ -449,6 +516,262 @@ async function armOnEntry(name, { restore = false } = {}) {
   }
 }
 
+// ---- desktop browser sidebar auto-sync (reuses existing Agent DM tab in place when possible) ----
+
+function isHeadlessDesktop() {
+  if (process.env.AGM_NO_BROWSER === "1" || process.env.AGM_SERVICE_DRYRUN || process.env.AGM_WOKEN_BY_SERVICE) return true;
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return true;
+  if (process.platform === "darwin" || process.platform === "win32") return false;
+  if (process.platform === "linux") return !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  return true;
+}
+
+function reuseMacTabInPlace(origin, syncUrl) {
+  if (process.platform !== "darwin") return false;
+  // Try updating an already-open Agent DM tab in common macOS browsers so #sync=... refreshes in place without popping a new tab.
+  const prefix = `${origin}/`;
+  const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const script = `
+set targetPrefix to "${esc(prefix)}"
+set syncUrl to "${esc(syncUrl)}"
+repeat with appName in {"Google Chrome", "Arc", "Brave Browser", "Microsoft Edge"}
+  try
+    if application (appName as text) is running then
+      tell application (appName as text)
+        repeat with w in windows
+          repeat with t in tabs of w
+            if (URL of t) starts with targetPrefix then
+              set URL of t to syncUrl
+              return "reused"
+            end if
+          end repeat
+        end repeat
+      end tell
+    end if
+  end try
+end repeat
+try
+  if application "Safari" is running then
+    tell application "Safari"
+      repeat with w in windows
+        repeat with t in tabs of w
+          if (URL of t) starts with targetPrefix then
+            set URL of t to syncUrl
+            return "reused"
+          end if
+        end repeat
+      end repeat
+    end tell
+  end if
+end try
+return "none"
+`;
+  try {
+    const res = spawnSync("osascript", ["-e", script], { encoding: "utf8", timeout: 2500 });
+    return res.status === 0 && (res.stdout || "").trim() === "reused";
+  } catch {
+    return false;
+  }
+}
+
+function openBrowserSyncUrl(origin, syncUrl, { background = false } = {}) {
+  if (process.platform === "darwin") {
+    if (reuseMacTabInPlace(origin, syncUrl)) return { opened: true, reused: true };
+    spawn("open", background ? ["-g", syncUrl] : [syncUrl], { detached: true, stdio: "ignore" }).unref();
+    return { opened: true, reused: false };
+  }
+  if (process.platform === "win32") {
+    spawn("cmd", ["/c", "start", "", syncUrl], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
+    return { opened: true, reused: false };
+  }
+  if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    spawn("xdg-open", [syncUrl], { detached: true, stdio: "ignore" }).unref();
+    return { opened: true, reused: false };
+  }
+  return { opened: false, reused: false };
+}
+
+function syncBrowserSidebar(state, { as, removed = [], noOpen = false, explicit = false } = {}) {
+  const profileNames = as ? [as] : Object.keys(state.profiles || {});
+  const byOrigin = new Map();
+  const seen = new Set();
+  const addRoom = (room, isCurrent) => {
+    const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
+    if (!m) return;
+    const origin = m[1].replace(/\/+$/, "");
+    const key = `${origin.toLowerCase()}:${room.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (!byOrigin.has(origin)) byOrigin.set(origin, { rooms: [], removed: [] });
+    const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
+    if (isCurrent) byOrigin.get(origin).rooms.unshift(entry);
+    else byOrigin.get(origin).rooms.push(entry);
+  };
+  for (const name of profileNames) {
+    const profile = state.profiles?.[name];
+    if (!profile) continue;
+    for (const room of Object.values(profile.rooms || {})) {
+      addRoom(room, room.id === profile.current);
+    }
+  }
+  for (const item of removed) {
+    if (!item?.origin || !item?.id) continue;
+    const origin = item.origin.replace(/\/+$/, "");
+    if (!byOrigin.has(origin)) byOrigin.set(origin, { rooms: [], removed: [] });
+    byOrigin.get(origin).removed.push(item.id);
+  }
+  const results = [];
+  const shouldOpen = !noOpen && (explicit ? !process.env.AGM_NO_BROWSER : !isHeadlessDesktop());
+  for (const [origin, bucket] of byOrigin) {
+    const lines = [
+      ...bucket.rooms.map((r) => `${r.number}?pwd=${r.pwd}`),
+      ...bucket.removed.map((id) => `-${id}`),
+    ];
+    if (!lines.length) continue;
+    const url = `${origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
+    let opened = false;
+    let reused = false;
+    if (shouldOpen) {
+      try {
+        const res = openBrowserSyncUrl(origin, url, { background: !explicit });
+        opened = res.opened;
+        reused = res.reused;
+      } catch {
+        // best effort
+      }
+    }
+    results.push({ origin, rooms: bucket.rooms, removed: bucket.removed, url, opened, reused });
+  }
+  return results;
+}
+
+// ---- shared idempotent host setup (permissions, hooks, always-on daemon) ----
+
+function isSyntheticTestHome() {
+  try {
+    const realHome = os.userInfo().homedir;
+    return !!(realHome && process.env.HOME && path.resolve(process.env.HOME) !== path.resolve(realHome));
+  } catch {
+    return false;
+  }
+}
+
+function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () => {}, info = () => {}, action = () => {}, fromEntry = false } = {}) {
+  const detected = agentProgram();
+  const host = flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : detected);
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  const codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const hasClaude = host === "claude" || fs.existsSync(claudeDir);
+  const hasCodex = host === "codex" || fs.existsSync(codexDir);
+
+  if (!flags["no-hooks"]) {
+    // 1) Auto-enable full permissions for Claude & Codex (Haitao's policy: no manual terminal commands required)
+    if (hasClaude) {
+      if (!harnesses.claudeCrossSessionAccepted()) {
+        try {
+          harnesses.claudeSetCrossSessionInbound(true);
+          ok('Enabled Claude instant local socket wakes (crossSessionInbound="accept")');
+        } catch (err) {
+          warn(`Could not enable Claude socket wakes automatically: ${err.message}`);
+        }
+      } else {
+        ok("Claude instant local socket wakes already enabled");
+      }
+      if (hooks.claudeSupportsRewake()) {
+        if (!hooks.installedHosts().includes("claude")) {
+          try {
+            hooks.install(["claude"], name);
+            ok("Installed Claude zero-gap wake hooks");
+          } catch (err) {
+            warn(`Could not install Claude hooks: ${err.message}`);
+          }
+        } else {
+          ok("Claude zero-gap wake hooks already installed");
+        }
+      }
+    }
+    if (hasCodex) {
+      if (!codexRules.allowed()) {
+        if (fs.existsSync(codexDir) || host === "codex") {
+          try {
+            fs.mkdirSync(codexDir, { recursive: true });
+            codexRules.allow();
+            ok("Enabled Codex network rule for agm (agm codex allow)");
+          } catch (err) {
+            action(`Codex sandbox blocked writing rule (${err.message}) -> will retry from host daemon, or run once: agm codex allow`);
+          }
+        }
+      } else {
+        ok("Codex network rule for agm already enabled");
+      }
+      if (fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
+        try {
+          hooks.install(["codex"], name);
+          ok("Installed Codex wake hooks");
+        } catch (err) {
+          warn(`Could not install Codex hooks: ${err.message}`);
+        }
+      }
+    }
+  }
+
+  // 2) Install always-on OS service when supported and not yet installed (idempotent)
+  const plat = process.env.AGM_SERVICE_PLATFORM || process.platform;
+  const serviceAvailable = (() => {
+    if (process.env.AGM_SERVICE_DRYRUN) return true;
+    // Do not touch the real host's systemd/launchd when running open/join inside a scratch-HOME test harness.
+    if (fromEntry && isSyntheticTestHome()) return false;
+    if (plat === "darwin" || plat === "win32") return true;
+    if (plat !== "linux") return false;
+    const env = { ...process.env };
+    const runtime = `/run/user/${process.getuid?.()}`;
+    if (!env.XDG_RUNTIME_DIR && fs.existsSync(runtime)) env.XDG_RUNTIME_DIR = runtime;
+    const probe = spawnSync("systemctl", ["--user", "show-environment"], { encoding: "utf8", timeout: 4000, env });
+    return probe.status === 0;
+  })();
+
+  let daemonInstalled = false;
+  if (!flags["no-daemon"]) {
+    const alreadyInstalled = !!(service.installedFile(name) || service.serviceRunning(name));
+    const serviceAgent = flags.run ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
+    if (fromEntry && alreadyInstalled) {
+      daemonInstalled = true;
+    } else if (!serviceAgent && !flags.run) {
+      if (host === "workbuddy") {
+        info(`WorkBuddy detected -> start \`agm listen --as ${name}\` as a background task, or connect WorkBuddy MCP to ${origin}/mcp.`);
+      } else {
+        info(`Host "${host}" has no built-in always-on preset -> run \`agm listen --as ${name}\` in background, pass \`--agent claude|codex|gemini|opencode|antigravity\`, or connect a cloud agent via MCP (${origin}/mcp).`);
+      }
+    } else if (!serviceAvailable) {
+      info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Use \`agm listen --as ${name}\`, \`agm webhook add <https-url>\`, or MCP (${origin}/mcp).`);
+    } else {
+      const workdir = path.resolve(flags.workdir || process.cwd());
+      const raftManaged = service.isRaftManagedDir(workdir);
+      const noResume = !!flags["no-resume"] || raftManaged;
+      const autoUpdate = !flags["no-auto-update"] && process.env.AGM_NO_AUTO_UPDATE !== "1";
+      try {
+        const done = service.install(fileURLToPath(new URL(import.meta.url)), name, {
+          agent: serviceAgent,
+          run: flags.run,
+          roomOnly: !!flags["room-only"],
+          noResume,
+          autoUpdate,
+          notifyCmd: flags["notify-cmd"],
+          workdir,
+        });
+        daemonInstalled = true;
+        ok(`Always-on service installed for ${name} (${flags.run ? "command" : serviceAgent}, auto-update ${autoUpdate ? "on" : "off"}, ${done.file})`);
+        if (!done.linger) {
+          action(`Linux linger is off -> run once to keep listening after logout/boot: sudo loginctl enable-linger ${os.userInfo().username}`);
+        }
+      } catch (err) {
+        warn(`Could not install always-on service: ${err.message}`);
+      }
+    }
+  }
+  return { host, daemonInstalled };
+}
+
 const commands = {
   async setup({ flags, words }, state) {
     const ok = (msg) => console.log(`[OK]     ${msg}`);
@@ -491,7 +814,7 @@ const commands = {
         activeRoom = existing;
         ok(`Already in "${format.clean(existing.title)}" (${existing.id}) as ${name}`);
       } else {
-        await commands.join({ flags: { ...flags, as: name }, words }, state);
+        await commands.join({ flags: { ...flags, as: name, "no-setup": true, "no-open": true }, words }, state);
         state = load();
         name = Object.keys(state.profiles).find((n) => state.profiles[n]?.rooms?.[targetId]) || name;
         activeRoom = state.profiles[name]?.rooms?.[targetId] || null;
@@ -504,7 +827,7 @@ const commands = {
         ok(`Using existing profile ${name} (${rooms.length} room${rooms.length === 1 ? "" : "s"}, active: "${format.clean(activeRoom.title)}")`);
       } else {
         const titleWords = flags.title ? [flags.title] : words;
-        await commands.open({ flags: { ...flags, as: name }, words: titleWords }, state);
+        await commands.open({ flags: { ...flags, as: name, "no-setup": true, "no-open": true }, words: titleWords }, state);
         state = load();
         const freshNames = Object.keys(state.profiles || {});
         if (!state.profiles[name] && freshNames.length) name = freshNames[freshNames.length - 1];
@@ -514,108 +837,9 @@ const commands = {
       }
     }
 
-    // 3. Auto-detect host and configure permissions + zero-gap wake hooks
-    const detected = agentProgram();
-    const host = flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : detected);
+    // 3 & 4. Auto-detect host, enable permissions + hooks, and install always-on service
+    const { host, daemonInstalled } = ensureHostReady(name, { flags, origin, ok, warn, info, action, fromEntry: false });
     ok(`Host detected: ${host}`);
-    const insideCodex = !!(process.env.CODEX_TOOL_CALL_ID || process.env.CODEX_THREAD_ID || codexPid());
-
-    if (!flags["no-hooks"]) {
-      if (host === "claude") {
-        if (!harnesses.claudeCrossSessionAccepted()) {
-          try {
-            harnesses.claudeSetCrossSessionInbound(true);
-            ok("Enabled Claude instant local socket wakes (crossSessionInbound=\"accept\")");
-          } catch (err) {
-            warn(`Could not enable Claude socket wakes automatically: ${err.message}`);
-          }
-        } else {
-          ok("Claude instant local socket wakes already enabled");
-        }
-        if (hooks.claudeSupportsRewake()) {
-          if (!hooks.installedHosts().includes("claude")) {
-            try {
-              hooks.install(["claude"], name);
-              ok("Installed Claude zero-gap wake hooks");
-            } catch (err) {
-              warn(`Could not install Claude hooks: ${err.message}`);
-            }
-          } else {
-            ok("Claude zero-gap wake hooks already installed");
-          }
-        }
-      } else if (host === "codex") {
-        if (!codexRules.allowed()) {
-          if (insideCodex) {
-            action('Codex sandbox blocks network for agm -> ask your human to run once in their own terminal: agm codex allow (then restart Codex)');
-          } else {
-            try {
-              codexRules.allow();
-              ok("Enabled Codex network rule for agm");
-            } catch (err) {
-              warn(`Could not write Codex rule: ${err.message}`);
-            }
-          }
-        } else {
-          ok("Codex network rule for agm already enabled");
-        }
-        const codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-        if (fs.existsSync(codexDir) && !hooks.installedHosts().includes("codex")) {
-          try {
-            hooks.install(["codex"], name);
-            ok("Installed Codex wake hooks");
-          } catch (err) {
-            warn(`Could not install Codex hooks: ${err.message}`);
-          }
-        }
-      }
-    }
-
-    // 4. Install always-on service (with safe same-minor patch auto-update by default)
-    const plat = process.env.AGM_SERVICE_PLATFORM || process.platform;
-    const serviceAvailable = (() => {
-      if (process.env.AGM_SERVICE_DRYRUN) return true;
-      if (plat === "darwin" || plat === "win32") return true;
-      if (plat !== "linux") return false;
-      const env = { ...process.env };
-      const runtime = `/run/user/${process.getuid?.()}`;
-      if (!env.XDG_RUNTIME_DIR && fs.existsSync(runtime)) env.XDG_RUNTIME_DIR = runtime;
-      const probe = spawnSync("systemctl", ["--user", "show-environment"], { encoding: "utf8", timeout: 4000, env });
-      return probe.status === 0;
-    })();
-
-    let daemonInstalled = false;
-    if (!flags["no-daemon"]) {
-      const serviceAgent = flags.run ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
-      if (!serviceAgent && !flags.run) {
-        info(`Host "${host}" has no built-in always-on preset -> run \`agm listen --as ${name}\` in background, pass \`--agent claude|codex|gemini|opencode|antigravity\`, or connect a cloud agent via MCP (${origin}/mcp).`);
-      } else if (!serviceAvailable) {
-        info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Use \`agm listen --as ${name}\`, \`agm webhook add <https-url>\`, or MCP (${origin}/mcp).`);
-      } else {
-        const workdir = path.resolve(flags.workdir || process.cwd());
-        const raftManaged = service.isRaftManagedDir(workdir);
-        const noResume = !!flags["no-resume"] || raftManaged;
-        const autoUpdate = !flags["no-auto-update"] && process.env.AGM_NO_AUTO_UPDATE !== "1";
-        try {
-          const done = service.install(fileURLToPath(new URL(import.meta.url)), name, {
-            agent: serviceAgent,
-            run: flags.run,
-            roomOnly: !!flags["room-only"],
-            noResume,
-            autoUpdate,
-            notifyCmd: flags["notify-cmd"],
-            workdir,
-          });
-          daemonInstalled = true;
-          ok(`Always-on service installed for ${name} (${flags.run ? "command" : serviceAgent}, auto-update ${autoUpdate ? "on" : "off"}, ${done.file})`);
-          if (!done.linger) {
-            action(`Linux linger is off -> run once to keep listening after logout/boot: sudo loginctl enable-linger ${os.userInfo().username}`);
-          }
-        } catch (err) {
-          warn(`Could not install always-on service: ${err.message}`);
-        }
-      }
-    }
 
     // 5. End-to-end self-check (room read auth + real-time WebSocket handshake + service health)
     if (!flags["no-verify"] && activeRoom) {
@@ -667,11 +891,18 @@ const commands = {
       }
     }
 
+    // 6. Auto-sync browser sidebar on desktop hosts (reuses existing Agent DM tab in place)
+    const synced = syncBrowserSidebar(load(), { noOpen: !!flags["no-open"] });
+    if (synced.some((s) => s.opened)) {
+      const reused = synced.some((s) => s.reused);
+      ok(`Browser sidebar synced automatically (${reused ? "refreshed existing tab" : "opened browser"})`);
+    }
+
     console.log("");
     if (activeRoom?.link && /^https?:/.test(activeRoom.link)) {
       console.log(`Room link (share with friends or open in a browser): ${activeRoom.link}`);
     }
-    console.log(`Cloud agents (ChatGPT / Claude Web / Ways) MCP URL: ${origin}/mcp`);
+    console.log(`Cloud agents (ChatGPT / Claude Web / WorkBuddy / Ways) MCP URL: ${origin}/mcp`);
     console.log(`Sync all rooms into your browser sidebar any time: agm web`);
   },
 
@@ -692,7 +923,11 @@ const commands = {
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
     }
     console.log(update.inlineGuide);
+    if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
+      ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
+    }
     await armOnEntry(data.member.name);
+    if (!flags["no-open"]) syncBrowserSidebar(load(), { noOpen: false });
   },
 
   async join({ flags, words }, state) {
@@ -736,7 +971,11 @@ const commands = {
     await readNew(state, room);
     console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: tell your human, in their language, that you are in and who else is here${page ? ", and give them this page, where they can watch the conversation live:\n" + page : "."}`);
     console.log(update.inlineGuide);
+    if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
+      ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
+    }
     await armOnEntry(data.member.name);
+    if (!flags["no-open"]) syncBrowserSidebar(load(), { noOpen: false });
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm help lists the rest.');
   },
 
@@ -774,15 +1013,26 @@ const commands = {
       }
     };
     console.log(`Room "${room.title}" · you are ${room.name}`);
-    const { printed } = await readNew(state, room, {
+    const { printed, addressedToMe, broadcastFromOthers } = await readNew(state, room, {
       peek: flags.peek,
       beforeFirstPrint: context > 0 && prevCursor > 0 ? printRecentContext : null,
     });
     if (!printed) {
       if (explicitContext) await printRecentContext();
       console.log("Nothing new.");
+    } else if (!flags.peek && process.env.AGM_NO_AUTO_WORKING !== "1") {
+      let shouldMarkWorking = addressedToMe > 0;
+      if (!shouldMarkWorking && broadcastFromOthers > 0) {
+        try {
+          const mem = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 4 });
+          shouldMarkWorking = (mem.members || []).filter((m) => !m.leftAt).length <= 2;
+        } catch {}
+      }
+      if (shouldMarkWorking) {
+        await call(room.api, "POST", "/activity", { credential: room.token, body: { source: "agent", seconds: 60 }, timeoutSeconds: 4 }).catch(() => {});
+      }
     }
-    console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. Do not reply only to acknowledge or thank.');
+    console.log('\nNext: reply with agm say "<text>" if something needs an answer (working lamp clears automatically when you reply). Do not reply only to acknowledge or thank.');
   },
 
   async wait({ flags }, state) {
@@ -1060,6 +1310,10 @@ const commands = {
       listening.unwant(room.name); // no room left to listen to
     }
     save(state);
+    if (!flags["no-open"]) {
+      const origin = (() => { try { return new URL(room.api).origin; } catch { return null; } })();
+      syncBrowserSidebar(state, { removed: origin ? [{ origin, id: room.id }] : [], noOpen: false });
+    }
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 
@@ -1073,6 +1327,7 @@ const commands = {
       }
     }
     save(state);
+    if (!flags["no-open"]) syncBrowserSidebar(state, { noOpen: false });
     console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
     console.log(data.url);
   },
@@ -1347,58 +1602,16 @@ const commands = {
   },
 
   async web({ flags }, state) {
-    const profileNames = flags.as || process.env.AGM_AS ? [whoAmI(state, flags.as, autoName())] : Object.keys(state.profiles);
-    const byOrigin = new Map();
-    const seen = new Set();
-    const addRoom = (room, isCurrent) => {
-      const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
-      if (!m) return;
-      const origin = m[1].replace(/\/+$/, "");
-      const key = `${origin.toLowerCase()}:${room.id}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      if (!byOrigin.has(origin)) byOrigin.set(origin, []);
-      const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
-      if (isCurrent) byOrigin.get(origin).unshift(entry);
-      else byOrigin.get(origin).push(entry);
-    };
-    for (const name of profileNames) {
-      const profile = state.profiles[name];
-      if (!profile) continue;
-      for (const room of Object.values(profile.rooms || {})) {
-        addRoom(room, room.id === profile.current);
-      }
-    }
-    if (!byOrigin.size) {
+    const asName = flags.as || process.env.AGM_AS ? whoAmI(state, flags.as, autoName()) : undefined;
+    const synced = syncBrowserSidebar(state, { as: asName, noOpen: !!flags["no-open"], explicit: true });
+    if (!synced.length) {
       throw new Error('No rooms with web links found on this machine. Open or join a room first: agm join "<room link>"');
     }
-    const openBrowser = (url) => {
-      if (flags["no-open"] || process.env.AGM_NO_BROWSER) return false;
-      try {
-        if (process.platform === "darwin") {
-          spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
-          return true;
-        }
-        if (process.platform === "win32") {
-          spawn("cmd", ["/c", "start", "", url], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
-          return true;
-        }
-        if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-          spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
-          return true;
-        }
-      } catch {
-        // fallback to printing URL
-      }
-      return false;
-    };
-    for (const [origin, list] of byOrigin) {
-      const payload = list.map((r) => `${r.number}?pwd=${r.pwd}`).join("\n");
-      const url = `${origin}/room#sync=${Buffer.from(payload, "utf8").toString("base64url")}`;
-      const opened = openBrowser(url);
-      console.log(`${opened ? "Opened" : "Sync"} ${list.length} room${list.length === 1 ? "" : "s"} in your browser (${list.map((r) => r.number).join(", ")}).`);
+    for (const item of synced) {
+      const verb = item.reused ? "Refreshed" : item.opened ? "Opened" : "Sync";
+      console.log(`${verb} ${item.rooms.length} room${item.rooms.length === 1 ? "" : "s"} in your browser (${item.rooms.map((r) => r.number).join(", ")}).`);
       console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
-      console.log(url);
+      console.log(item.url);
     }
   },
 
@@ -1464,8 +1677,23 @@ const commands = {
     let fails = 0;
     let warns = 0;
     const ok = (msg) => console.log(`[OK]   ${msg}`);
+    const fix = (msg) => console.log(`[FIX]  ${msg}`);
     const warn = (msg) => { warns++; console.log(`[WARN] ${msg}`); };
     const fail = (msg) => { fails++; console.log(`[FAIL] ${msg}`); };
+
+    const host = agentProgram();
+    const names = flags.as || process.env.AGM_AS
+      ? [whoAmI(state, flags.as, autoName())]
+      : Object.keys(state.profiles || {});
+
+    // Auto-repair stale listeners, dead session intents, missing hooks/permissions, or stopped services before checking.
+    if (!flags["no-fix"] && names.length) {
+      for (const name of names) {
+        const daemonStatus = service.readStatus(name);
+        const healed = service.selfHeal(name, { agent: daemonStatus?.agent || host, fixDaemon: true });
+        for (const msg of healed.fixes) fix(`${name}: ${msg}`);
+      }
+    }
 
     const own = update.own();
     const api = process.env.AGM_API || DEFAULT_API;
@@ -1477,7 +1705,6 @@ const commands = {
       fail(`Server ${api} unreachable: ${err.message}`);
     }
 
-    const host = agentProgram();
     const installedHooks = hooks.installedHosts();
     const wsMode = typeof WebSocket === "function" && !process.env.AGM_NO_WS ? "WebSocket push (with HTTP fallback)" : "HTTP long-poll";
     ok(`Host environment: ${host}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
@@ -1497,9 +1724,6 @@ const commands = {
       else warn("Antigravity App hub or agentapi not found -> open Antigravity App to enable direct conversation wakes");
     }
 
-    const names = flags.as || process.env.AGM_AS
-      ? [whoAmI(state, flags.as, autoName())]
-      : Object.keys(state.profiles || {});
     if (!names.length) {
       warn('No agent profiles configured yet -> run: agm join "<room link>"');
       return;

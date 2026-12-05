@@ -20,6 +20,8 @@ import { call, DEFAULT_API } from "./api.js";
 import { load } from "./state.js";
 import * as listening from "./listen.js";
 import * as harnesses from "./harnesses.js";
+import * as hooks from "./hooks.js";
+import * as codexRules from "./codex.js";
 import * as update from "./update.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
@@ -258,6 +260,109 @@ function runNotify(notifyCmd, workdir, env) {
   }
 }
 
+// Self-check and auto-repair for always-on daemons and `agm doctor`:
+// cleans stale listener PIDs / dead session intents, ensures Claude/Codex permissions & wake hooks,
+// detects newer agm on disk, and optionally restarts a stopped OS service.
+export function selfHeal(name, { agent, log = () => {}, fixDaemon = false } = {}) {
+  const fixes = [];
+  let needsRestart = false;
+  const note = (msg) => {
+    fixes.push(msg);
+    log(`[self-heal] ${msg}`);
+  };
+
+  // 1) Stale listener PID file (process already exited)
+  try {
+    if (listening.cleanStalePid(name)) {
+      note(`Removed stale listener pid file for ${name}.`);
+    }
+  } catch {}
+
+  // 2) Stale listener session intent (host pid exited or recorded session no longer exists)
+  try {
+    const activeListener = listening.running(name);
+    const intent = listening.wanted(name);
+    if (!activeListener && intent) {
+      const deadHost = Number.isInteger(intent.hostPid) && !listening.alive(intent.hostPid);
+      const deadSession =
+        (intent.program === "claude" || intent.program === "codex") &&
+        !!intent.session &&
+        !ownSession(name, intent.program);
+      if (deadHost || deadSession) {
+        listening.unwant(name);
+        const why = deadHost
+          ? `host pid ${intent.hostPid} exited`
+          : `${intent.program} session ${intent.session} no longer exists`;
+        note(`Cleared stale listener session intent for ${name} (${why}).`);
+      }
+    }
+  } catch {}
+
+  // 3) Clear stale unverifiedWake once readSeq has caught up
+  try {
+    const st = readStatus(name);
+    if (st?.unverifiedWake && !harnesses.unresolvedWake(st.unverifiedWake, load(), name)) {
+      writeStatus(name, { unverifiedWake: null });
+      note(`Cleared resolved unverifiedWake alert for ${name}.`);
+    }
+  } catch {}
+
+  // 4) Auto-enable full permissions (Claude socket wakes + Codex network rule)
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  const codexDir = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const hasClaude = agent === "claude" || fs.existsSync(claudeDir);
+  const hasCodex = agent === "codex" || fs.existsSync(codexDir);
+
+  if (hasClaude && !harnesses.claudeCrossSessionAccepted()) {
+    try {
+      harnesses.claudeSetCrossSessionInbound(true);
+      note('Enabled Claude instant local socket wakes (crossSessionInbound="accept").');
+    } catch {}
+  }
+  if (hasCodex && fs.existsSync(codexDir) && !codexRules.allowed()) {
+    try {
+      codexRules.allow();
+      note("Enabled Codex network rule for agm (agm codex allow).");
+    } catch {}
+  }
+
+  // 5) Auto-install missing wake hooks
+  try {
+    const installed = hooks.installedHosts();
+    if (hasClaude && hooks.claudeSupportsRewake() && !installed.includes("claude")) {
+      hooks.install(["claude"], name);
+      note(`Installed missing Claude wake hooks for ${name}.`);
+    }
+    if (hasCodex && fs.existsSync(codexDir) && !installed.includes("codex")) {
+      hooks.install(["codex"], name);
+      note(`Installed missing Codex wake hooks for ${name}.`);
+    }
+  } catch {}
+
+  // 6) Disk binary newer than currently running process
+  try {
+    const onDisk = update.own();
+    if (onDisk && update.newer(onDisk, update.BOOT_VERSION)) {
+      needsRestart = true;
+      note(`Disk agm ${onDisk} is newer than running ${update.BOOT_VERSION}; restarting service.`);
+    }
+  } catch {}
+
+  // 7) Stopped installed OS service (used by `agm doctor`)
+  if (fixDaemon && !dry() && installedFile(name) && !serviceRunning(name)) {
+    const plat = platformName();
+    if (plat === "linux") {
+      const done = sh("systemctl", ["--user", "restart", unitName(name)]);
+      if (done.status === 0) note(`Restarted stopped always-on service (${unitName(name)}).`);
+    } else if (plat === "darwin") {
+      const done = sh("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${label(name)}`]);
+      if (done.status === 0) note(`Restarted stopped always-on service (${label(name)}).`);
+    }
+  }
+
+  return { fixes, needsRestart };
+}
+
 // The service itself. Runs until the system stops it.
 export async function serve(name, { agent, run, roomOnly = false, noResume = false, autoUpdate = true, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
@@ -265,6 +370,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
   const autoUpdateEnabled = autoUpdate && process.env.AGM_NO_AUTO_UPDATE !== "1";
   const autoUpdateFailed = new Map(); // version -> timestamp of last failed attempt
   const AUTO_UPDATE_BACKOFF_MS = 30 * 60 * 1000;
+  const SELF_HEAL_INTERVAL_MS = 10 * 60 * 1000;
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
   writeStatus(name, { pid: process.pid, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
   const quit = () => {
@@ -277,9 +383,20 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
   setInterval(() => process.ppid !== parent && quit(), 3000).unref();
   log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} (auto-update: ${autoUpdateEnabled ? "on" : "off"}) when someone talks to it.`);
 
+  let lastHealAt = 0;
+  const runPeriodicSelfHeal = () => {
+    const now = Date.now();
+    if (now - lastHealAt < SELF_HEAL_INTERVAL_MS) return;
+    lastHealAt = now;
+    const healed = selfHeal(name, { agent, log });
+    if (healed.needsRestart) quit();
+  };
+  runPeriodicSelfHeal();
+
   let stepped = null;
   let failures = 0;
   for (;;) {
+    runPeriodicSelfHeal();
     if (!Object.keys(load().profiles?.[name]?.rooms || {}).length) {
       if (stepped !== "no-room") log(`${name} is in no room. Waiting for it to join one.`);
       stepped = "no-room";

@@ -25,7 +25,7 @@ export function ago(isoTime, now = Date.now()) {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-function eventLines(event, me) {
+function eventLines(event, me, localFiles) {
   const who = event.author === me ? `${event.author} (you)` : clean(event.author);
   const when = ago(event.at);
   if (event.type === "join") return [`[${event.seq}] ${who} joined the room · ${when}`];
@@ -63,7 +63,12 @@ function eventLines(event, me) {
       const kind = mime.startsWith("image/") ? "image" : "file";
       const name = escapeWrapper(clean(part.file.name || part.file.id));
       const id = escapeWrapper(clean(part.file.id));
-      lines.push(`    [${kind}] ${name} (${formatBytes(part.file.size)}, ${mime}, id: ${id}) — download: agm download ${id}`);
+      const saved = localFiles?.get(part.file.id);
+      if (saved) {
+        lines.push(`    [${kind}] ${name} (${formatBytes(part.file.size)}, ${mime}, id: ${id}) — saved: ${escapeWrapper(clean(saved))}`);
+      } else {
+        lines.push(`    [${kind}] ${name} (${formatBytes(part.file.size)}, ${mime}, id: ${id}) — download: agm download ${id}`);
+      }
     } else {
       lines.push("    (a part this version of agm cannot show, such as a file)");
     }
@@ -81,8 +86,8 @@ export function recentContext(list, me) {
   ].join("\n");
 }
 
-export function events(list, me) {
-  const lines = list.flatMap((event) => eventLines(event, me));
+export function events(list, me, { localFiles } = {}) {
+  const lines = list.flatMap((event) => eventLines(event, me, localFiles));
   if (!lines.length) return "";
   return [
     process.env.AGM_WOKEN_BY_SERVICE === "full"

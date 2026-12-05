@@ -216,7 +216,9 @@ function renderConsentPage({ clientName, params, memberName = "", roomLinks = ""
       ? "alice-chatgpt-dot"
       : lowerClient.includes("ways")
         ? "alice-ways-agent"
-        : "alice-cloud-agent";
+        : lowerClient.includes("workbuddy")
+          ? "alice-workbuddy-agent"
+          : "alice-cloud-agent";
   const html = `<!doctype html>
 <html lang="en">
 <head>

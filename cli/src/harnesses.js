@@ -498,7 +498,8 @@ export async function verifyDelivery(name, targets, options = {}) {
   const signal = options.signal;
 
   const remaining = new Map(list.map((t) => [t.room.id, t]));
-  const checkOnce = async (checkServer) => {
+  const baselineWorking = new Set();
+  const checkOnce = async (checkServer, isBaseline = false) => {
     let anyWorking = false;
     let state;
     try {
@@ -520,7 +521,13 @@ export async function verifyDelivery(name, targets, options = {}) {
           remaining.delete(roomId);
           continue;
         }
-        if (self.working) anyWorking = true;
+        if (isBaseline && self.working) {
+          baselineWorking.add(roomId);
+        } else if (self.working && !baselineWorking.has(roomId)) {
+          anyWorking = true;
+        } else if (!self.working) {
+          baselineWorking.delete(roomId);
+        }
       } catch {
         // Transient network hiccup must not falsely mark a room as confirmed or crash verification.
       }
@@ -538,7 +545,7 @@ export async function verifyDelivery(name, targets, options = {}) {
     while (remaining.size > 0 && !signal?.aborted) {
       const now = Date.now();
       const isFinal = now >= deadline;
-      const anyWorking = await checkOnce(isFinal || tick % 2 === 0);
+      const anyWorking = await checkOnce(isFinal || tick % 2 === 0, tick === 0);
       tick++;
       if (remaining.size === 0) break;
       if (anyWorking && Date.now() < hardCap) {

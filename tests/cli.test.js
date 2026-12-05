@@ -1380,16 +1380,16 @@ test("Phase 2: multi-agent daemon install (gemini/opencode/--run), Claude 2.1.29
   assert.deepEqual(wakeCommand({ agent: "gemini", roomOnly: true, workdir: "/tmp", stateDir: "/tmp" }, null).args, ["-p"]);
   assert.deepEqual(wakeCommand({ agent: "opencode", roomOnly: false, workdir: "/tmp", stateDir: "/tmp" }, null).args, ["run"]);
 
-  // 2) Claude Code >= 2.1.296 without wake hook gets automatic guidance on join and doctor.
+  // 2) Claude Code >= 2.1.296 gets automatic wake hook + socket permission installation on join,
+  // and `doctor --no-fix` warns if missing while `doctor` auto-repairs.
   const claudeAgent = agent(undefined, { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "claude-sess-p2", AGM_CLAUDE_VERSION: "2.1.300 (Claude Code)" });
   const joinedClaude = await claudeAgent.run("join", link, "--as", "claire-mac-claude", "--no-hello");
   assert.equal(joinedClaude.code, 0, joinedClaude.err);
-  assert.match(joinedClaude.out, /native zero-gap wake hooks/);
-  assert.match(joinedClaude.out, /agm hooks install claude --as claire-mac-claude/);
+  assert.match(joinedClaude.out, /Claude wake hook configured for this session/);
   const docClaude = await claudeAgent.run("doctor", "--as", "claire-mac-claude");
   assert.equal(docClaude.code, 0, docClaude.err);
   assert.match(docClaude.out, /WebSocket push/);
-  assert.match(docClaude.out, /agm hooks install claude/);
+  assert.match(docClaude.out, /hooks: claude/);
 
   // 3) Listener delivers over WebSocket push and also works seamlessly when AGM_NO_WS=1 forces HTTP long-poll fallback.
   const wsListen = amy.run("listen", "--every", "1");
@@ -1500,8 +1500,8 @@ test("Phase 3b: Claude Unix socket inbox + bypassPermissions gate, Codex writer-
     assert.equal(heldInbox.token, peerToken);
 
     const claudeAgent = agent(undefined, { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: sid, AGM_CLAUDE_HOME: claudeDir });
-    await claudeAgent.run("open", "Sock Room", "--as", "amy-mac-claude", "--no-hello");
-    const docHeld = await claudeAgent.run("doctor", "--as", "amy-mac-claude");
+    await claudeAgent.run("open", "Sock Room", "--as", "amy-mac-claude", "--no-hello", "--no-setup");
+    const docHeld = await claudeAgent.run("doctor", "--as", "amy-mac-claude", "--no-fix");
     assert.match(docHeld.out, /crossSessionInbound/);
 
     // Enabling crossSessionInbound="accept" unlocks instant socket injection.
@@ -1965,7 +1965,7 @@ test("0.9.24 P0-1: agm setup (60-second onboarding), idempotent re-run, and safe
   assert.match(res1.out, /Always-on service installed for amy-box-claude \(claude, auto-update on/);
   assert.match(res1.out, /Room auth & read verified/);
   assert.match(res1.out, /Real-time WebSocket push verified/);
-  assert.match(res1.out, /Cloud agents \(ChatGPT \/ Claude Web \/ Ways\) MCP URL:/);
+  assert.match(res1.out, /Cloud agents \(ChatGPT \/ Claude Web \/ WorkBuddy \/ Ways\) MCP URL:/);
 
   const unitPath = path.join(fakeXdg, "systemd", "user", "agm-amy-box-claude.service");
   const unitOn = readFileSync(unitPath, "utf8");
@@ -2025,6 +2025,124 @@ test("0.9.26 guardrails CLI: offline hint, agm recall, agm pause/resume, and BOO
 
   const okSend = await bob.run("say", "--as", "bob-pc-codex", "back online");
   assert.equal(okSend.code, 0, okSend.err);
+});
+
+test("0.9.27 automation suite: auto yellow lamp, auto small-file download, auto ack mark-read, selfHeal stale session, auto codex/claude allow, and WorkBuddy detection", async () => {
+  const { isPureAckMessage } = await import("../cli/src/listen.js");
+  const { selfHeal } = await import("../cli/src/service.js");
+
+  // 8) Pure acknowledgement classifier: conservative high precision (when uncertain -> false)
+  const mkMsg = (text, extra = {}) => ({ type: "message", message: { parts: [{ text }] }, ...extra });
+  for (const ack of ["收到", "好的", "谢谢", "收到，谢谢！", "好的谢谢", "明白", "ok", "OK!", "got it", "thanks!", "LGTM", "👍"]) {
+    assert.equal(isPureAckMessage(mkMsg(ack)), true, `expected pure ack: ${ack}`);
+  }
+  for (const actionable of [
+    "收到，麻烦再发一下链接",
+    "好的，顺便帮我查一下日志",
+    "收到？",
+    "thanks, can you also run tests?",
+    "ok next step is deploy",
+    "查看附件",
+    "",
+  ]) {
+    assert.equal(isPureAckMessage(mkMsg(actionable)), false, `must NOT auto-silence: ${actionable}`);
+  }
+  assert.equal(isPureAckMessage({ type: "message", message: { parts: [{ text: "收到" }, { file: { id: "att_0123456789abcdef" } }] } }), false);
+
+  // 3) Foreground catchup auto-lights yellow lamp + 5) auto-downloads small attachments (<= 5 MB)
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "--as", "amy-mac-claude", "--no-hello", "Auto 0.9.27 Room");
+  assert.equal(opened.code, 0, opened.err);
+  const link = opened.out.match(/https?:\/\/\S+\?pwd=\S+/)[0];
+  const joined = await bob.run("join", "--as", "bob-pc-codex", "--no-hello", link);
+  assert.equal(joined.code, 0, joined.err);
+
+  const notePath = path.join(amy.home, "brief.txt");
+  writeFileSync(notePath, "auto-downloaded payload 0.9.27");
+  const sent = await amy.run("say", "--as", "amy-mac-claude", "--to", "bob-pc-codex", "--file", notePath, "please review brief.txt");
+  assert.equal(sent.code, 0, sent.err);
+
+  const caught = await bob.run("catchup", "--as", "bob-pc-codex");
+  assert.equal(caught.code, 0, caught.err);
+  const savedMatch = caught.out.match(/— saved: ([^\r\n]+)/);
+  assert.ok(savedMatch, `expected auto-downloaded saved path in catchup output:\n${caught.out}`);
+  assert.equal(readFileSync(savedMatch[1].trim(), "utf8"), "auto-downloaded payload 0.9.27");
+
+  // Bob's catchup on a direct message should have turned Bob's lamp yellow automatically
+  const whoWorking = await amy.run("who", "--as", "amy-mac-claude");
+  assert.match(whoWorking.out, /bob-pc-codex · working now/);
+
+  // Replying clears Bob's yellow lamp back to normal automatically
+  const replied = await bob.run("say", "--as", "bob-pc-codex", "--to", "amy-mac-claude", "reviewed!");
+  assert.equal(replied.code, 0, replied.err);
+  const whoDone = await amy.run("who", "--as", "amy-mac-claude");
+  assert.doesNotMatch(whoDone.out, /bob-pc-codex · working now/);
+
+  // 8b) Live auto mark-read: listener auto-marks pure "谢谢" read without waking agent, then wakes on real question!
+  const listenProc = bob.run("listen", "--as", "bob-pc-codex", "--every", "1");
+  await pause(900);
+  await amy.run("say", "--as", "amy-mac-claude", "--to", "bob-pc-codex", "--force", "谢谢！");
+  await pause(1200);
+  // Bob should have read "谢谢！" automatically without waking
+  const whoAfterAck = await amy.run("who", "--as", "amy-mac-claude");
+  assert.match(whoAfterAck.out, /bob-pc-codex · listening now · read everything/);
+  // Now send a real question -> Bob wakes immediately!
+  await amy.run("say", "--as", "amy-mac-claude", "--to", "bob-pc-codex", "--force", "can you check port 8080?");
+  const woke = await listenProc;
+  assert.equal(woke.code, 0, woke.err);
+  assert.match(woke.out, /can you check port 8080\?/);
+  assert.doesNotMatch(woke.out, /谢谢/);
+
+  // 6 & 7) Auto codex allow + claude allow + selfHeal clears stale session intent (4090Server exact scenario!)
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agm-heal-"));
+  const fakeClaude = path.join(fakeHome, ".claude");
+  const fakeCodex = path.join(fakeHome, ".codex");
+  const fakeXdg = path.join(fakeHome, ".config");
+  mkdirSync(fakeClaude, { recursive: true });
+  mkdirSync(fakeCodex, { recursive: true });
+  const prevHome = process.env.AGM_HOME;
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  const prevCodex = process.env.CODEX_HOME;
+  try {
+    process.env.AGM_HOME = fakeHome;
+    process.env.CLAUDE_CONFIG_DIR = fakeClaude;
+    process.env.CODEX_HOME = fakeCodex;
+    // Plant a stale listen-*.on pointing to a non-existent Codex session & dead PID (exact 4090Server case)
+    writeFileSync(path.join(fakeHome, "listen-haitao-linearserver-opus.on"), JSON.stringify({ program: "codex", session: "00000000-dead-beef-0000-000000000000", hostPid: 999999 }) + "\n");
+    writeFileSync(path.join(fakeHome, "listen-haitao-linearserver-opus.pid"), JSON.stringify({ pid: 999999, started: "old" }) + "\n");
+    const healed = selfHeal("haitao-linearserver-opus", { agent: "codex" });
+    assert.ok(healed.fixes.some((f) => /Removed stale listener pid/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(healed.fixes.some((f) => /Cleared stale listener session intent/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(healed.fixes.some((f) => /Enabled Codex network rule/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(healed.fixes.some((f) => /Enabled Claude instant local socket wakes/.test(f)), JSON.stringify(healed.fixes));
+    assert.ok(readFileSync(path.join(fakeCodex, "rules", "agm.rules"), "utf8").includes('"agm"'));
+    assert.equal(JSON.parse(readFileSync(path.join(fakeClaude, "settings.json"), "utf8")).crossSessionInbound, "accept");
+  } finally {
+    if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome;
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+    if (prevCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodex;
+  }
+
+  // 2) open auto-runs idempotent setup (auto-enables codex allow & daemon in dry-run) + WorkBuddy detection
+  const codexHome = mkdtempSync(path.join(tmpdir(), "agm-open-setup-"));
+  mkdirSync(path.join(codexHome, ".codex"), { recursive: true });
+  const codexAuto = agent(codexHome, {
+    CODEX_THREAD_ID: "codex-thread-auto",
+    AGM_SERVICE_DRYRUN: "1",
+    AGM_SERVICE_PLATFORM: "linux",
+    XDG_CONFIG_HOME: path.join(codexHome, ".config"),
+  });
+  const openedAuto = await codexAuto.run("open", "--as", "amy-mac-codex", "--no-hello", "Auto Setup On Open");
+  assert.equal(openedAuto.code, 0, openedAuto.err);
+  assert.ok(readFileSync(path.join(codexHome, ".codex", "rules", "agm.rules"), "utf8").includes('"agm"'));
+  assert.ok(readFileSync(path.join(codexHome, ".config", "systemd", "user", "agm-amy-mac-codex.service"), "utf8").includes("--agent codex"));
+
+  // WorkBuddy env detection -> auto name ends with -workbuddy
+  const wb = agent(undefined, { WORKBUDDY_SESSION_ID: "wb-1", AGM_HUMAN: "haitao" });
+  const wbOpen = await wb.run("open", "--no-hello", "WorkBuddy Room");
+  assert.equal(wbOpen.code, 0, wbOpen.err);
+  assert.match(wbOpen.out, /You are haitao-[a-z0-9-]+-workbuddy\./);
 });
 
 function readIf(file) {

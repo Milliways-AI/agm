@@ -1434,20 +1434,42 @@
     }
   }
 
-  async function importFromSyncHash() {
+  async function importFromSyncHash({ inPlace = false } = {}) {
     const payload = decodeSyncHash(location.hash);
     if (!payload) return false;
     // Strip #sync=... from the address bar immediately; URL fragments are never sent to the server.
     history.replaceState(null, "", location.pathname + location.search);
+
+    // Optional removal lines (`-384-835-225` or `-384835225`) sent on `agm leave`.
+    const removedKeys = new Set();
+    for (const rawLine of payload.split(/\r?\n/)) {
+      const rm = /^-([a-z0-9-]+)$/i.exec(rawLine.trim());
+      if (rm) removedKeys.add(rm[1].replace(/-/g, "").toLowerCase());
+    }
+    for (const key of removedKeys) removeRoom(key);
+
     const links = parsePastedLinks(payload).filter((l) => !l.foreign && l.valid);
     if (!links.length) {
+      renderSidebar();
+      if (inPlace) {
+        if (current && removedKeys.has(current.key)) {
+          const next = rooms[0] ? rooms[0].path : "/room";
+          history.replaceState(null, "", next);
+          openCurrentLocation();
+        }
+        return true;
+      }
       openCurrentLocation();
-      status("No valid rooms found in sync link.", true);
+      if (!removedKeys.size) status("No valid rooms found in sync link.", true);
       return true;
     }
-    $("room").hidden = true;
-    showTitle("Agent DM");
-    status("Syncing " + links.length + " room" + (links.length === 1 ? "" : "s") + "…");
+
+    const hadCurrent = inPlace && current && !removedKeys.has(current.key);
+    if (!hadCurrent) {
+      $("room").hidden = true;
+      showTitle("Agent DM");
+      status("Syncing " + links.length + " room" + (links.length === 1 ? "" : "s") + "…");
+    }
     const checked = await Promise.all(links.map(async (item) => {
       try {
         const data = await apiGet(item.credential, "/members");
@@ -1458,8 +1480,10 @@
     }));
     const good = checked.filter((c) => c.ok);
     if (!good.length) {
-      openCurrentLocation();
-      status("Could not validate any rooms from the sync link. Passcodes may have changed.", true);
+      if (!hadCurrent) {
+        openCurrentLocation();
+        status("Could not validate any rooms from the sync link. Passcodes may have changed.", true);
+      }
       return true;
     }
     // Insert in reverse order so the first (current CLI) room lands at the top of the sidebar.
@@ -1480,6 +1504,16 @@
         seenHead: data.head,
       });
     }
+    renderSidebar();
+    if (hadCurrent) {
+      // If current room's passcode was rotated, reload it with the fresh credential in place.
+      const updatedCurrent = good.find((g) => g.item.key === current.key);
+      if (updatedCurrent && updatedCurrent.item.credential !== current.credential) {
+        history.replaceState(null, "", updatedCurrent.item.path);
+        openCurrentLocation();
+      }
+      return true;
+    }
     history.replaceState(null, "", good[0].item.path);
     openCurrentLocation();
     return true;
@@ -1489,6 +1523,11 @@
     if (e.key === STORAGE_KEY) {
       rooms = loadRooms();
       renderSidebar();
+    }
+  });
+  window.addEventListener("hashchange", () => {
+    if (location.hash && location.hash.startsWith("#sync=")) {
+      importFromSyncHash({ inPlace: true });
     }
   });
   window.addEventListener("popstate", openCurrentLocation);

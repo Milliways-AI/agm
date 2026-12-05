@@ -158,6 +158,14 @@ function release(name) {
   }
 }
 
+export function cleanStalePid(name) {
+  const file = pidFile(name);
+  if (!fs.existsSync(file)) return false;
+  if (running(name)) return false;
+  fs.rmSync(file, { force: true });
+  return true;
+}
+
 export function stop(name) {
   const found = running(name);
   if (found) {
@@ -173,6 +181,109 @@ export function stop(name) {
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const ROOM_RE = /^[a-z0-9]{6,32}$/;
+
+// Strict, high-precision matcher for pure acknowledgement/closing messages that need no reply.
+// Conservative by design: when uncertain, returns false so nothing actionable is ever auto-silenced.
+const PURE_ACK_PARTS = new Set([
+  "收到", "收到了", "已收到", "好的", "好", "好哒", "好滴", "行", "行的",
+  "明白", "明白了", "了解", "了解了", "知道了", "知道", "清楚了",
+  "谢谢", "谢谢啦", "谢谢你", "感谢", "多谢", "辛苦了", "辛苦",
+  "没问题", "可以", "赞", "棒", "不错",
+  "ok", "okay", "k", "kk", "got it", "roger", "ack", "acknowledged", "noted",
+  "understood", "sounds good", "sgtm", "lgtm", "thanks", "thank you", "thx", "ty",
+  "cheers", "np", "no problem", "will do", "cool", "great", "awesome", "nice", "perfect", "done",
+]);
+const PURE_ACK_EMOJI_RE = /^[\u{1F44D}\u{1F44C}\u{1F64F}\u{2705}\u{2764}\u{FE0F}\u{1F389}\u{1F91D}\u{1F44F}\s]+$/u;
+
+export function isPureAckMessage(event) {
+  if (!event || event.type !== "message" || event.recalled) return false;
+  const parts = event.message?.parts;
+  if (!Array.isArray(parts) || parts.length !== 1 || typeof parts[0]?.text !== "string") return false;
+  const raw = parts[0].text.trim();
+  if (!raw || raw.length > 40) return false;
+  if (/[?？\r\n]/.test(raw)) return false;
+  if (PURE_ACK_EMOJI_RE.test(raw)) return true;
+  // Normalize case and trim trailing punctuation/emoji, then allow 1 or 2 known ack phrases separated by space/comma.
+  const stripped = raw
+    .replace(/[\u{1F44D}\u{1F44C}\u{1F64F}\u{2705}\u{2764}\u{FE0F}\u{1F389}\u{1F91D}\u{1F44F}]+$/gu, "")
+    .replace(/[.!。！~～,，、…\s]+$/g, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return false;
+  if (PURE_ACK_PARTS.has(stripped)) return true;
+  const tokens = stripped.split(/[\s,，、!！。]+/).filter(Boolean);
+  if (tokens.length === 2 && tokens.every((t) => PURE_ACK_PARTS.has(t))) return true;
+  // Also match simple adjacent Chinese two-part acks like "好的谢谢" / "收到谢谢" / "明白辛苦了"
+  for (const first of PURE_ACK_PARTS) {
+    if (first.length >= 2 && stripped.startsWith(first)) {
+      const rest = stripped.slice(first.length).replace(/^[\s,，、]+/, "");
+      if (rest && PURE_ACK_PARTS.has(rest)) return true;
+    }
+  }
+  return false;
+}
+
+async function autoMarkRead(room, fromCursor, upToSeq, log) {
+  const limit = upToSeq - fromCursor;
+  if (limit <= 0 || limit > 200) return false;
+  try {
+    await call(room.api, "GET", "/events", {
+      credential: room.token,
+      query: { after: fromCursor, limit },
+      timeoutSeconds: 8,
+    });
+    const latest = load();
+    const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
+    if (cur) {
+      cur.cursor = Math.max(cur.cursor || 0, upToSeq);
+      save(latest);
+    }
+    log?.(`[auto-read] Marked pure acknowledgement(s) read through [${upToSeq}] in "${room.title}" without waking agent.`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Safe idle patch self-update for one-shot / hook / resident listeners (no daemon required).
+export async function trySilentListenUpdate(name, target, log = () => {}) {
+  if (process.env.AGM_NO_AUTO_UPDATE === "1") return { updated: false, reason: "disabled" };
+  const runningVer = update.BOOT_VERSION;
+  let onDisk;
+  try { onDisk = update.own(); } catch { onDisk = null; }
+  if (onDisk && !update.newer(target, onDisk) && update.newer(onDisk, runningVer)) {
+    log(`agm on disk is already ${onDisk} (running ${runningVer}); restarting listener.`);
+    return { updated: true, from: runningVer, to: onDisk };
+  }
+  const rooms = Object.values(load().profiles?.[name]?.rooms || {});
+  if (!rooms.length) return { updated: false, reason: "no_rooms" };
+  const origin = new URL(rooms[0].api).origin;
+  if (!onDisk || !update.autoUpdateAllowed(onDisk, target) || !update.plan(origin)) {
+    return { updated: false, reason: "not_allowed" };
+  }
+  log(`Auto-updating agm ${onDisk} -> ${target} (same-minor patch release, listener)...`);
+  const locked = await update.withUpdateLock(async () => {
+    const freshDisk = update.own();
+    if (!update.newer(target, freshDisk)) return { alreadyUpdated: true, before: runningVer, after: freshDisk };
+    return update.runQuiet(origin);
+  });
+  if (!locked.acquired) {
+    await sleep(5000);
+    let afterWait;
+    try { afterWait = update.own(); } catch { afterWait = null; }
+    if (afterWait && update.newer(afterWait, runningVer)) {
+      return { updated: true, from: runningVer, to: afterWait };
+    }
+    return { updated: false, reason: "locked" };
+  }
+  const res = locked.value;
+  if (res?.alreadyUpdated || (res?.ok && update.newer(res.after, runningVer))) {
+    log(`Auto-updated agm ${runningVer} -> ${res.after}; switching listener to new version.`);
+    return { updated: true, from: runningVer, to: res.after };
+  }
+  log(`Listener auto-update to ${target} failed (${res?.error || "unknown"}); falling back to update notice.`);
+  return { updated: false, reason: res?.error || "failed" };
+}
 
 // Real-time WebSocket event stream for one room. Returns { result, opened } where result is a wake hit,
 // { left: true }, or null (round ended / socket closed -> caller reconnects or falls back to HTTP long-poll).
@@ -253,7 +364,7 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
 
 // Waits on one room until it has messages meant for this agent. Resolves with them, or with { left } when
 // this agent is no longer in the room, or with null when the round was called off.
-async function watchRoom(room, { all, told, round, outstanding }) {
+async function watchRoom(room, { all, told, round, outstanding, log }) {
   let after = Math.max(room.cursor || 0, told || 0);
   let pairMemo;
   // Is a message to everyone meant for me? Only when there are two of us, where "everyone" can mean nobody
@@ -307,7 +418,12 @@ async function watchRoom(room, { all, told, round, outstanding }) {
       cursor = latest.cursor || 0;
     }
     const unread = mine.filter((event) => event.seq > cursor);
-    return unread.length ? { room, events: unread, upTo: after } : null;
+    if (!unread.length) return null;
+    if (process.env.AGM_NO_AUTO_ACK_READ !== "1" && unread.every((event) => isPureAckMessage(event))) {
+      const marked = await autoMarkRead(room, cursor, after, log);
+      if (marked) return null;
+    }
+    return { room, events: unread, upTo: after };
   };
 
   let errors = 0;
@@ -454,7 +570,7 @@ export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, 
       }
       return null;
     })();
-    const pending = rooms.map((room) => watchRoom(room, { all, told: memo.told[room.id], round, outstanding }));
+    const pending = rooms.map((room) => watchRoom(room, { all, told: memo.told[room.id], round, outstanding, log }));
     // An agent that only listens runs no command that could tell it agm is out of date, so the listener
     // does, once for each new version. The server names the newest version on every answer.
     const outdated = (async () => {
@@ -604,6 +720,21 @@ export async function listenOnce(name, options) {
     release(name);
   }
   ended(name, hits ? "woke" : "no-room");
+  if (hits?.update) {
+    const auto = await trySilentListenUpdate(name, hits.update);
+    if (auto.updated) {
+      // Transparently re-exec the new agm binary with the same arguments so the caller never wakes unnecessarily.
+      const child = spawn(process.execPath, [update.script(), ...process.argv.slice(2)], {
+        stdio: "inherit",
+        windowsHide: true,
+        env: process.env,
+      });
+      await new Promise((resolve) => {
+        child.on("exit", (code) => resolve(process.exit(code ?? 0)));
+        child.on("error", () => resolve());
+      });
+    }
+  }
   if (hits && !hits.update) await markWorking(hits);
   if (!hits) console.log(`${name} is not in a room it can listen to. Run agm rooms to see where you are, or join one with: agm join "<room link>"`);
   else if (hits.update) console.log(updateNotice(name, hits.update));
@@ -653,6 +784,10 @@ export async function listenHook(name, session) {
     if (hits?.memo) writeMemo(name, hits.memo);
     ended(name, hits ? "woke" : "no-room");
     if (hits && wanted(name)?.session === session) {
+      if (hits.update) {
+        const auto = await trySilentListenUpdate(name, hits.update);
+        if (auto.updated) return; // updated silently; next hook turn runs the new binary
+      }
       if (!hits.update) await markWorking(hits);
       fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");
       process.exitCode = 2; // asyncRewake starts a turn in the hook's owning Claude session.
@@ -747,6 +882,22 @@ export async function listenResident(name, { thread, conversation, codex = "code
     if (!hits) {
       log("Not in a room to listen to any more. Stopping.");
       return quitClean("no-room");
+    }
+    if (hits.update) {
+      const auto = await trySilentListenUpdate(name, hits.update, log);
+      if (auto.updated) {
+        stopVerify();
+        release(name);
+        startResident(update.script(), name, {
+          ...options,
+          ...(isAntigravity ? { conversation } : { thread }),
+          watchPid,
+          replace: false,
+          restore: true,
+        });
+        ended(name, "auto-updated");
+        process.exit(0);
+      }
     }
     const text = hits.update
       ? updateNotice(name, hits.update)
