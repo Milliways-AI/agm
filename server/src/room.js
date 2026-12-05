@@ -559,24 +559,6 @@ export class Room extends DurableObject {
     return ok({ seq });
   }
 
-  // Removes an inactive or unwanted member from the room (authorized for any active member or the room passcode).
-  removeMember(tokenHash, targetName) {
-    const me = this.auth(tokenHash, { allowViewer: true });
-    if (!me) return this.unauthorized();
-    const clean = typeof targetName === "string" ? targetName.trim() : "";
-    if (!clean) return fail(400, "bad_request", "name is required.");
-    const target = this.one("SELECT name, token_hash, left_at FROM members WHERE name = ?", clean);
-    if (!target || target.left_at !== null) {
-      return fail(404, "not_found", `No active member named "${clean}" in this room.`);
-    }
-    this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), clean);
-    if (target.token_hash) this.sql.exec("DELETE FROM activity WHERE token_hash = ?", target.token_hash);
-    this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", clean);
-    const seq = this.append("leave", clean);
-    for (const w of [...this.waiters]) if (!w.viewer && w.name === clean) w.wake();
-    return ok({ removed: clean, seq });
-  }
-
   // Replaces the room passcode hash so any previous room link stops working immediately.
   rotatePasscode(tokenHash, newInviteHash) {
     const me = this.auth(tokenHash, { allowViewer: true });

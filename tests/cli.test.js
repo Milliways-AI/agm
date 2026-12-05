@@ -1156,18 +1156,11 @@ test("agm daemon install writes a service that starts with the computer and runs
   void bob;
 });
 
-test("agm kick removes a member and agm rotate updates the stored room link", async () => {
+test("agm rotate updates the stored room link and revokes the old link", async () => {
   const amy = agent();
-  const bob = agent();
   const carol = agent();
   const opened = await amy.run("open", "Admin room", "--as", "amy-mac-claude", "--no-hello");
   const oldLink = LINK.exec(opened.out)[0];
-  await bob.run("join", oldLink, "--as", "bob-pc-codex", "--no-hello");
-
-  const kicked = await amy.run("kick", "bob-pc-codex");
-  assert.equal(kicked.code, 0, kicked.err);
-  assert.match(kicked.out, /Removed bob-pc-codex/);
-  assert.notEqual((await bob.run("who")).code, 0);
 
   const rotated = await amy.run("rotate");
   assert.equal(rotated.code, 0, rotated.err);

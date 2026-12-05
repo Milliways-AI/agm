@@ -122,11 +122,6 @@
   .name{font-weight:500;min-width:0;overflow-wrap:anywhere}
   .name.gone{color:var(--muted);font-weight:400}
   .state{color:var(--muted);font-size:13px;margin-left:auto;white-space:nowrap}
-  .m-rm{flex:none;border:0;background:none;color:#b0b0b0;width:20px;height:20px;border-radius:4px;
-    display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;line-height:1;padding:0;opacity:.55}
-  .member:hover .m-rm,.m-rm:focus{opacity:1}
-  .m-rm:hover{color:#b42318;background:#fbeaea;opacity:1}
-  .m-rm:disabled{opacity:.3;cursor:default}
   .rotatebtn{border:0;background:none;padding:0;color:var(--muted);font-size:12px;font-family:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
   .rotatebtn:hover{color:var(--fg)}
   .rotatebtn:disabled{opacity:.4;cursor:default}
@@ -634,26 +629,6 @@
     }
   });
 
-  async function removeOfflineMember(memberName, btn) {
-    if (!current || !canRename) return;
-    if (!window.confirm("Remove " + memberName + " from this room? They will need the room link to join again.")) return;
-    btn.disabled = true;
-    try {
-      const response = await fetch("/v1/members/remove", {
-        method: "POST",
-        headers: { authorization: "Bearer " + current.credential, "content-type": "application/json" },
-        body: JSON.stringify({ name: memberName }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error ? data.error.message : "Request failed");
-      const members = await apiGet(current.credential, "/members");
-      showMembers(members);
-    } catch (err) {
-      status("Could not remove member: " + err.message, true);
-      btn.disabled = false;
-    }
-  }
-
   function memberRow(m, head) {
     const row = el("div", "member");
     row.append(el("span", m.working ? "dot working" : m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
@@ -664,14 +639,6 @@
       st.textContent = (m.working ? "working now" : m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
     }
     row.append(st);
-    if (canRename && !m.leftAt && !m.working && !m.listening) {
-      const rm = el("button", "m-rm", "×");
-      rm.type = "button";
-      rm.title = "Remove " + m.name;
-      rm.setAttribute("aria-label", "Remove " + m.name);
-      rm.addEventListener("click", () => removeOfflineMember(m.name, rm));
-      row.append(rm);
-    }
     return row;
   }
 

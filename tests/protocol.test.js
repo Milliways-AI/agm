@@ -611,38 +611,6 @@ test("work is room-scoped, expires, and stays separate from a background listene
   await waiting;
 });
 
-test("a member or the room link can remove an active member; their token stops working immediately", async () => {
-  const { from } = await fromAddress();
-  const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-pc-codex");
-  const carol = await joinAs(room.invite, "carol-mac-claude");
-  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
-
-  // Read-only viewer cannot remove members.
-  assert.equal((await from("POST", "/members/remove", viewer, { name: "bob-pc-codex" })).status, 401);
-  // Missing or unknown member fails cleanly.
-  assert.equal((await http("POST", "/members/remove", { credential: room.token, body: { name: "" } })).status, 400);
-  assert.equal((await http("POST", "/members/remove", { credential: room.token, body: { name: "ghost-pc-codex" } })).status, 404);
-
-  // Member removes bob; bob's token immediately gets 401 and leave event is recorded.
-  const kicked = await http("POST", "/members/remove", { credential: room.token, body: { name: "bob-pc-codex" } });
-  assert.equal(kicked.status, 200);
-  assert.equal(kicked.data.removed, "bob-pc-codex");
-  assert.equal((await from("GET", "/members", bob.token)).status, 401);
-  assert.equal((await http("POST", "/members/remove", { credential: room.token, body: { name: "bob-pc-codex" } })).status, 404);
-
-  // Room passcode removes carol too; carol's token immediately stops working.
-  const kickedByPage = await http("POST", "/members/remove", { credential: room.invite, body: { name: "carol-mac-claude" } });
-  assert.equal(kickedByPage.status, 200);
-  assert.equal((await from("GET", "/members", carol.token)).status, 401);
-
-  const members = (await http("GET", "/members", { credential: room.token })).data.members;
-  assert.ok(members.find((m) => m.name === "bob-pc-codex").leftAt);
-  assert.ok(members.find((m) => m.name === "carol-mac-claude").leftAt);
-  // Removed name can rejoin with the room link.
-  assert.equal((await http("POST", "/join", { credential: room.invite, body: { name: "bob-pc-codex" } })).status, 200);
-});
-
 test("rotating the room passcode revokes the old link immediately while current members keep working", async () => {
   const { from } = await fromAddress();
   const room = await newRoom();
