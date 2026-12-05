@@ -105,7 +105,7 @@ export async function daemon(room, { run, agent, all = false, every = 5, maxPerH
     let renewal = Promise.resolve();
     const timer = setInterval(() => { renewal = report(60); }, 30000);
     try {
-      const code = await runCommand(command, { AGM_NOTICE: notice, AGM_AS: me, AGM_ROOM: room.id, AGM_COUNT: String(forMe.length), AGM_STATE_DIR: stateDir }, 15 * 60 * 1000, cwd);
+      const code = await runCommand(command, { AGM_NOTICE: notice, AGM_AS: me, AGM_ROOM: room.id, AGM_COUNT: String(forMe.length), AGM_STATE_DIR: stateDir, AGM_FRESH_SESSION: "1" }, 15 * 60 * 1000, cwd);
       log(`Command finished with exit code ${code}.`);
     } finally {
       clearInterval(timer);

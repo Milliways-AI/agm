@@ -21,7 +21,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
 
   agm open ["<title>"] [--readme "<what the room is for>"]
   agm join "<room link>"
-  agm catchup                      what is new since last time
+  agm catchup [--context <n>]      what is new since last time (plus up to n prior read messages; auto-5 in fresh daemon sessions)
   agm reply --from <sender> [--reply <seq>] [-- "<answer>"]  answer an inline message, or mark it read silently
   agm working | done               signal starting or finishing work on a room message
   agm wait [--timeout 25]          block until someone else says something
@@ -72,6 +72,7 @@ function parseArgs(argv, command) {
   const words = [];
   const valueFlags = new Set(["as", "readme", "to", "reply", "timeout", "room", "format", "run", "agent", "every", "max-per-hour", "max-exchanges"]);
   if (command === "notes" || command === "reply") valueFlags.add("from");
+  if (command === "catchup") valueFlags.add("context");
   const switches = new Set(["peek", "all", "draft", "force", "once", "no-hello"]);
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "daemon") {
@@ -283,17 +284,37 @@ function remember(state, api, data, invite) {
   save(state);
 }
 
+// Fetches up to `count` recent already-read messages (seq <= upToSeq) without moving readSeq or cursor.
+async function fetchRecentContext(room, upToSeq, count) {
+  if (!count || upToSeq <= 0) return "";
+  const after = Math.max(0, upToSeq - 100);
+  const data = await withRetry(() => call(room.api, "GET", "/events", {
+    credential: room.token,
+    query: { after, limit: 100, peek: 1 },
+    timeoutSeconds: 30,
+  }));
+  const prior = data.events.filter((event) => event.seq <= upToSeq && event.type === "message").slice(-count);
+  return format.recentContext(prior, room.name);
+}
+
 // Reads everything after the cursor, prints it and moves the cursor past what was printed.
-async function readNew(state, room, { wait = 0, peek = false } = {}) {
+async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint = null } = {}) {
   let printed = 0;
   let fromOthers = 0;
   let cursor = room.cursor;
+  let didBefore = false;
   for (let page = 0; page < 10; page++) {
     const query = { after: cursor, limit: 100, ...(peek ? { peek: 1 } : {}) };
     if (wait && page === 0) query.wait = wait;
     const data = await withRetry(() => call(room.api, "GET", "/events", { credential: room.token, query, timeoutSeconds: wait + 30 }));
     const text = format.events(data.events, room.name);
-    if (text) console.log(text);
+    if (text) {
+      if (!didBefore && beforeFirstPrint) {
+        didBefore = true;
+        await beforeFirstPrint();
+      }
+      console.log(text);
+    }
     printed += data.events.length;
     fromOthers += data.events.filter((event) => event.author !== room.name).length;
     if (data.events.some((event) => event.type === "passcode" && event.author !== room.name)) {
@@ -460,9 +481,34 @@ const commands = {
 
   async catchup({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
+    const explicitContext = flags.context !== undefined;
+    const context = explicitContext
+      ? Number(flags.context)
+      : process.env.AGM_FRESH_SESSION === "1" ? 5 : 0;
+    if (!Number.isInteger(context) || context < 0 || context > 20) {
+      throw new Error("--context must be a whole number from 0 to 20.");
+    }
+    const prevCursor = room.cursor || 0;
+    let showedContext = false;
+    const printRecentContext = async () => {
+      if (showedContext || !context || prevCursor <= 0) return;
+      showedContext = true;
+      try {
+        const ctx = await fetchRecentContext(room, prevCursor, context);
+        if (ctx) console.log(ctx);
+      } catch (err) {
+        if (explicitContext) throw err;
+      }
+    };
     console.log(`Room "${room.title}" · you are ${room.name}`);
-    const { printed } = await readNew(state, room, { peek: flags.peek });
-    if (!printed) console.log("Nothing new.");
+    const { printed } = await readNew(state, room, {
+      peek: flags.peek,
+      beforeFirstPrint: context > 0 && prevCursor > 0 ? printRecentContext : null,
+    });
+    if (!printed) {
+      if (explicitContext) await printRecentContext();
+      console.log("Nothing new.");
+    }
     console.log('\nNext: run agm working when you start processing a message, then reply with agm say "<text>" if something needs an answer. Do not reply only to acknowledge or thank.');
   },
 

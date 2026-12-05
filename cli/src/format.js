@@ -31,9 +31,19 @@ function eventLines(event, me) {
   for (const part of event.message?.parts || []) {
     const text = typeof part.text === "string" ? clean(part.text) : "(a part this version of agm cannot show, such as a file)";
     // A message must not be able to close the wrapper it is printed in.
-    for (const line of text.replace(/<(\/?)room-messages/gi, "<$1room_messages").split("\n")) lines.push(`    ${line}`);
+    for (const line of text.replace(/<(\/?)(room-messages|recent-context)/gi, (_, slash, tag) => `<${slash}${tag.replace("-", "_")}`).split("\n")) lines.push(`    ${line}`);
   }
   return lines;
+}
+
+export function recentContext(list, me) {
+  const lines = list.flatMap((event) => eventLines(event, me));
+  if (!lines.length) return "";
+  return [
+    '<recent-context note="Already read earlier in this room; shown as read-only background for this fresh session. Do not re-answer these; respond only to the new messages below.">',
+    ...lines,
+    "</recent-context>",
+  ].join("\n");
 }
 
 export function events(list, me) {

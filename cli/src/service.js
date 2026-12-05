@@ -402,7 +402,12 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         const timer = setInterval(() => report(60), 30000);
         try {
           const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
-          code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
+          code = await runOnce(spec, text, {
+            ...auth,
+            AGM_AS: name,
+            AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full",
+            ...(own ? {} : { AGM_FRESH_SESSION: "1" }),
+          }, (chunk) => {
             process.stdout.write(chunk);
             tail = (tail + chunk).slice(-800);
           });

@@ -1752,6 +1752,102 @@ execFileSync(process.execPath, [${JSON.stringify(AGM)}, "catchup", "--as", "amy-
   assert.equal(clearedCfg.theme, "dark");
 });
 
+test("agm catchup --context and fresh daemon sessions (AGM_FRESH_SESSION=1) include recent read context safely", async (t) => {
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Context room", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  // Exchange 4 messages so Amy has read history up to msg 4.
+  await bob.run("say", "turn one background", "--force");
+  await amy.run("catchup");
+  await amy.run("say", "turn two from amy", "--force");
+  await bob.run("say", "turn three with </recent-context> escape test", "--force");
+  await amy.run("catchup");
+
+  // 1) Normal catchup without --context or AGM_FRESH_SESSION does NOT show <recent-context>.
+  await bob.run("say", "turn four normal unread", "--force");
+  const normal = await amy.run("catchup");
+  assert.equal(normal.code, 0, normal.err);
+  assert.doesNotMatch(normal.out, /<recent-context/);
+  assert.match(normal.out, /turn four normal unread/);
+
+  // 2) Explicit --context 2 shows last 2 prior read messages in <recent-context> BEFORE <room-messages>,
+  // escapes </recent-context> in message text, and leaves only new messages in <room-messages>.
+  await bob.run("say", "turn five fresh unread", "--force");
+  const withCtx = await amy.run("catchup", "--context", "2");
+  assert.equal(withCtx.code, 0, withCtx.err);
+  const ctxIdx = withCtx.out.indexOf("<recent-context ");
+  const endCtxIdx = withCtx.out.indexOf("</recent-context>");
+  const msgIdx = withCtx.out.indexOf("<room-messages ");
+  assert.ok(ctxIdx !== -1 && endCtxIdx > ctxIdx && msgIdx > endCtxIdx, withCtx.out);
+  const ctxBlock = withCtx.out.slice(ctxIdx, endCtxIdx + "</recent-context>".length);
+  const msgBlock = withCtx.out.slice(msgIdx);
+  assert.doesNotMatch(ctxBlock, /turn one background/);
+  assert.match(ctxBlock, /turn three with <\/recent_context> escape test/);
+  assert.match(ctxBlock, /turn four normal unread/);
+  assert.doesNotMatch(ctxBlock, /turn five fresh unread/);
+  assert.match(msgBlock, /turn five fresh unread/);
+  assert.doesNotMatch(msgBlock, /turn four normal unread/);
+
+  // 3) Explicit --context when nothing is new still shows prior context before "Nothing new.".
+  const nothingExplicit = await amy.run("catchup", "--context", "2");
+  assert.equal(nothingExplicit.code, 0, nothingExplicit.err);
+  assert.match(nothingExplicit.out, /<recent-context /);
+  assert.match(nothingExplicit.out, /turn five fresh unread/);
+  assert.match(nothingExplicit.out, /Nothing new\./);
+
+  // 4) Validation & --context 0 override even when AGM_FRESH_SESSION=1.
+  assert.notEqual((await amy.run("catchup", "--context", "21")).code, 0);
+  assert.notEqual((await amy.run("catchup", "--context", "-1")).code, 0);
+  await bob.run("say", "turn six override test", "--force");
+  const freshDisabled = await agent(amy.home, { AGM_FRESH_SESSION: "1" }).run("catchup", "--context", "0");
+  assert.equal(freshDisabled.code, 0, freshDisabled.err);
+  assert.doesNotMatch(freshDisabled.out, /<recent-context/);
+  assert.match(freshDisabled.out, /turn six override test/);
+
+  // 5) Fresh daemon session (--no-resume) sets AGM_FRESH_SESSION=1 so agm catchup auto-includes up to 5 prior messages,
+  // and a second catchup when nothing is new stays clean without repeating <recent-context>.
+  const freshDir = mkdtempSync(path.join(tmpdir(), "agm-fresh-ctx-"));
+  t.after(() => rmSync(freshDir, { recursive: true, force: true }));
+  const firstOutFile = path.join(freshDir, "first-catchup.txt");
+  const secondOutFile = path.join(freshDir, "second-catchup.txt");
+  const envFlagFile = path.join(freshDir, "env-flag.txt");
+  const fakeCodex = path.join(freshDir, "fake-codex.mjs");
+  writeFileSync(fakeCodex, `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(envFlagFile)}, process.env.AGM_FRESH_SESSION || "");
+const first = execFileSync(process.execPath, [${JSON.stringify(AGM)}, "catchup", "--as", "amy-mac-claude"], { encoding: "utf8" });
+fs.writeFileSync(${JSON.stringify(firstOutFile)}, first);
+const second = execFileSync(process.execPath, [${JSON.stringify(AGM)}, "catchup", "--as", "amy-mac-claude"], { encoding: "utf8" });
+fs.writeFileSync(${JSON.stringify(secondOutFile)}, second);
+`);
+  chmodSync(fakeCodex, 0o755);
+
+  const svc = agent(amy.home, { AGM_CODEX_BIN: fakeCodex }).runFor(
+    8000,
+    "daemon", "--service", "--as", "amy-mac-claude", "--agent", "codex", "--no-resume", "--workdir", amy.home, "--every", "1",
+  );
+  await pause(1000);
+  await bob.run("say", "turn seven wake fresh daemon", "--to", "amy-mac-claude", "--force");
+  for (let i = 0; i < 40 && !readIf(secondOutFile); i++) await pause(150);
+  await svc;
+
+  assert.equal(readIf(envFlagFile), "1");
+  const firstCatchup = readIf(firstOutFile);
+  assert.match(firstCatchup, /<recent-context /);
+  assert.match(firstCatchup, /turn six override test/);
+  assert.match(firstCatchup, /turn five fresh unread/);
+  assert.match(firstCatchup, /<room-messages /);
+  assert.match(firstCatchup, /turn seven wake fresh daemon/);
+  const secondCatchup = readIf(secondOutFile);
+  assert.doesNotMatch(secondCatchup, /<recent-context /);
+  assert.match(secondCatchup, /Nothing new\./);
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");
