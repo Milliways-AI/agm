@@ -1,6 +1,7 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 import { decodeWhsec, generateWhsec, randomHex, signStandardWebhook, validateCallbackUrl } from "./mcp-crypto.js";
+import cli from "../../cli/package.json";
 
 const MAX_MCP_EVENT_BYTES = 256 * 1024;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
@@ -222,7 +223,7 @@ export class Room extends DurableObject {
     // Push live to connected WebSocket listeners (survives Durable Object hibernation).
     const sockets = this.ctx.getWebSockets?.() || [];
     if (sockets.length) {
-      const payload = JSON.stringify({ type: "events", events: [ev], head: row.seq });
+      const payload = JSON.stringify({ type: "events", events: [ev], head: row.seq, cli: cli.version });
       for (const ws of sockets) {
         try {
           const att = ws.deserializeAttachment?.();
@@ -1415,7 +1416,7 @@ export class Room extends DurableObject {
         headers: { "content-type": "application/json; charset=utf-8" },
       });
     }
-    const cliVersion = request.headers.get("x-agm-cli-version") || null;
+    const cliVersion = cli.version || request.headers.get("x-agm-cli-version") || null;
     const wsProtocol = request.headers.get("x-agm-ws-protocol") || null;
     const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
     const pair = new WebSocketPair();
@@ -1438,7 +1439,7 @@ export class Room extends DurableObject {
     if (head > after) {
       const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 100", after).toArray();
       if (rows.length) {
-        server.send(JSON.stringify({ type: "events", events: rows.map((e) => this.toEvent(e)), head }));
+        server.send(JSON.stringify({ type: "events", events: rows.map((e) => this.toEvent(e)), head, ...(cliVersion ? { cli: cliVersion } : {}) }));
       }
     }
     const resHeaders = wsProtocol ? { "sec-websocket-protocol": wsProtocol } : undefined;
@@ -1464,7 +1465,8 @@ export class Room extends DurableObject {
       this.lastListen.set(member.name, Date.now());
     }
     try {
-      ws.send(JSON.stringify({ type: "pong", head: this.head(), ...(att.cli ? { cli: att.cli } : {}) }));
+      // Always send the live running Worker's cli.version (never stale serialized att.cli across DO reloads).
+      ws.send(JSON.stringify({ type: "pong", head: this.head(), cli: cli.version || att.cli }));
     } catch {}
   }
 

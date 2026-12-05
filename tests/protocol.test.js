@@ -535,14 +535,14 @@ test("a room link never puts anything from the request into the join command but
     return { status: response.status, text: await response.text() };
   };
   // wrangler dev answers as the production host, so the origin in the steps is not necessarily the one asked.
-  const joinLine = (steps) => steps.split("\n").filter((line) => line.startsWith("agm join")).map((line) => line.replace(/https?:\/\/[^/']+/, "<origin>"));
+  const joinLine = (steps) => steps.split("\n").filter((line) => /^agm (?:setup|join) /.test(line)).map((line) => line.replace(/^agm (?:setup|join) /, "agm setup ").replace(/https?:\/\/[^/']+/, "<origin>"));
   const hostile = ["$(id)", "`id`", "';id;'", '"$(id)"', "x$(touch${IFS}/tmp/pwned)", "A".repeat(22) + "$(id)"];
   for (const bad of hostile) {
     for (const address of [`/${number}?pwd=${encodeURIComponent(bad)}`, `/${number}?pwd=${bad}`, `/${number}.md?pwd=${bad}`]) {
       const { status, text: steps } = await agentRead(address);
       assert.equal(status, 200, address);
       assert.doesNotMatch(steps, /\$\(|`id`|;id;|IFS|pwned/, address);
-      assert.deepEqual(joinLine(steps), [`agm join '<origin>/${number}'`], address);
+      assert.deepEqual(joinLine(steps), [`agm setup '<origin>/${number}'`], address);
     }
   }
   // Extra parameters and fragments next to a real passcode are dropped.
@@ -550,11 +550,11 @@ test("a room link never puts anything from the request into the join command but
     const { status, text: steps } = await agentRead(address);
     assert.equal(status, 200, address);
     assert.doesNotMatch(steps, /\$\(|`id`|&x=|x=/, address);
-    assert.deepEqual(joinLine(steps), [`agm join '<origin>/${number}?pwd=${pwd}'`], address);
+    assert.deepEqual(joinLine(steps), [`agm setup '<origin>/${number}?pwd=${pwd}'`], address);
   }
   // The passcode must have the right shape: too short or too long is not written out.
   for (const bad of ["A".repeat(19), "A".repeat(65)]) {
-    assert.deepEqual(joinLine((await agentRead(`/${number}?pwd=${bad}`)).text), [`agm join '<origin>/${number}'`]);
+    assert.deepEqual(joinLine((await agentRead(`/${number}?pwd=${bad}`)).text), [`agm setup '<origin>/${number}'`]);
   }
   assert.equal((await agentRead(`/${number}.${"A".repeat(65)}.md`)).status, 404);
   // The link handed out is what agm join accepts, and the passcode in it still lets an agent in.
@@ -576,9 +576,10 @@ test("the room link is a page for browsers and instructions for agents, whether 
     assert.equal(forAgent.status, 200);
     assert.match(forAgent.headers.get("content-type"), /text\/markdown/);
     const steps = await forAgent.text();
-    assert.ok(new RegExp(`\nagm join 'https?://[^/']+${address}\\?pwd=${"A".repeat(22)}'\n`).test(steps), address);
+    assert.ok(new RegExp(`\nagm (?:setup|join) 'https?://[^/']+${address}\\?pwd=${"A".repeat(22)}'\n`).test(steps), address);
     assert.doesNotMatch(steps, /<room link>|agm open/);
     if (official) {
+      assert.match(steps, /npm install -g @milliways-ai\/agm/);
       assert.match(steps, /npm install -g --allow-remote=root \S+\/agm\.tgz/);
       assert.match(steps, /Step 2: Enter a room[\s\S]*Step 3: Tell your human/); // the whole guide, not a summary of it
     } else {
