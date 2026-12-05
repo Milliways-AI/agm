@@ -516,96 +516,56 @@ async function armOnEntry(name, { restore = false } = {}) {
   }
 }
 
-// ---- desktop browser sidebar auto-sync (reuses existing Agent DM tab in place when possible) ----
+// ---- desktop browser sidebar sync (always uses OS default browser; never guesses/queries specific browser apps) ----
+
+function browserPlatform() {
+  return process.env.AGM_BROWSER_PLATFORM || process.platform;
+}
 
 function isHeadlessDesktop() {
   if (process.env.AGM_NO_BROWSER === "1" || process.env.AGM_SERVICE_DRYRUN || process.env.AGM_WOKEN_BY_SERVICE) return true;
   if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return true;
-  if (process.platform === "darwin" || process.platform === "win32") return false;
-  if (process.platform === "linux") return !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  const plat = browserPlatform();
+  if (plat === "darwin" || plat === "win32") return false;
+  if (plat === "linux") return !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
   return true;
 }
 
-function reuseMacTabInPlace(origin, syncUrl) {
-  if (process.platform !== "darwin") return false;
-  // Try updating an already-open Agent DM tab in common macOS browsers so #sync=... refreshes in place without popping a new tab.
-  const prefix = `${origin}/`;
-  const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  const script = `
-set targetPrefix to "${esc(prefix)}"
-set syncUrl to "${esc(syncUrl)}"
-repeat with appName in {"Google Chrome", "Arc", "Brave Browser", "Microsoft Edge"}
-  try
-    if application (appName as text) is running then
-      tell application (appName as text)
-        repeat with w in windows
-          repeat with t in tabs of w
-            if (URL of t) starts with targetPrefix then
-              set URL of t to syncUrl
-              return "reused"
-            end if
-          end repeat
-        end repeat
-      end tell
-    end if
-  end try
-end repeat
-try
-  if application "Safari" is running then
-    tell application "Safari"
-      repeat with w in windows
-        repeat with t in tabs of w
-          if (URL of t) starts with targetPrefix then
-            set URL of t to syncUrl
-            return "reused"
-          end if
-        end repeat
-      end repeat
-    end tell
-  end if
-end try
-return "none"
-`;
-  try {
-    const res = spawnSync("osascript", ["-e", script], { encoding: "utf8", timeout: 2500 });
-    return res.status === 0 && (res.stdout || "").trim() === "reused";
-  } catch {
-    return false;
-  }
-}
-
-function openBrowserSyncUrl(origin, syncUrl, { background = false } = {}) {
-  if (process.platform === "darwin") {
-    if (reuseMacTabInPlace(origin, syncUrl)) return { opened: true, reused: true };
+function openBrowserSyncUrl(syncUrl, { background = false } = {}) {
+  const plat = browserPlatform();
+  if (plat === "darwin") {
     spawn("open", background ? ["-g", syncUrl] : [syncUrl], { detached: true, stdio: "ignore" }).unref();
-    return { opened: true, reused: false };
+    return { opened: true };
   }
-  if (process.platform === "win32") {
+  if (plat === "win32") {
     spawn("cmd", ["/c", "start", "", syncUrl], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
-    return { opened: true, reused: false };
+    return { opened: true };
   }
-  if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+  if (plat === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
     spawn("xdg-open", [syncUrl], { detached: true, stdio: "ignore" }).unref();
-    return { opened: true, reused: false };
+    return { opened: true };
   }
-  return { opened: false, reused: false };
+  return { opened: false };
 }
 
-function syncBrowserSidebar(state, { as, removed = [], noOpen = false, explicit = false } = {}) {
+function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin = null, removed = [], noOpen = false, explicit = false } = {}) {
   const profileNames = as ? [as] : Object.keys(state.profiles || {});
   const byOrigin = new Map();
   const seen = new Set();
+  const normTargetOrigin = targetOrigin ? targetOrigin.replace(/\/+$/, "").toLowerCase() : null;
   const addRoom = (room, isCurrent) => {
     const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
     if (!m) return;
     const origin = m[1].replace(/\/+$/, "");
-    const key = `${origin.toLowerCase()}:${room.id}`;
+    const originKey = origin.toLowerCase();
+    if (normTargetOrigin && originKey !== normTargetOrigin) return;
+    const key = `${originKey}:${room.id}`;
     if (seen.has(key)) return;
     seen.add(key);
-    if (!byOrigin.has(origin)) byOrigin.set(origin, { rooms: [], removed: [] });
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
     const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
-    if (isCurrent) byOrigin.get(origin).rooms.unshift(entry);
-    else byOrigin.get(origin).rooms.push(entry);
+    if (isCurrent) byOrigin.get(originKey).rooms.unshift(entry);
+    else byOrigin.get(originKey).rooms.push(entry);
   };
   for (const name of profileNames) {
     const profile = state.profiles?.[name];
@@ -617,30 +577,37 @@ function syncBrowserSidebar(state, { as, removed = [], noOpen = false, explicit 
   for (const item of removed) {
     if (!item?.origin || !item?.id) continue;
     const origin = item.origin.replace(/\/+$/, "");
-    if (!byOrigin.has(origin)) byOrigin.set(origin, { rooms: [], removed: [] });
-    byOrigin.get(origin).removed.push(item.id);
+    const originKey = origin.toLowerCase();
+    if (normTargetOrigin && originKey !== normTargetOrigin) continue;
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
+    byOrigin.get(originKey).removed.push(item.id);
   }
   const results = [];
   const shouldOpen = !noOpen && (explicit ? !process.env.AGM_NO_BROWSER : !isHeadlessDesktop());
-  for (const [origin, bucket] of byOrigin) {
+  for (const bucket of byOrigin.values()) {
+    if (focusRoomId) {
+      const idx = bucket.rooms.findIndex((r) => r.id === focusRoomId);
+      if (idx > 0) {
+        const [focused] = bucket.rooms.splice(idx, 1);
+        bucket.rooms.unshift(focused);
+      }
+    }
     const lines = [
       ...bucket.rooms.map((r) => `${r.number}?pwd=${r.pwd}`),
       ...bucket.removed.map((id) => `-${id}`),
     ];
     if (!lines.length) continue;
-    const url = `${origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
+    const url = `${bucket.origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
     let opened = false;
-    let reused = false;
     if (shouldOpen) {
       try {
-        const res = openBrowserSyncUrl(origin, url, { background: !explicit });
+        const res = openBrowserSyncUrl(url, { background: !explicit });
         opened = res.opened;
-        reused = res.reused;
       } catch {
         // best effort
       }
     }
-    results.push({ origin, rooms: bucket.rooms, removed: bucket.removed, url, opened, reused });
+    results.push({ origin: bucket.origin, rooms: bucket.rooms, removed: bucket.removed, url, opened });
   }
   return results;
 }
@@ -808,6 +775,7 @@ const commands = {
     }
 
     let activeRoom = null;
+    let enteredNewRoom = false;
     if (linkMatch || oldInvite) {
       const targetId = linkMatch ? linkMatch[2].replace(/-/g, "") : oldInvite.split("_")[2];
       const existing = state.profiles[name]?.rooms?.[targetId];
@@ -819,6 +787,7 @@ const commands = {
         state = load();
         name = Object.keys(state.profiles).find((n) => state.profiles[n]?.rooms?.[targetId]) || name;
         activeRoom = state.profiles[name]?.rooms?.[targetId] || null;
+        enteredNewRoom = !!activeRoom;
         if (activeRoom) ok(`Joined "${format.clean(activeRoom.title)}" (${activeRoom.id}) as ${name}`);
       }
     } else {
@@ -834,6 +803,7 @@ const commands = {
         if (!state.profiles[name] && freshNames.length) name = freshNames[freshNames.length - 1];
         const profile = state.profiles[name];
         activeRoom = profile?.rooms?.[profile.current] || Object.values(profile?.rooms || {})[0] || null;
+        enteredNewRoom = !!activeRoom;
         if (activeRoom) ok(`Opened "${format.clean(activeRoom.title)}" (${activeRoom.id}) as ${name}`);
       }
     }
@@ -892,11 +862,12 @@ const commands = {
       }
     }
 
-    // 6. Auto-sync browser sidebar on desktop hosts (reuses existing Agent DM tab in place)
-    const synced = syncBrowserSidebar(load(), { noOpen: !!flags["no-open"] });
-    if (synced.some((s) => s.opened)) {
-      const reused = synced.some((s) => s.reused);
-      ok(`Browser sidebar synced automatically (${reused ? "refreshed existing tab" : "opened browser"})`);
+    // 6. Open default browser once (focused on the newly entered room) with sidebar rooms synced
+    if (enteredNewRoom && !flags["no-open"]) {
+      const synced = syncBrowserSidebar(load(), { focusRoomId: activeRoom?.id, targetOrigin: origin, noOpen: false });
+      if (synced.some((s) => s.opened)) {
+        ok("Opened default browser and synced room sidebar");
+      }
     }
 
     console.log("");
@@ -929,7 +900,7 @@ const commands = {
       ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
     }
     await armOnEntry(data.member.name);
-    if (!flags["no-open"]) syncBrowserSidebar(load(), { noOpen: false });
+    if (!flags["no-open"]) syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: new URL(api).origin, noOpen: false });
   },
 
   async join({ flags, words }, state) {
@@ -977,7 +948,7 @@ const commands = {
       ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
     }
     await armOnEntry(data.member.name);
-    if (!flags["no-open"]) syncBrowserSidebar(load(), { noOpen: false });
+    if (!flags["no-open"]) syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: new URL(api).origin, noOpen: false });
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm help lists the rest.');
   },
 
@@ -1312,10 +1283,6 @@ const commands = {
       listening.unwant(room.name); // no room left to listen to
     }
     save(state);
-    if (!flags["no-open"]) {
-      const origin = (() => { try { return new URL(room.api).origin; } catch { return null; } })();
-      syncBrowserSidebar(state, { removed: origin ? [{ origin, id: room.id }] : [], noOpen: false });
-    }
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 
@@ -1329,7 +1296,6 @@ const commands = {
       }
     }
     save(state);
-    if (!flags["no-open"]) syncBrowserSidebar(state, { noOpen: false });
     console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
     console.log(data.url);
   },
@@ -1611,7 +1577,7 @@ const commands = {
       throw new Error('No rooms with web links found on this machine. Open or join a room first: agm join "<room link>"');
     }
     for (const item of synced) {
-      const verb = item.reused ? "Refreshed" : item.opened ? "Opened" : "Sync";
+      const verb = item.opened ? "Opened" : "Sync";
       console.log(`${verb} ${item.rooms.length} room${item.rooms.length === 1 ? "" : "s"} in your browser (${item.rooms.map((r) => r.number).join(", ")}).`);
       console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
       console.log(item.url);

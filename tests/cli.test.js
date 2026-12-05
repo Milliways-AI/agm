@@ -2318,6 +2318,68 @@ test("0.9.29: daemon version check, profile-scoped doctor hooks, and orphaned se
   }
 });
 
+test("0.9.30: macOS default-browser sync never calls osascript, opens at most 1 tab focused on new room, and opens 0 tabs on leave/rotate", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX shell spy test");
+  const macHome = mkdtempSync(path.join(tmpdir(), "agm-0930-mac-"));
+  const fakeBin = path.join(macHome, "bin");
+  const openLog = path.join(macHome, "open-calls.log");
+  const osaLog = path.join(macHome, "osascript-calls.log");
+  mkdirSync(fakeBin, { recursive: true });
+  t.after(() => rmSync(macHome, { recursive: true, force: true }));
+
+  const fakeOpen = path.join(fakeBin, "open");
+  writeFileSync(fakeOpen, `#!/bin/sh\necho "$@" >> "${openLog}"\nexit 0\n`);
+  chmodSync(fakeOpen, 0o755);
+
+  const fakeOsa = path.join(fakeBin, "osascript");
+  writeFileSync(fakeOsa, `#!/bin/sh\necho "$@" >> "${osaLog}"\nexit 1\n`);
+  chmodSync(fakeOsa, 0o755);
+
+  const macEnv = {
+    AGM_BROWSER_PLATFORM: "darwin",
+    PATH: `${fakeBin}:${process.env.PATH || ""}`,
+  };
+  const macAgent = agent(macHome, macEnv);
+
+  // Seed an older room under another profile (reproduces Haitao's M5pro multi-profile state)
+  const oldOpened = await macAgent.run("open", "Old Existing Room", "--as", "haitao-old-codex", "--no-hello", "--no-setup", "--no-open");
+  assert.equal(oldOpened.code, 0, oldOpened.err);
+  const oldNum = /Room number: ([0-9a-z-]+)\./i.exec(oldOpened.out)[1];
+
+  // 1) Opening a brand-new room under a second profile opens at most 1 default-browser tab,
+  // NEVER invokes osascript, and puts the newly opened room FIRST in #sync=...
+  const newOpened = await macAgent.run("open", "Brand New Room", "--as", "haitao-new-codex", "--no-hello", "--no-setup");
+  assert.equal(newOpened.code, 0, newOpened.err);
+  const newNum = /Room number: ([0-9a-z-]+)\./i.exec(newOpened.out)[1];
+
+  // Give detached spawn a brief beat to write its log line
+  await pause(250);
+  assert.equal(readIf(osaLog), "", "osascript must NEVER be invoked (no Choose Application Chrome popup)");
+  const callsAfterOpen = readIf(openLog).trim().split("\n").filter(Boolean);
+  assert.equal(callsAfterOpen.length, 1, `expected exactly 1 default-browser open call, got:\n${callsAfterOpen.join("\n")}`);
+  assert.match(callsAfterOpen[0], /^-g https?:\/\/[^\s]+\/room#sync=/);
+  const syncB64 = callsAfterOpen[0].split("#sync=")[1].trim();
+  const syncLines = Buffer.from(syncB64, "base64url").toString("utf8").split("\n").filter(Boolean);
+  assert.ok(syncLines[0].startsWith(`${newNum}?pwd=`), `expected new room ${newNum} first in #sync=, got:\n${syncLines.join("\n")}`);
+  assert.ok(syncLines.some((l) => l.startsWith(`${oldNum}?pwd=`)), `expected old room ${oldNum} also synced in sidebar`);
+
+  // 2) Leaving and rotating must NOT open any browser tabs
+  const rotated = await macAgent.run("rotate", "--as", "haitao-old-codex");
+  assert.equal(rotated.code, 0, rotated.err);
+  const left = await macAgent.run("leave", "--as", "haitao-old-codex");
+  assert.equal(left.code, 0, left.err);
+  await pause(250);
+  assert.equal(readIf(osaLog), "");
+  assert.equal(readIf(openLog).trim().split("\n").filter(Boolean).length, 1, "leave and rotate must open 0 browser tabs");
+
+  // 3) Explicit `agm web` opens default browser once without osascript
+  const webRes = await macAgent.run("web", "--as", "haitao-new-codex");
+  assert.equal(webRes.code, 0, webRes.err);
+  await pause(250);
+  assert.equal(readIf(osaLog), "");
+  assert.equal(readIf(openLog).trim().split("\n").filter(Boolean).length, 2, "explicit agm web should open 1 browser tab");
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");
