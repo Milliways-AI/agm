@@ -41,6 +41,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
+  agm claude allow                 enable instant local socket wakes for Claude Code bypassPermissions sessions
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm use <room> | agm invite
   agm web [--no-open]              sync all rooms on this machine into your browser sidebar
@@ -688,7 +689,7 @@ const commands = {
     if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
       const name = whoAmI(state, flags.as, autoName());
       if (flags.service) {
-        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 20) });
+        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
       }
       if (action === "status") return console.log(service.describe(name));
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
@@ -706,7 +707,7 @@ const commands = {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
       }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 20), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
       if (runCmd) {
         console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
@@ -729,7 +730,7 @@ const commands = {
       agent: flags.agent,
       all: flags.all,
       once: flags.once,
-      every: number("every", 60),
+      every: number("every", 5),
       maxPerHour: number("max-per-hour", 20),
     });
   },
@@ -742,7 +743,7 @@ const commands = {
       if (!Number.isInteger(value) || value < 1) throw new Error(`--${key} must be a whole number of at least 1.`);
       return value;
     };
-    const options = { all: flags.all, every: number("every", 20), maxPerHour: number("max-per-hour", 30), maxExchanges: number("max-exchanges", 8) };
+    const options = { all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 30), maxExchanges: number("max-exchanges", 8) };
     if (flags.stop) {
       listening.unwant(name);
       return console.log(listening.stop(name) ? `Stopped listening for ${name}.` : `Nothing was listening for ${name}.`);
@@ -750,10 +751,12 @@ const commands = {
     if (flags.status) {
       const found = listening.running(name);
       const always = service.installedFile(name) || service.serviceRunning(name) ? `\n${service.describe(name)}` : "";
-      if (!found) return console.log(listenGone(name, state) + always);
-      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.${always}`);
-      if (found.conversation) return console.log(`Listening for ${name} (process ${found.pid}, waking Antigravity conversation ${found.conversation}). Log: ${listening.logFile(name)}${always}`);
-      return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + always);
+      const pending = harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
+      const warn = pending ? `\nWarning: last wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
+      if (!found) return console.log(listenGone(name, state) + warn + always);
+      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.${warn}${always}`);
+      if (found.conversation) return console.log(`Listening for ${name} (process ${found.pid}, waking Antigravity conversation ${found.conversation}). Log: ${listening.logFile(name)}${warn}${always}`);
+      return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + warn + always);
     }
     if (process.env.AGM_WOKEN_BY_SERVICE && !flags.resident && !flags.stream) {
       return console.log(`agm's always-on service is listening for ${name} and woke you; there is nothing to start. Answer in the room and end your turn.`);
@@ -820,6 +823,27 @@ const commands = {
       if (existing) listening.stop(name);
       await armOnEntry(name, { restore: true });
     }
+  },
+
+  async claude({ words }) {
+    const action = words[0] || "status";
+    const file = harnesses.claudeSettingsFile();
+    if (action === "status") {
+      return console.log(
+        harnesses.claudeCrossSessionAccepted()
+          ? `Claude Code accepts instant local cross-session socket wakes (${file}).`
+          : `Claude Code does not set crossSessionInbound="accept" in ${file} (sessions in bypassPermissions mode hold local socket wakes). Run: agm claude allow`,
+      );
+    }
+    if (action === "allow") {
+      harnesses.claudeSetCrossSessionInbound(true);
+      return console.log(`Enabled crossSessionInbound="accept" in ${file}. Live Claude Code sessions (including bypassPermissions mode) can now receive instant local socket wakes from agm.`);
+    }
+    if (action === "disallow") {
+      harnesses.claudeSetCrossSessionInbound(false);
+      return console.log(`Removed crossSessionInbound from ${file}.`);
+    }
+    throw new Error("Usage: agm claude allow | disallow | status");
   },
 
   // For the human. See src/codex.js.
@@ -1052,7 +1076,7 @@ const commands = {
     if (host === "claude") {
       const inbox = harnesses.claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
       if (inbox && !inbox.held) ok(`Claude live inbox socket available (pid ${inbox.pid})`);
-      else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> add "crossSessionInbound": "accept" to ~/.claude/settings.json for instant socket wakes');
+      else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> run: agm claude allow');
     }
     if (host === "antigravity") {
       const hub = await harnesses.antigravityHub();
@@ -1088,6 +1112,11 @@ const commands = {
         ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent})`);
       } else if (daemonFile) {
         fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
+      }
+      const unverified = harnesses.unresolvedWake(service.readStatus(name)?.unverifiedWake, state, name)
+        || harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
+      if (unverified) {
+        warn(`${name}: unconfirmed wake at ${unverified.at} (${unverified.how}) in ${unverified.rooms.map((r) => r.title).join(", ")} (readSeq still behind) -> run: agm catchup --as ${name}`);
       }
       if (!rooms.length) {
         if (!sessionRun && !daemonRun) {

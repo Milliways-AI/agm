@@ -1630,6 +1630,128 @@ fs.writeFileSync(${JSON.stringify(agLog)}, JSON.stringify({
   assert.match(readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-antigravity.service"), "utf8"), /--agent antigravity/);
 });
 
+test("Delivery closed loop: verifyDelivery, automatic Claude socket -> CLI resume fallback on silent drop, and unverifiedWake alerting in status/doctor/notify-cmd", async (t) => {
+  const harnesses = await import("../cli/src/harnesses.js");
+  const { load } = await import("../cli/src/state.js");
+
+  const amy = agent();
+  const bob = agent();
+  const opened = await amy.run("open", "Closed Loop", "--as", "amy-mac-claude", "--no-hello");
+  const link = LINK.exec(opened.out)[0];
+  await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");
+  await amy.run("catchup");
+
+  // 1) verifyDelivery detects unconfirmed read, then confirms once agent catches up.
+  const prevHome = process.env.AGM_HOME;
+  process.env.AGM_HOME = amy.home;
+  t.after(() => { if (prevHome === undefined) delete process.env.AGM_HOME; else process.env.AGM_HOME = prevHome; });
+  await bob.run("say", "check readSeq 1", "--to", "amy-mac-claude", "--force");
+  const roomObj = Object.values(load().profiles["amy-mac-claude"].rooms)[0];
+  const miss = await harnesses.verifyDelivery("amy-mac-claude", [{ room: roomObj, targetSeq: (roomObj.cursor || 0) + 1 }], { timeoutMs: 250, pollMs: 80 });
+  assert.equal(miss.verified, false);
+  assert.equal(miss.unconfirmed.length, 1);
+
+  await amy.run("catchup");
+  const hit = await harnesses.verifyDelivery("amy-mac-claude", [{ room: roomObj, targetSeq: (roomObj.cursor || 0) + 1 }], { timeoutMs: 0 });
+  assert.equal(hit.verified, true);
+
+  // 2) Live Claude Unix socket silently swallows wake -> daemon automatically falls back to CLI resume!
+  if (process.platform !== "win32") {
+    const claudeDir = mkdtempSync(path.join(tmpdir(), "agm-claude-fallback-"));
+    const sessionsDir = path.join(claudeDir, "sessions");
+    const projDir = path.join(claudeDir, "projects", "-tmp-fb");
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(projDir, { recursive: true });
+    const sockPath = path.join(claudeDir, "swallow.sock");
+    const sockFrames = [];
+    const unixSrv = net.createServer((conn) => {
+      let data = "";
+      conn.on("data", (c) => { data += c.toString("utf8"); });
+      conn.on("end", () => { sockFrames.push(...data.trim().split("\n").map((l) => JSON.parse(l))); });
+    });
+    await new Promise((resolve) => unixSrv.listen(sockPath, resolve));
+    t.after(() => { unixSrv.close(); rmSync(claudeDir, { recursive: true, force: true }); });
+
+    const sid = "22222222-3333-4444-5555-666666666666";
+    writeFileSync(path.join(sessionsDir, `${process.pid}.json`), JSON.stringify({
+      sessionId: sid, pid: process.pid, messagingSocketPath: sockPath, cwd: amy.home, updatedAt: Date.now(),
+    }));
+    writeFileSync(path.join(projDir, `${sid}.jsonl`), JSON.stringify({ type: "system", cwd: amy.home, sessionId: sid }) + "\n");
+    writeFileSync(path.join(amy.home, "listen-amy-mac-claude.on"), JSON.stringify({ program: "claude", session: sid, options: {} }));
+
+    // Fake claude CLI that actually reads the room via agm catchup on fallback!
+    const fakeClaude = path.join(claudeDir, "fake-claude.mjs");
+    const cliHitFile = path.join(claudeDir, "cli-ran.txt");
+    writeFileSync(fakeClaude, `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(cliHitFile)}, process.argv.slice(2).join(" "));
+execFileSync(process.execPath, [${JSON.stringify(AGM)}, "catchup", "--as", "amy-mac-claude"], { stdio: "ignore" });
+`);
+    chmodSync(fakeClaude, 0o755);
+
+    const notifyFile = path.join(claudeDir, "notify.json");
+    const notifyCmd = `${process.execPath} -e 'require("fs").writeFileSync(${JSON.stringify(notifyFile)}, JSON.stringify({ verified: process.env.AGM_WAKE_VERIFIED, how: process.env.AGM_WAKE_HOW }))'`;
+
+    const svc = agent(amy.home, {
+      AGM_CLAUDE_HOME: claudeDir,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      AGM_CLAUDE_BIN: fakeClaude,
+      AGM_DELIVERY_TIMEOUT_MS: "600",
+      AGM_DELIVERY_POLL_MS: "100",
+    }).runFor(10000, "daemon", "--service", "--as", "amy-mac-claude", "--agent", "claude", "--workdir", amy.home, "--every", "1", "--notify-cmd", notifyCmd);
+
+    await pause(1200);
+    await bob.run("say", "swallow this socket wake", "--to", "amy-mac-claude", "--force");
+    for (let i = 0; i < 40 && !readIf(notifyFile); i++) await pause(150);
+    await svc;
+
+    // Socket received the wake first, then unconfirmed readSeq triggered automatic CLI resume fallback!
+    assert.ok(sockFrames.some((f) => f.type === "user"), "expected Unix socket attempt first");
+    assert.match(readIf(cliHitFile), /--resume 22222222-3333-4444-5555-666666666666/);
+    const notif = JSON.parse(readFileSync(notifyFile, "utf8"));
+    assert.equal(notif.verified, "1");
+    assert.match(notif.how, /claude-socket->resume/);
+  }
+
+  // 3) Agent exits 0 without reading room -> unverifiedWake recorded, notify-cmd gets AGM_WAKE_VERIFIED=0,
+  // doctor warns, and catching up auto-clears the warning!
+  const silentDir = mkdtempSync(path.join(tmpdir(), "agm-silent-exit-"));
+  t.after(() => rmSync(silentDir, { recursive: true, force: true }));
+  const silentNotif = path.join(silentDir, "silent-notify.json");
+  const silentCmd = `${process.execPath} -e 'require("fs").writeFileSync(${JSON.stringify(silentNotif)}, JSON.stringify({ verified: process.env.AGM_WAKE_VERIFIED }))'`;
+  const svc2 = agent(amy.home).runFor(6000, "daemon", "--service", "--as", "amy-mac-claude", "--run", "true", "--workdir", amy.home, "--every", "1", "--notify-cmd", silentCmd);
+  await pause(1000);
+  await bob.run("say", "agent ignores this", "--to", "amy-mac-claude", "--force");
+  for (let i = 0; i < 30 && !readIf(silentNotif); i++) await pause(150);
+  await svc2;
+
+  assert.equal(JSON.parse(readFileSync(silentNotif, "utf8")).verified, "0");
+  const docWarn = await amy.run("doctor", "--as", "amy-mac-claude");
+  assert.match(docWarn.out, /unconfirmed wake/);
+
+  // Catching up auto-clears the unconfirmed wake warning!
+  await amy.run("catchup");
+  const docClear = await amy.run("doctor", "--as", "amy-mac-claude");
+  assert.doesNotMatch(docClear.out, /unconfirmed wake/);
+
+  // 4) agm claude allow | status | disallow manages crossSessionInbound cleanly while preserving other settings.
+  const claudeCfg = mkdtempSync(path.join(tmpdir(), "agm-claude-allow-"));
+  t.after(() => rmSync(claudeCfg, { recursive: true, force: true }));
+  writeFileSync(path.join(claudeCfg, "settings.json"), JSON.stringify({ theme: "dark" }) + "\n");
+  const cEnv = agent(amy.home, { AGM_CLAUDE_HOME: claudeCfg });
+  assert.match((await cEnv.run("claude", "status")).out, /Run: agm claude allow/);
+  assert.equal((await cEnv.run("claude", "allow")).code, 0);
+  const savedCfg = JSON.parse(readFileSync(path.join(claudeCfg, "settings.json"), "utf8"));
+  assert.equal(savedCfg.crossSessionInbound, "accept");
+  assert.equal(savedCfg.theme, "dark");
+  assert.match((await cEnv.run("claude", "status")).out, /accepts instant local cross-session socket wakes/);
+  assert.equal((await cEnv.run("claude", "disallow")).code, 0);
+  const clearedCfg = JSON.parse(readFileSync(path.join(claudeCfg, "settings.json"), "utf8"));
+  assert.equal(clearedCfg.crossSessionInbound, undefined);
+  assert.equal(clearedCfg.theme, "dark");
+});
+
 function readIf(file) {
   try {
     return readFileSync(file, "utf8");

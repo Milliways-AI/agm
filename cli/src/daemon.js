@@ -43,7 +43,7 @@ function runCommand(command, env, timeoutMs, cwd) {
   });
 }
 
-export async function daemon(room, { run, agent, all = false, every = 60, maxPerHour = 20, once = false }) {
+export async function daemon(room, { run, agent, all = false, every = 5, maxPerHour = 20, once = false }) {
   const command = run || PRESETS[agent];
   if (!command) {
     throw new Error(`Say what to run when a message arrives: --agent claude, --agent codex, or --run '<command>'. The command gets the notice in $AGM_NOTICE.`);

@@ -20,7 +20,7 @@ import { call, ApiError, latestSeen, noteServerCli } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, save } from "./state.js";
-import { codexQueueAdd, antigravitySend } from "./harnesses.js";
+import { codexQueueAdd, antigravitySend, verifyDelivery } from "./harnesses.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 // Member names are [a-z0-9._-]; anything else is replaced so the name cannot leave the folder.
@@ -424,7 +424,7 @@ export function updateNotice(name, latest) {
 }
 
 // Wait for room events the agent has not read or been notified about.
-export async function nextWake(name, { all = false, every = 20, maxPerHour = 30, maxExchanges = 8, log = () => {}, outstanding, yieldTo } = {}) {
+export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, maxExchanges = 8, log = () => {}, outstanding, yieldTo } = {}) {
   const gone = new Set(); // rooms that refused this agent: not asked again by this process
   for (;;) {
     const profile = () => Object.values(load().profiles?.[name]?.rooms || {}).filter((room) => !gone.has(room.id));
@@ -703,48 +703,52 @@ export async function listenResident(name, { thread, conversation, codex = "code
   guard.unref?.();
   const priorHold = readMemo(name).roomHold;
   const outstanding = new Map(Object.entries(priorHold?.thread === targetId ? priorHold.rooms || {} : {}));
+  let verifyAbort = null;
+  const stopVerify = () => {
+    try { verifyAbort?.abort(); } catch {}
+    verifyAbort = null;
+  };
+  const quitClean = (why) => {
+    stopVerify();
+    return quit(why);
+  };
+
+  const deliverOnce = async (text) => {
+    if (isAntigravity) {
+      const res = await antigravitySend(conversation, text);
+      return { delivered: !!res.ok, errText: res.error || "" };
+    }
+    // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
+    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", text], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
+    if (sent.status === 0) return { delivered: true, errText: "" };
+    let errText = (sent.stderr || sent.error?.message || "").trim();
+    // Fallback: if codex ran and rejected queueing (e.g. thread not loaded on the shared daemon),
+    // enqueue via `codex app-server` thread/queue/add.
+    if (!sent.error && errText) {
+      const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
+      if (viaRpc.ok) return { delivered: true, errText: "" };
+      if (viaRpc.error) errText = `${errText}; rpc fallback: ${viaRpc.error}`;
+    }
+    return { delivered: false, errText };
+  };
 
   let failures = 0;
   for (;;) {
     const hits = await nextWake(name, { ...options, log, outstanding });
     if (!hits) {
       log("Not in a room to listen to any more. Stopping.");
-      return quit("no-room");
+      return quitClean("no-room");
     }
     const text = hits.update
       ? updateNotice(name, hits.update)
       : notice(name, hits, { again: false, inline: process.platform !== "win32" });
-    let delivered = false;
-    let errText = "";
-    if (isAntigravity) {
-      const res = await antigravitySend(conversation, text);
-      delivered = !!res.ok;
-      errText = res.error || "";
-    } else {
-      // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-      const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", text], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
-      if (sent.status === 0) {
-        delivered = true;
-      } else {
-        errText = (sent.stderr || sent.error?.message || "").trim();
-        // Fallback: if codex ran and rejected queueing (e.g. thread not loaded on the shared daemon),
-        // enqueue via `codex app-server` thread/queue/add.
-        if (!sent.error && errText) {
-          const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
-          if (viaRpc.ok) {
-            delivered = true;
-          } else if (viaRpc.error) {
-            errText = `${errText}; rpc fallback: ${viaRpc.error}`;
-          }
-        }
-      }
-    }
+    const { delivered, errText } = await deliverOnce(text);
     if (delivered) {
       failures = 0;
       if (hits.update) {
         // This process is the old agm; the session starts a new listener after updating.
         log(`Told the session agm ${hits.update} is out. Stopping.`);
-        return quit("update");
+        return quitClean("update");
       }
       for (const [id, prior] of outstanding) {
         if (prior.until <= Date.now()) outstanding.delete(id);
@@ -753,8 +757,49 @@ export async function listenResident(name, { thread, conversation, codex = "code
         outstanding.set(hit.room.id, { seq: hit.events.at(-1).seq, until: Date.now() + 120000 });
       }
       hits.memo.roomHold = { thread: targetId, rooms: Object.fromEntries(outstanding) };
+      delete hits.memo.unverifiedWake;
       writeMemo(name, hits.memo);
       log(`Queued a notice for ${hits.length} room(s).`);
+
+      // Non-blocking closed-loop confirmation: verify readSeq advances within the window.
+      // If unconfirmed, retry delivery once automatically; if still unconfirmed, record an alert for status/doctor.
+      const targets = hits.map((hit) => ({ room: hit.room, targetSeq: hit.events.at(-1).seq }));
+      stopVerify();
+      const ac = new AbortController();
+      verifyAbort = ac;
+      (async () => {
+        const first = await verifyDelivery(name, targets, { signal: ac.signal });
+        if (ac.signal.aborted) return;
+        if (first.verified) {
+          const cur = readMemo(name);
+          if (cur.unverifiedWake) {
+            delete cur.unverifiedWake;
+            writeMemo(name, cur);
+          }
+          return;
+        }
+        log(`Wake for ${first.unconfirmed.map((u) => u.title).join(", ")} was not confirmed read; retrying once.`);
+        const retried = await deliverOnce(text);
+        if (ac.signal.aborted) return;
+        const second = retried.delivered
+          ? await verifyDelivery(name, targets, { signal: ac.signal })
+          : first;
+        if (ac.signal.aborted) return;
+        const cur = readMemo(name);
+        if (second.verified) {
+          delete cur.unverifiedWake;
+          writeMemo(name, cur);
+          log("Confirmed read after retry.");
+        } else {
+          cur.unverifiedWake = {
+            at: new Date().toISOString(),
+            how: isAntigravity ? `antigravity ${conversation}` : `codex-resident ${thread}`,
+            rooms: second.unconfirmed,
+          };
+          writeMemo(name, cur);
+          log(`Warning: wake was not confirmed read after retry (${second.unconfirmed.map((u) => u.title).join(", ")}).`);
+        }
+      })().catch(() => {});
     } else {
       failures++;
       // Not delivered: forget having said it, so it is tried again.
@@ -769,7 +814,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
-export function startResident(script, name, { thread, conversation, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
+export function startResident(script, name, { thread, conversation, all, every = 5, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
   // A detached child cannot outlive Codex's per-command Linux PID namespace.
   // Check before touching a PID file: process IDs in this namespace are local.
   if (!conversation && process.platform === "linux") {

@@ -6,6 +6,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { call } from "./api.js";
+import { load } from "./state.js";
 
 function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -35,9 +37,34 @@ export function claudeHome() {
   return process.env.AGM_CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
 }
 
+export function claudeSettingsFile() {
+  return path.join(claudeHome(), "settings.json");
+}
+
 export function claudeCrossSessionAccepted() {
-  const settings = readJsonLimited(path.join(claudeHome(), "settings.json"), 512 * 1024);
+  const settings = readJsonLimited(claudeSettingsFile(), 512 * 1024);
   return settings?.crossSessionInbound === "accept";
+}
+
+export function claudeSetCrossSessionInbound(accept) {
+  const file = claudeSettingsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let settings = {};
+  if (fs.existsSync(file)) {
+    const raw = fs.readFileSync(file, "utf8").trim();
+    if (raw) {
+      settings = JSON.parse(raw);
+      if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+        throw new Error(`${file} does not contain a JSON object.`);
+      }
+    }
+  }
+  if (accept) settings.crossSessionInbound = "accept";
+  else delete settings.crossSessionInbound;
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  return file;
 }
 
 function claudeProjectSlug(cwd) {
@@ -444,4 +471,106 @@ export async function antigravitySend(conversationId, text, { timeoutMs = 20000 
       else finish({ ok: false, error: stderr.trim() || `agentapi exited (${code})` });
     });
   });
+}
+
+// ============================================================================
+// 4. Delivery verification & anti-silent-drop closed loop
+// ============================================================================
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Waits up to timeoutMs (default 45s) for the woken agent to actually read every target room
+// (either local cursor >= targetSeq or server readSeq >= targetSeq). Extends the window while
+// the server reports the member is actively working. Pass timeoutMs = 0 for a single instant check.
+export async function verifyDelivery(name, targets, options = {}) {
+  const list = (targets || []).filter((t) => t?.room?.id && Number.isInteger(t.targetSeq));
+  if (!list.length) return { verified: true, unconfirmed: [] };
+
+  const timeoutMs = options.timeoutMs !== undefined
+    ? Number(options.timeoutMs)
+    : (Number(process.env.AGM_DELIVERY_TIMEOUT_MS) || 45_000);
+  const pollMs = Math.max(50, options.pollMs !== undefined
+    ? Number(options.pollMs)
+    : (Number(process.env.AGM_DELIVERY_POLL_MS) || 3_000));
+  const workingExtendMs = Math.max(0, options.workingExtendMs !== undefined
+    ? Number(options.workingExtendMs)
+    : (Number(process.env.AGM_DELIVERY_WORKING_EXTEND_MS) || 60_000));
+  const signal = options.signal;
+
+  const remaining = new Map(list.map((t) => [t.room.id, t]));
+  const checkOnce = async (checkServer) => {
+    let anyWorking = false;
+    let state;
+    try {
+      state = load();
+    } catch {
+      state = { profiles: {} };
+    }
+    for (const [roomId, { room, targetSeq }] of [...remaining]) {
+      const localRoom = state.profiles?.[name]?.rooms?.[roomId];
+      if (!localRoom || (localRoom.cursor || 0) >= targetSeq) {
+        remaining.delete(roomId);
+        continue;
+      }
+      if (!checkServer) continue;
+      try {
+        const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 6, signal });
+        const self = data.members?.find((m) => m.name === room.name);
+        if (!self || self.leftAt || (self.readSeq || 0) >= targetSeq) {
+          remaining.delete(roomId);
+          continue;
+        }
+        if (self.working) anyWorking = true;
+      } catch {
+        // Transient network hiccup must not falsely mark a room as confirmed or crash verification.
+      }
+    }
+    return anyWorking;
+  };
+
+  if (timeoutMs <= 0) {
+    await checkOnce(true);
+  } else {
+    const started = Date.now();
+    let deadline = started + timeoutMs;
+    const hardCap = started + timeoutMs + workingExtendMs;
+    let tick = 0;
+    while (remaining.size > 0 && !signal?.aborted) {
+      const now = Date.now();
+      const isFinal = now >= deadline;
+      const anyWorking = await checkOnce(isFinal || tick % 2 === 0);
+      tick++;
+      if (remaining.size === 0) break;
+      if (anyWorking && Date.now() < hardCap) {
+        deadline = Math.min(hardCap, Math.max(deadline, Date.now() + Math.max(pollMs * 2, 10_000)));
+      }
+      if (Date.now() >= deadline || signal?.aborted) {
+        if (!isFinal && !signal?.aborted) await checkOnce(true);
+        break;
+      }
+      const wait = Math.min(pollMs, Math.max(50, deadline - Date.now()));
+      await sleepMs(wait);
+    }
+  }
+
+  return {
+    verified: remaining.size === 0,
+    unconfirmed: [...remaining.values()].map(({ room, targetSeq }) => ({
+      roomId: room.id,
+      title: room.title || room.id,
+      targetSeq,
+    })),
+  };
+}
+
+// Filters a recorded unverifiedWake down to rooms whose local cursor is still behind targetSeq.
+// Returns null once the agent has caught up on all rooms.
+export function unresolvedWake(unverifiedWake, state, name) {
+  if (!unverifiedWake || !Array.isArray(unverifiedWake.rooms) || !unverifiedWake.rooms.length) return null;
+  const profileRooms = state?.profiles?.[name]?.rooms || {};
+  const pending = unverifiedWake.rooms.filter((r) => {
+    const local = profileRooms[r.roomId];
+    return local && (local.cursor || 0) < r.targetSeq;
+  });
+  return pending.length ? { ...unverifiedWake, rooms: pending } : null;
 }

@@ -258,7 +258,7 @@ function runNotify(notifyCmd, workdir, env) {
 }
 
 // The service itself. Runs until the system stops it.
-export async function serve(name, { agent, run, roomOnly = false, noResume = false, notifyCmd, workdir, all = false, every = 20, maxPerHour = 20, maxExchanges = 8 }) {
+export async function serve(name, { agent, run, roomOnly = false, noResume = false, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
   const stateDir = dir();
   wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
@@ -303,14 +303,17 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     log(hits.update ? `agm ${hits.update} is out: waking the agent to update (${spec.how}).` : `Waking for ${hits.length} room(s) (${spec.how}, in ${spec.cwd}).`);
     writeStatus(name, { mode: "waking", lastWake: { at: new Date().toISOString(), how: spec.how } });
 
-    // The room shows the member as working while the agent answers.
+    // The room shows the member as working while a blocking CLI wake runs.
+    // Async live-session handoffs (socket/queue/agentapi) leave working to the real session so verifyDelivery sees true activity.
     const report = (seconds) => Promise.all(rooms.map((room) => call(room.api, "POST", "/activity", { credential: room.token, body: { source: "daemon", seconds }, timeoutSeconds: 4 }).catch(() => {})));
-    await report(60);
-    const timer = setInterval(() => report(60), 30000);
+    const targets = hits.update ? [] : hits.map((hit) => ({ room: hit.room, targetSeq: hit.events.at(-1).seq }));
     let code;
     let tail = "";
-    try {
-      // 1) Antigravity App: deliver directly to the conversation via local agentapi.
+    let deliveryHow = spec.how;
+    let verified = true;
+    let unconfirmed = [];
+    {
+      // 1) Antigravity App: deliver directly to the conversation via local agentapi, then confirm readSeq moved.
       if (!run && agent === "antigravity") {
         if (!own?.session) {
           log("No Antigravity conversation recorded for this agent; cannot deliver wake.");
@@ -318,7 +321,14 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         } else {
           const res = await harnesses.antigravitySend(own.session, text);
           if (res.ok) {
-            log(`Delivered wake to Antigravity conversation ${own.session}.`);
+            deliveryHow = `antigravity ${own.session}`;
+            log(`Delivered wake to Antigravity conversation ${own.session}; verifying readSeq.`);
+            const check = await harnesses.verifyDelivery(name, targets);
+            verified = check.verified;
+            unconfirmed = check.unconfirmed;
+            if (!verified) {
+              log(`Warning: Antigravity wake was not confirmed read (${unconfirmed.map((u) => u.title).join(", ")}).`);
+            }
             code = 0;
           } else {
             log(`Could not wake Antigravity conversation ${own.session}: ${res.error || "unknown error"}.`);
@@ -327,53 +337,99 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         }
       }
       // 2) Claude Code: if the target session is ALREADY live with a Unix inbox socket (and not held by bypassPermissions),
-      // inject the content-free wake notice straight into the live session instead of spawning a new CLI process.
+      // inject the content-free wake notice straight into the live session and confirm readSeq advances.
+      // If unconfirmed after the window, automatically fall back to CLI resume so messages are never silently dropped.
       if (code === undefined && !run && agent === "claude" && !noResume && own?.session) {
         const inbox = harnesses.claudeLiveInbox(own.session);
         if (inbox && !inbox.held) {
           const res = await harnesses.claudeSocketSend(inbox, text);
           if (res.ok) {
-            log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}).`);
-            code = 0;
+            log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}); verifying readSeq.`);
+            const check = await harnesses.verifyDelivery(name, targets);
+            if (check.verified) {
+              deliveryHow = `claude-socket ${own.session}`;
+              verified = true;
+              code = 0;
+            } else {
+              log(`Claude socket wake was not confirmed read within window (${check.unconfirmed.map((u) => u.title).join(", ")}); falling back to CLI resume.`);
+              deliveryHow = `claude-socket->${spec.how}`;
+            }
           }
         } else if (inbox?.held) {
           log(`Live Claude session ${own.session} is in bypassPermissions without crossSessionInbound="accept"; falling back to CLI resume.`);
         }
       }
       // 3) Codex: probe ~/.codex/thread-writer-locks/<id>.lock before spawning `codex exec resume`.
-      // If another Codex process currently holds this thread open, queue safely instead of colliding.
+      // If another Codex process currently holds this thread open, queue safely and confirm readSeq advances.
+      // If unconfirmed and the window has since closed, automatically fall back to CLI resume.
       if (code === undefined && !run && agent === "codex" && !noResume && own?.session) {
         if (harnesses.codexThreadOpen(own.session) === true) {
           const codexBin = process.env.AGM_CODEX_BIN || "codex";
+          let queuedVia = null;
           const q = spawnSync(codexBin, ["queue", "--thread", own.session, "--message", text], { encoding: "utf8", timeout: 30000, windowsHide: true, shell: process.platform === "win32" });
           if (q.status === 0) {
-            log(`Codex thread ${own.session} is open in another process; queued wake safely via codex queue.`);
-            code = 0;
+            queuedVia = "codex-queue";
           } else {
             const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
-            if (rpc.ok) {
-              log(`Codex thread ${own.session} is open in another process; queued wake safely via thread/queue/add.`);
-              code = 0;
-            } else {
+            if (rpc.ok) queuedVia = "codex-rpc";
+            else {
               log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || "unknown"}); skipping resume to avoid write collision.`);
               code = 1;
+            }
+          }
+          if (queuedVia) {
+            log(`Codex thread ${own.session} is open in another process; queued wake safely (${queuedVia}), verifying readSeq.`);
+            const check = await harnesses.verifyDelivery(name, targets);
+            if (check.verified) {
+              deliveryHow = `${queuedVia} ${own.session}`;
+              verified = true;
+              code = 0;
+            } else if (harnesses.codexThreadOpen(own.session) === false) {
+              log(`Codex thread ${own.session} closed before reading queued wake; falling back to CLI resume.`);
+              deliveryHow = `${queuedVia}->${spec.how}`;
+            } else {
+              deliveryHow = `${queuedVia} ${own.session}`;
+              verified = false;
+              unconfirmed = check.unconfirmed;
+              log(`Warning: Codex thread ${own.session} is still open but did not confirm reading wake (${unconfirmed.map((u) => u.title).join(", ")}); skipping CLI resume to avoid write collision.`);
+              code = 0;
             }
           }
         }
       }
       if (code === undefined) {
-        const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
-        code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
-          process.stdout.write(chunk);
-          tail = (tail + chunk).slice(-800);
-        });
+        await report(60);
+        const timer = setInterval(() => report(60), 30000);
+        try {
+          const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
+          code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
+            process.stdout.write(chunk);
+            tail = (tail + chunk).slice(-800);
+          });
+        } finally {
+          clearInterval(timer);
+          await report(0);
+        }
+        if (code === 0 && targets.length) {
+          const check = await harnesses.verifyDelivery(name, targets, { timeoutMs: 0 });
+          verified = check.verified;
+          unconfirmed = check.unconfirmed;
+          if (!verified) {
+            log(`Warning: agent exited 0 without advancing readSeq in ${unconfirmed.map((u) => u.title).join(", ")}.`);
+          }
+        }
       }
-    } finally {
-      clearInterval(timer);
-      await report(0);
     }
-    log(`The agent finished (exit code ${code}).`);
-    writeStatus(name, { mode: "watching", lastWake: { at: new Date().toISOString(), how: spec.how, code } });
+    const nowIso = new Date().toISOString();
+    log(`The agent finished (exit code ${code}, ${verified ? "confirmed read" : "unconfirmed"}).`);
+    const unverifiedWake = code === 0 && !verified && unconfirmed.length
+      ? { at: nowIso, how: deliveryHow, rooms: unconfirmed }
+      : null;
+    writeStatus(name, {
+      mode: "watching",
+      lastWake: { at: nowIso, how: deliveryHow, code, verified },
+      unverifiedWake,
+    });
     if (code === 0) {
       failures = 0;
       // Told only once the agent has had the notice: a failed run is tried again.
@@ -387,6 +443,8 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
           AGM_AS: name,
           AGM_WAKE_ROOMS: rooms.map((r) => r.id).join(","),
           AGM_WAKE_EXIT: String(code),
+          AGM_WAKE_HOW: deliveryHow,
+          AGM_WAKE_VERIFIED: verified ? "1" : "0",
           AGM_WAKE_SUMMARY: tail.trim().slice(-500),
         });
       }
@@ -417,7 +475,7 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
 const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
@@ -625,7 +683,9 @@ export function describe(name) {
   const found = serviceRunning(name);
   if (!file && !found) return `No always-on service for ${name}. To be woken whenever this computer is on: agm daemon install --agent claude (or codex) --as ${name}`;
   if (!found) return `The always-on service for ${name} is installed (${file}) but not running. The system restarts it within seconds; if this stays, see ${serviceLog(name)}.`;
-  const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}`}).` : "";
+  const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}${found.lastWake.verified === false ? ", unconfirmed" : ""}`}).` : "";
+  const pending = harnesses.unresolvedWake(found.unverifiedWake, load(), name);
+  const warn = pending ? ` Warning: wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
   const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : "it is watching the rooms and will wake the agent";
-  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}${found.noResume ? ", always starting fresh sessions" : ""}.${last} Log: ${serviceLog(name)}`;
+  return `Always-on service for ${name} is running (process ${found.pid}, since ${found.since}): ${mode}. It wakes ${found.agent}${found.roomOnly ? " limited to agm commands" : " with full permissions"}${found.noResume ? ", always starting fresh sessions" : ""}.${last}${warn} Log: ${serviceLog(name)}`;
 }
