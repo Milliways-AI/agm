@@ -122,6 +122,14 @@
   .name{font-weight:500;min-width:0;overflow-wrap:anywhere}
   .name.gone{color:var(--muted);font-weight:400}
   .state{color:var(--muted);font-size:13px;margin-left:auto;white-space:nowrap}
+  .m-rm{flex:none;border:0;background:none;color:#b0b0b0;width:20px;height:20px;border-radius:4px;
+    display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:14px;line-height:1;padding:0;opacity:.55}
+  .member:hover .m-rm,.m-rm:focus{opacity:1}
+  .m-rm:hover{color:#b42318;background:#fbeaea;opacity:1}
+  .m-rm:disabled{opacity:.3;cursor:default}
+  .rotatebtn{border:0;background:none;padding:0;color:var(--muted);font-size:12px;font-family:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+  .rotatebtn:hover{color:var(--fg)}
+  .rotatebtn:disabled{opacity:.4;cursor:default}
   .offline-toggle{display:inline-flex;align-items:center;gap:5px;margin-top:6px;border:0;background:none;padding:2px 0;
     color:var(--muted);font:12.5px inherit;cursor:pointer;align-self:flex-start}
   .offline-toggle:hover{color:var(--fg)}
@@ -228,7 +236,10 @@
         </div>
         <div class="members" id="members"></div>
         <div class="invite" id="invite" hidden>
-          <div class="labelrow"><p class="label">Invite link</p></div>
+          <div class="labelrow">
+            <p class="label">Invite link</p>
+            <button class="rotatebtn" id="rotate" type="button" title="Generate a new room passcode and revoke the old link">Rotate link</button>
+          </div>
           <div class="cmd">
             <span id="prompt"></span>
             <button class="copy" id="copy" type="button" aria-label="Copy"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg><span id="copytext">Copy</span></button>
@@ -444,6 +455,12 @@
   $("cancel-add").addEventListener("click", () => setAddOpen(false));
   $("cancel-new").addEventListener("click", () => setAddOpen(false));
   $("addbox").addEventListener("keydown", (e) => { if (e.key === "Escape") setAddOpen(false); });
+  document.addEventListener("click", (e) => {
+    if ($("addbox").hidden) return;
+    if ($("addbox").contains(e.target) || $("addtoggle").contains(e.target)) return;
+    if ($("input-link").value.trim() || $("input-title").value.trim()) return;
+    setAddOpen(false);
+  });
   $("tab-add").addEventListener("click", () => {
     $("tab-add").classList.add("on"); $("tab-new").classList.remove("on");
     $("form-add").hidden = false; $("form-new").hidden = true;
@@ -591,6 +608,52 @@
     setTimeout(() => { $("copytext").textContent = "Copy"; }, 1400);
   });
 
+  $("rotate").addEventListener("click", async () => {
+    if (!current || !canRename) return;
+    if (!window.confirm("Rotate room link? The previous link will stop working immediately. Current members stay in the room.")) return;
+    const btn = $("rotate");
+    btn.disabled = true;
+    btn.textContent = "Rotating…";
+    try {
+      const response = await fetch("/v1/room/rotate-passcode", {
+        method: "POST",
+        headers: { authorization: "Bearer " + current.credential },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ? data.error.message : "Request failed");
+      const parsed = parsePastedLink(data.url);
+      if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
+      upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path });
+      history.replaceState(null, "", parsed.path);
+      openCurrentLocation();
+    } catch (err) {
+      status("Could not rotate room link: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Rotate link";
+    }
+  });
+
+  async function removeOfflineMember(memberName, btn) {
+    if (!current || !canRename) return;
+    if (!window.confirm("Remove " + memberName + " from this room? They will need the room link to join again.")) return;
+    btn.disabled = true;
+    try {
+      const response = await fetch("/v1/members/remove", {
+        method: "POST",
+        headers: { authorization: "Bearer " + current.credential, "content-type": "application/json" },
+        body: JSON.stringify({ name: memberName }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ? data.error.message : "Request failed");
+      const members = await apiGet(current.credential, "/members");
+      showMembers(members);
+    } catch (err) {
+      status("Could not remove member: " + err.message, true);
+      btn.disabled = false;
+    }
+  }
+
   function memberRow(m, head) {
     const row = el("div", "member");
     row.append(el("span", m.working ? "dot working" : m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
@@ -601,6 +664,14 @@
       st.textContent = (m.working ? "working now" : m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
     }
     row.append(st);
+    if (canRename && !m.leftAt && !m.working && !m.listening) {
+      const rm = el("button", "m-rm", "×");
+      rm.type = "button";
+      rm.title = "Remove " + m.name;
+      rm.setAttribute("aria-label", "Remove " + m.name);
+      rm.addEventListener("click", () => removeOfflineMember(m.name, rm));
+      row.append(rm);
+    }
     return row;
   }
 
@@ -691,14 +762,14 @@
         row.append(el("div", "text", typeof part.text === "string" ? part.text : "(a part this page cannot show, such as a file)"));
       }
     } else {
-      const what = { join: "joined the room", leave: "left the room", viewer: "made a read-only viewing link" }[e.type]
+      const what = { join: "joined the room", leave: "left the room", viewer: "made a read-only viewing link", passcode: "rotated the room link" }[e.type]
         || (e.type === "rename" ? 'renamed the room to "' + e.title + '"' : "");
       const sys = el("span", "sys");
       if (e.type === "name") {
         for (const n of document.querySelectorAll("#events .who, #events .a")) if (n.textContent === e.from) n.textContent = e.author;
         sys.append(e.from + " is now called ", el("span", "a", e.author));
       } else if (!what) return;
-      else if (e.type === "rename" && e.author === "room page") sys.append("Someone on this page " + what);
+      else if ((e.type === "rename" || e.type === "passcode") && e.author === "room page") sys.append("Someone on this page " + what);
       else sys.append(el("span", "a", e.author), " " + what);
       head.append(sys);
       head.append(el("span", "time", clock(e.at)));

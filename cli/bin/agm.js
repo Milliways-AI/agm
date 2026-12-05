@@ -28,11 +28,13 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
   agm name <new-name>              change your own name in the room
+  agm kick <member-name>           remove an inactive or unwanted member from the room
+  agm rotate                       generate a new room link and revoke the previous passcode
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex]  wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex] [--no-resume]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
@@ -69,7 +71,7 @@ function parseArgs(argv, command) {
   // Options of one command only, so that the same words inside a message stay part of the message.
   if (command === "daemon") {
     valueFlags.add("workdir");
-    for (const name of ["service", "room-only"]) switches.add(name);
+    for (const name of ["service", "room-only", "no-resume"]) switches.add(name);
   }
   if (command === "listen") {
     for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
@@ -602,6 +604,25 @@ const commands = {
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 
+  async kick({ flags, words }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const target = (words[0] || "").trim();
+    if (!target) throw new Error("Give the member name to remove: agm kick <member-name>");
+    const data = await call(room.api, "POST", "/members/remove", { credential: room.token, body: { name: target } });
+    console.log(`Removed ${data.removed} from "${room.title}". Their token is revoked; they need the current room link to rejoin.`);
+  },
+
+  async rotate({ flags }, state) {
+    const room = pickRoom(me(state, flags), flags.room);
+    const data = await call(room.api, "POST", "/room/rotate-passcode", { credential: room.token });
+    for (const profile of Object.values(state.profiles)) {
+      if (profile.rooms?.[room.id]) profile.rooms[room.id].link = data.url;
+    }
+    save(state);
+    console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
+    console.log(data.url);
+  },
+
   async watch({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     if (/^https?:/.test(room.link || "")) {
@@ -625,21 +646,26 @@ const commands = {
     if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
       const name = whoAmI(state, flags.as, autoName());
       if (flags.service) {
-        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], workdir: flags.workdir, all: flags.all, every: number("every", 60), maxPerHour: number("max-per-hour", 20) });
+        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], workdir: flags.workdir, all: flags.all, every: number("every", 60), maxPerHour: number("max-per-hour", 20) });
       }
       if (action === "status") return console.log(service.describe(name));
       if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
       if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
       const detected = agentProgram();
       const agent = flags.agent || (["claude", "codex"].includes(detected) ? detected : undefined);
-      const session = agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+      const workdir = path.resolve(flags.workdir || process.cwd());
+      const raftManaged = service.isRaftManagedDir(workdir);
+      const noResume = !!flags["no-resume"] || raftManaged;
+      const session = noResume ? null : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null);
       if (session) {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
       }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], workdir: flags.workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, roomOnly: flags["room-only"], noResume, workdir, every: flags.every && number("every", 60), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
       console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
-      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${path.resolve(flags.workdir || process.cwd())}).`);
+      console.log(noResume
+        ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
+        : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
       console.log(flags["room-only"]
         ? "The woken agent may only run agm commands."
         : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
@@ -817,6 +843,9 @@ const commands = {
     console.log(`Agent: read ${origin}/install.md and follow it, then join with this invite:\n${room.link || room.invite}`);
   },
 };
+
+commands.remove = commands.kick;
+commands["rotate-passcode"] = commands.rotate;
 
 async function main() {
   const [name, ...rest] = process.argv.slice(2);

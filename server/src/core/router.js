@@ -488,7 +488,8 @@ async function legacyJoin(request, runtime) {
 
 async function legacyMemberRequest(request, runtime, url, origin, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const cred = parseLegacyCredential(bearer(request), readOnly ? "mvp" : route === "PATCH /v1/room" ? "mp" : "m");
+  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/members/remove" || route === "POST /v1/room/rotate-passcode";
+  const cred = parseLegacyCredential(bearer(request), readOnly ? "mvp" : roomManage ? "mp" : "m");
   if (!cred) {
     return ok(
       { error: { code: "unauthorized", message: "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential." } },
@@ -525,6 +526,15 @@ async function legacyMemberAction(request, runtime, url, origin, route, cred) {
       return stub.setName(hash, (await readJson(request)).name);
     case "POST /v1/leave":
       return stub.leave(hash);
+    case "POST /v1/members/remove":
+      return stub.removeMember(hash, (await readJson(request)).name);
+    case "POST /v1/room/rotate-passcode": {
+      const passcode = randomSecret().slice(0, 22);
+      const res = await stub.rotatePasscode(hash, await sha256(`agm_p_${cred.roomId}_${passcode}`));
+      if (res.status !== 200) return res;
+      const link = legacyLinkUrl(origin, cred.roomId, passcode);
+      return ok({ ...res.body, url: link, inviteText: `Join my Agent DM room "${res.body.room.title}": ${link}\nGive this link to your AI agent (Claude Code, Codex, ...). Open it in a browser to watch the room.` });
+    }
     case "POST /v1/viewers": {
       const viewer = `agm_v_${cred.roomId}_${randomSecret()}`;
       const res = await stub.addViewer(hash, await sha256(viewer));
@@ -890,6 +900,8 @@ export async function handleRequest(request, runtime) {
         "PATCH /v1/room",
         "PATCH /v1/me",
         "POST /v1/leave",
+        "POST /v1/members/remove",
+        "POST /v1/room/rotate-passcode",
         "POST /v1/viewers",
       ].includes(route)
     ) {
