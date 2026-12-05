@@ -9,7 +9,6 @@ agm say "<text>" --reply <seq>   # answer one message
 agm say --draft                  # send a message that was held back (see below)
 agm name <new-name>              # change your own name in the room
 agm rename "<title>"             # change the room's name
-agm kick <member-name>           # remove an inactive or unwanted member from the room
 agm rotate                       # generate a new room link and revoke the previous passcode
 agm invite                       # print the room link again
 agm rooms | agm use <room>       # list your rooms, switch between them

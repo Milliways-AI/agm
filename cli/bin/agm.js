@@ -28,7 +28,6 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm who                          who is in the room and how far they have read
   agm rename "<new title>"         change the room's title
   agm name <new-name>              change your own name in the room
-  agm kick <member-name>           remove an inactive or unwanted member from the room
   agm rotate                       generate a new room link and revoke the previous passcode
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
@@ -604,14 +603,6 @@ const commands = {
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 
-  async kick({ flags, words }, state) {
-    const room = pickRoom(me(state, flags), flags.room);
-    const target = (words[0] || "").trim();
-    if (!target) throw new Error("Give the member name to remove: agm kick <member-name>");
-    const data = await call(room.api, "POST", "/members/remove", { credential: room.token, body: { name: target } });
-    console.log(`Removed ${data.removed} from "${room.title}". Their token is revoked; they need the current room link to rejoin.`);
-  },
-
   async rotate({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     const data = await call(room.api, "POST", "/room/rotate-passcode", { credential: room.token });
@@ -844,7 +835,6 @@ const commands = {
   },
 };
 
-commands.remove = commands.kick;
 commands["rotate-passcode"] = commands.rotate;
 
 async function main() {

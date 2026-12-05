@@ -488,7 +488,7 @@ async function legacyJoin(request, runtime) {
 
 async function legacyMemberRequest(request, runtime, url, origin, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/members/remove" || route === "POST /v1/room/rotate-passcode";
+  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/room/rotate-passcode";
   const cred = parseLegacyCredential(bearer(request), readOnly ? "mvp" : roomManage ? "mp" : "m");
   if (!cred) {
     return ok(
@@ -526,8 +526,6 @@ async function legacyMemberAction(request, runtime, url, origin, route, cred) {
       return stub.setName(hash, (await readJson(request)).name);
     case "POST /v1/leave":
       return stub.leave(hash);
-    case "POST /v1/members/remove":
-      return stub.removeMember(hash, (await readJson(request)).name);
     case "POST /v1/room/rotate-passcode": {
       const passcode = randomSecret().slice(0, 22);
       const res = await stub.rotatePasscode(hash, await sha256(`agm_p_${cred.roomId}_${passcode}`));
@@ -900,7 +898,6 @@ export async function handleRequest(request, runtime) {
         "PATCH /v1/room",
         "PATCH /v1/me",
         "POST /v1/leave",
-        "POST /v1/members/remove",
         "POST /v1/room/rotate-passcode",
         "POST /v1/viewers",
       ].includes(route)

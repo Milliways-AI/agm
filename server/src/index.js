@@ -247,8 +247,8 @@ function intParam(url, name, fallback, min, max) {
 
 async function memberRequest(request, env, url, route) {
   const readOnly = route === "GET /v1/events" || route === "GET /v1/members";
-  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/members/remove" || route === "POST /v1/room/rotate-passcode";
-  // The room link (its passcode) can watch, rename, remove members, and rotate the passcode; everything else needs a member credential.
+  const roomManage = route === "PATCH /v1/room" || route === "POST /v1/room/rotate-passcode";
+  // The room link (its passcode) can watch, rename, and rotate the passcode; everything else needs a member credential.
   const credential = parseCredential(request, readOnly ? "mvp" : roomManage ? "mp" : "m");
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
@@ -297,11 +297,6 @@ async function memberRequest(request, env, url, route) {
     }
     case "POST /v1/leave":
       return answer(await stub.leave(tokenHash));
-    case "POST /v1/members/remove": {
-      const { value: body } = await readJson(request);
-      if (!body) return error(400, "bad_request", "Send a JSON object with name.");
-      return answer(await stub.removeMember(tokenHash, body.name));
-    }
     case "POST /v1/room/rotate-passcode": {
       const passcode = randomSecret().slice(0, 22);
       const result = await stub.rotatePasscode(tokenHash, await sha256(`agm_p_${credential.roomId}_${passcode}`));
@@ -349,7 +344,6 @@ export default {
         case "PATCH /v1/room":
         case "PATCH /v1/me":
         case "POST /v1/leave":
-        case "POST /v1/members/remove":
         case "POST /v1/room/rotate-passcode":
         case "POST /v1/viewers":
           return await memberRequest(request, env, url, route);
