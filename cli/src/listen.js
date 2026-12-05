@@ -20,6 +20,7 @@ import { call, ApiError, latestSeen, noteServerCli } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, save } from "./state.js";
+import { codexQueueAdd, antigravitySend } from "./harnesses.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 // Member names are [a-z0-9._-]; anything else is replaced so the name cannot leave the folder.
@@ -672,33 +673,36 @@ export async function listenStream(name, options) {
   }
 }
 
-// Codex: stay, and put each notice into the session we were started from.
-export async function listenResident(name, { thread, codex = "codex", watchPid, restore, ...options }) {
+// Codex or Antigravity App: stay resident and push each notice into the session we were started from.
+export async function listenResident(name, { thread, conversation, codex = "codex", watchPid, restore, ...options }) {
+  const isAntigravity = !!conversation;
+  const program = isAntigravity ? "antigravity" : "codex";
+  const targetId = isAntigravity ? conversation : thread;
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
-  const holder = claim(name, { thread });
+  const holder = claim(name, isAntigravity ? { conversation } : { thread });
   if (holder) return log(`Another listener is already running for ${name} (process ${holder.pid}). Stopping.`);
   const quit = onSignals(name);
   if (restore) {
     // Stop may have cleared intent while the upgrade was launching this child.
     // Leave the existing intent untouched so a concurrent stop always wins.
     const intent = wanted(name);
-    if (intent?.program !== "codex" || intent.session !== thread) return quit();
+    if (intent?.program !== program || intent.session !== targetId) return quit();
   } else {
-    want(name, { program: "codex", session: thread, ...(watchPid ? { hostPid: watchPid } : {}), options: keep(options) });
+    want(name, { program, session: targetId, ...(watchPid ? { hostPid: watchPid } : {}), options: keep(options) });
   }
-  log(`Listening for ${name}; waking Codex session ${thread}.`);
-  // The listener ends with the Codex program it was started under. Where that program could not be told,
+  log(`Listening for ${name}; waking ${isAntigravity ? "Antigravity conversation" : "Codex session"} ${targetId}.`);
+  // The listener ends with the host program it was started under. Where that program could not be told,
   // it ends after a day instead of staying for ever.
   const startedMs = Date.now();
   const guard = setInterval(() => {
     if (watchPid ? !alive(watchPid) : Date.now() - startedMs > 24 * 3600 * 1000) {
-      log(watchPid ? "The Codex session ended. Stopping." : "Listened for a day. Stopping; run agm listen again to go on.");
+      log(watchPid ? `The ${isAntigravity ? "Antigravity" : "Codex"} session ended. Stopping.` : "Listened for a day. Stopping; run agm listen again to go on.");
       quit(watchPid ? "session-ended" : "day");
     }
   }, 30000);
   guard.unref?.();
   const priorHold = readMemo(name).roomHold;
-  const outstanding = new Map(Object.entries(priorHold?.thread === thread ? priorHold.rooms || {} : {}));
+  const outstanding = new Map(Object.entries(priorHold?.thread === targetId ? priorHold.rooms || {} : {}));
 
   let failures = 0;
   for (;;) {
@@ -707,9 +711,35 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       log("Not in a room to listen to any more. Stopping.");
       return quit("no-room");
     }
-    // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false, inline: process.platform !== "win32" })], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
-    if (sent.status === 0) {
+    const text = hits.update
+      ? updateNotice(name, hits.update)
+      : notice(name, hits, { again: false, inline: process.platform !== "win32" });
+    let delivered = false;
+    let errText = "";
+    if (isAntigravity) {
+      const res = await antigravitySend(conversation, text);
+      delivered = !!res.ok;
+      errText = res.error || "";
+    } else {
+      // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
+      const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", text], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
+      if (sent.status === 0) {
+        delivered = true;
+      } else {
+        errText = (sent.stderr || sent.error?.message || "").trim();
+        // Fallback: if codex ran and rejected queueing (e.g. thread not loaded on the shared daemon),
+        // enqueue via `codex app-server` thread/queue/add.
+        if (!sent.error && errText) {
+          const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
+          if (viaRpc.ok) {
+            delivered = true;
+          } else if (viaRpc.error) {
+            errText = `${errText}; rpc fallback: ${viaRpc.error}`;
+          }
+        }
+      }
+    }
+    if (delivered) {
       failures = 0;
       if (hits.update) {
         // This process is the old agm; the session starts a new listener after updating.
@@ -722,7 +752,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       for (const hit of hits) {
         outstanding.set(hit.room.id, { seq: hit.events.at(-1).seq, until: Date.now() + 120000 });
       }
-      hits.memo.roomHold = { thread, rooms: Object.fromEntries(outstanding) };
+      hits.memo.roomHold = { thread: targetId, rooms: Object.fromEntries(outstanding) };
       writeMemo(name, hits.memo);
       log(`Queued a notice for ${hits.length} room(s).`);
     } else {
@@ -730,7 +760,7 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
       // Not delivered: forget having said it, so it is tried again.
       if (hits.update) writeMemo(name, { ...readMemo(name), updateTold: undefined });
 
-      log(`Could not wake the session (${(sent.stderr || sent.error?.message || "").trim().slice(0, 200)}).`);
+      log(`Could not wake the session (${errText.slice(0, 200)}).`);
       await sleep(Math.min(60000, 5000 * failures));
     }
   }
@@ -739,10 +769,10 @@ export async function listenResident(name, { thread, codex = "codex", watchPid, 
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
-export function startResident(script, name, { thread, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
+export function startResident(script, name, { thread, conversation, all, every = 20, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
   // A detached child cannot outlive Codex's per-command Linux PID namespace.
   // Check before touching a PID file: process IDs in this namespace are local.
-  if (process.platform === "linux") {
+  if (!conversation && process.platform === "linux") {
     let sandboxInit = [];
     try {
       sandboxInit = fs.readFileSync("/proc/1/cmdline", "utf8").split("\0");
@@ -756,7 +786,8 @@ export function startResident(script, name, { thread, all, every = 20, maxPerHou
   if (replace) stop(name);
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   const out = fs.openSync(logFile(name), "a", 0o600);
-  const args = [script, "listen", "--resident", "--as", name, "--thread", thread, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
+  const targetArgs = conversation ? ["--conversation", conversation] : ["--thread", thread];
+  const args = [script, "listen", "--resident", "--as", name, ...targetArgs, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
   if (all) args.push("--all");
   if (restore) args.push("--restore");
   if (watchPid) args.push("--watch-pid", String(watchPid));

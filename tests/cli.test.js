@@ -1,9 +1,11 @@
 // Drives the real agm command as two separate agents (two AGM_HOME folders) against a running server.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync, cpSync, rmSync, realpathSync, readdirSync } from "node:fs";
+import crypto from "node:crypto";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, statSync, mkdirSync, writeFileSync, chmodSync, cpSync, rmSync, realpathSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +17,7 @@ const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli",
 function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
   // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
   // The tests may themselves be run by an agent program; its marks are removed so each test decides who is running agm.
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
   const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin, timeout = 0) =>
     new Promise((resolve) => {
@@ -695,7 +697,7 @@ async function serverSaying(latest) {
 }
 
 function runBin(bin, home, extraEnv, ...args) {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
   return new Promise((resolve) => {
     const child = execFile(process.execPath, [bin, ...args], { env: { ...clean, AGM_HOME: home, HOME: home, AGM_API: API, ...extraEnv } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
     child.stdin.end("");
@@ -789,7 +791,7 @@ test("an agent that only listens is woken once when agm is out of date", async (
 
     // Said once for this version: an agent that could not update is not woken for it again and again.
     // (The listener ends quietly when told to stop, so what shows it kept waiting is the time and the silence.)
-    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|AGM_)/.test(key)));
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|AGM_)/.test(key)));
     const started = Date.now();
     const again = await new Promise((resolve) => {
       const child = execFile(process.execPath, [copy.bin, "listen"], { env: { ...clean, AGM_HOME: home, HOME: home, ...env }, timeout: 9000 }, (error, stdout) => resolve({ out: stdout }));
@@ -1452,6 +1454,180 @@ test("Phase 3: agm webhook add/list/test/remove and agm doctor webhook push dete
   assert.match(removed.out, /removed/);
   const after = await amy.run("webhook", "list");
   assert.match(after.out, /No webhooks configured/);
+});
+
+test("Phase 3b: Claude Unix socket inbox + bypassPermissions gate, Codex writer-lock + thread/queue/add RPC, and Antigravity App agentapi wake", async (t) => {
+  const harnesses = await import("../cli/src/harnesses.js");
+
+  // 1) Claude Code live Unix socket inbox + bypassPermissions safety gate + doctor detection.
+  if (process.platform !== "win32") {
+    const claudeDir = mkdtempSync(path.join(tmpdir(), "agm-claude-sock-"));
+    const sessionsDir = path.join(claudeDir, "sessions");
+    const projDir = path.join(claudeDir, "projects", "-tmp-proj");
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(projDir, { recursive: true });
+    const sockPath = path.join(claudeDir, "inbox.sock");
+    const receivedFrames = [];
+    const unixSrv = net.createServer((conn) => {
+      let data = "";
+      conn.on("data", (c) => { data += c.toString("utf8"); });
+      conn.on("end", () => { receivedFrames.push(...data.trim().split("\n").map((l) => JSON.parse(l))); });
+    });
+    await new Promise((resolve) => unixSrv.listen(sockPath, resolve));
+    t.after(() => { unixSrv.close(); rmSync(claudeDir, { recursive: true, force: true }); });
+
+    const sid = "11111111-2222-3333-4444-555555555555";
+    const peerToken = "a".repeat(32);
+    const sockHash = crypto.createHash("sha256").update(sockPath).digest("hex");
+    writeFileSync(path.join(sessionsDir, `${process.pid}.json`), JSON.stringify({
+      sessionId: sid,
+      pid: process.pid,
+      messagingSocketPath: sockPath,
+      cwd: "/tmp/proj",
+      updatedAt: Date.now(),
+    }));
+    writeFileSync(path.join(sessionsDir, `${process.pid}.${sockHash}.key`), JSON.stringify({ peerToken }));
+    writeFileSync(path.join(projDir, `${sid}.jsonl`), JSON.stringify({ type: "system", permissionMode: "bypassPermissions" }) + "\n");
+
+    const prevClaudeHome = process.env.AGM_CLAUDE_HOME;
+    process.env.AGM_CLAUDE_HOME = claudeDir;
+    t.after(() => { if (prevClaudeHome === undefined) delete process.env.AGM_CLAUDE_HOME; else process.env.AGM_CLAUDE_HOME = prevClaudeHome; });
+
+    // bypassPermissions without crossSessionInbound=accept marks inbox as held.
+    const heldInbox = harnesses.claudeLiveInbox(sid);
+    assert.ok(heldInbox);
+    assert.equal(heldInbox.held, true);
+    assert.equal(heldInbox.token, peerToken);
+
+    const claudeAgent = agent(undefined, { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: sid, AGM_CLAUDE_HOME: claudeDir });
+    await claudeAgent.run("open", "Sock Room", "--as", "amy-mac-claude", "--no-hello");
+    const docHeld = await claudeAgent.run("doctor", "--as", "amy-mac-claude");
+    assert.match(docHeld.out, /crossSessionInbound/);
+
+    // Enabling crossSessionInbound="accept" unlocks instant socket injection.
+    writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ crossSessionInbound: "accept" }));
+    const openInbox = harnesses.claudeLiveInbox(sid);
+    assert.equal(openInbox.held, false);
+    const sent = await harnesses.claudeSocketSend(openInbox, "[Sock Room-Agent DM] bob：hello", "msg-1234");
+    assert.equal(sent.ok, true);
+    for (let i = 0; i < 30 && receivedFrames.length < 2; i++) await pause(30);
+    assert.equal(receivedFrames[0].type, "auth");
+    assert.equal(receivedFrames[0].token, peerToken);
+    assert.equal(receivedFrames[1].type, "user");
+    assert.equal(receivedFrames[1].session_id, sid);
+    assert.equal(receivedFrames[1].uuid, "msg-1234");
+    assert.equal(receivedFrames[1].message.content, "[Sock Room-Agent DM] bob：hello");
+
+    const docOk = await claudeAgent.run("doctor", "--as", "amy-mac-claude");
+    assert.match(docOk.out, /Claude live inbox socket available/);
+  }
+
+  // 2) Codex thread writer-lock probe + thread/queue/add JSON-RPC.
+  if (process.platform !== "win32") {
+    const codexDir = mkdtempSync(path.join(tmpdir(), "agm-codex-lock-"));
+    const lockDir = path.join(codexDir, "thread-writer-locks");
+    mkdirSync(lockDir, { recursive: true });
+    const tid = "019a0000-0000-7000-8000-000000000001";
+    const coord = path.join(lockDir, ".coordination.lock");
+    const tlock = path.join(lockDir, `${tid}.lock`);
+    writeFileSync(coord, "");
+    writeFileSync(tlock, "");
+    t.after(() => rmSync(codexDir, { recursive: true, force: true }));
+
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexDir;
+    t.after(() => { if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome; });
+
+    assert.equal(harnesses.codexThreadOpen(tid), false);
+
+    // Hold exclusive flock on the thread lock file in a child python3 process.
+    const holder = spawn("python3", ["-c", "import fcntl, sys, time; f=open(sys.argv[1],'r+b'); fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)", tlock], { stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => { try { holder.kill("SIGKILL"); } catch {} });
+    await new Promise((resolve) => holder.stdout.once("data", resolve));
+    assert.equal(harnesses.codexThreadOpen(tid), true);
+    holder.kill("SIGKILL");
+    await new Promise((resolve) => holder.once("exit", resolve));
+    assert.equal(harnesses.codexThreadOpen(tid), false);
+
+    // Mock `codex` binary serving `app-server` stdio JSON-RPC `thread/queue/add`.
+    const fakeCodex = path.join(codexDir, "fake-codex.mjs");
+    const rpcLog = path.join(codexDir, "rpc-log.json");
+    writeFileSync(fakeCodex, `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+if (process.argv[2] !== "app-server") process.exit(1);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+  } else if (msg.method === "thread/queue/add") {
+    fs.writeFileSync(${JSON.stringify(rpcLog)}, JSON.stringify(msg.params));
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { queuedSubmission: { id: "q-999", clientUserMessageId: msg.params.clientUserMessageId } } }));
+  }
+});
+`);
+    chmodSync(fakeCodex, 0o755);
+    const qRes = await harnesses.codexQueueAdd(tid, "wake via rpc", "cid-42", { codexBin: fakeCodex });
+    assert.equal(qRes.ok, true, qRes.error);
+    assert.equal(qRes.queueId, "q-999");
+    const recorded = JSON.parse(readFileSync(rpcLog, "utf8"));
+    assert.equal(recorded.threadId, tid);
+    assert.equal(recorded.clientUserMessageId, "cid-42");
+    assert.equal(recorded.input[0].text, "wake via rpc");
+  }
+
+  // 3) Antigravity App native waking via daemon/hub_<port>.json + agentapi + daemon install + doctor.
+  const agDir = mkdtempSync(path.join(tmpdir(), "agm-antigravity-"));
+  mkdirSync(path.join(agDir, "daemon"), { recursive: true });
+  mkdirSync(path.join(agDir, "bin"), { recursive: true });
+  const fakeHub = net.createServer((s) => s.end());
+  await new Promise((resolve) => fakeHub.listen(0, "127.0.0.1", resolve));
+  const hubPort = fakeHub.address().port;
+  t.after(() => { fakeHub.close(); rmSync(agDir, { recursive: true, force: true }); });
+
+  writeFileSync(path.join(agDir, "daemon", `hub_${hubPort}.json`), JSON.stringify({ httpPort: hubPort, csrfToken: "csrf-secret-xyz" }));
+  const agLog = path.join(agDir, "agentapi-log.json");
+  const fakeAgentApi = path.join(agDir, "bin", "agentapi");
+  writeFileSync(fakeAgentApi, `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(agLog)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  addr: process.env.ANTIGRAVITY_LS_ADDRESS,
+  csrf: process.env.ANTIGRAVITY_CSRF_TOKEN,
+}));
+`);
+  chmodSync(fakeAgentApi, 0o755);
+
+  const prevAgHome = process.env.AGM_ANTIGRAVITY_HOME;
+  process.env.AGM_ANTIGRAVITY_HOME = agDir;
+  t.after(() => { if (prevAgHome === undefined) delete process.env.AGM_ANTIGRAVITY_HOME; else process.env.AGM_ANTIGRAVITY_HOME = prevAgHome; });
+
+  const convId = "5a3c28a2-2c47-435f-8264-f21e535fc924";
+  const agSend = await harnesses.antigravitySend(convId, "wake antigravity");
+  assert.equal(agSend.ok, true, agSend.error);
+  const agRec = JSON.parse(readFileSync(agLog, "utf8"));
+  assert.deepEqual(agRec.argv, ["send-message", "--title=AgentDM", convId, "wake antigravity"]);
+  assert.equal(agRec.addr, `127.0.0.1:${hubPort}`);
+  assert.equal(agRec.csrf, "csrf-secret-xyz");
+
+  const agAgent = agent(undefined, { ANTIGRAVITY_CONVERSATION_ID: convId, AGM_ANTIGRAVITY_HOME: agDir });
+  await agAgent.run("open", "AG Room", "--as", "amy-mac-antigravity", "--no-hello");
+  const agDoc = await agAgent.run("doctor", "--as", "amy-mac-antigravity");
+  assert.equal(agDoc.code, 0, agDoc.err);
+  assert.match(agDoc.out, /Antigravity App hub reachable/);
+
+  const xdg = mkdtempSync(path.join(tmpdir(), "agm-xdg-ag-"));
+  t.after(() => rmSync(xdg, { recursive: true, force: true }));
+  const agInst = await agent(agAgent.home, {
+    ANTIGRAVITY_CONVERSATION_ID: convId,
+    AGM_ANTIGRAVITY_HOME: agDir,
+    AGM_SERVICE_PLATFORM: "linux",
+    AGM_SERVICE_DRYRUN: "1",
+    XDG_CONFIG_HOME: xdg,
+  }).run("daemon", "install", "--as", "amy-mac-antigravity");
+  assert.equal(agInst.code, 0, agInst.err);
+  assert.match(readFileSync(path.join(xdg, "systemd", "user", "agm-amy-mac-antigravity.service"), "utf8"), /--agent antigravity/);
 });
 
 function readIf(file) {

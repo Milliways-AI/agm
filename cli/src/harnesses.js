@@ -1,0 +1,447 @@
+// Native harness integrations for zero-latency, conflict-free waking across Claude Code, Codex, and Antigravity App.
+// All helpers use only Node.js built-ins and gracefully degrade when a harness interface is absent.
+import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
+function readJsonLimited(filePath, maxBytes = 256 * 1024) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
+// 1. Claude Code live Unix socket inbox (~/.claude/sessions/<pid>.json)
+// ============================================================================
+
+export function claudeHome() {
+  return process.env.AGM_CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+}
+
+export function claudeCrossSessionAccepted() {
+  const settings = readJsonLimited(path.join(claudeHome(), "settings.json"), 512 * 1024);
+  return settings?.crossSessionInbound === "accept";
+}
+
+function claudeProjectSlug(cwd) {
+  return String(cwd || "").replace(/[^A-Za-z0-9]/g, "-");
+}
+
+function findClaudeTranscript(sessionId, cwd) {
+  const projects = path.join(claudeHome(), "projects");
+  if (cwd) {
+    const direct = path.join(projects, claudeProjectSlug(cwd), `${sessionId}.jsonl`);
+    if (fs.existsSync(direct)) return direct;
+  }
+  let entries = [];
+  try {
+    entries = fs.readdirSync(projects);
+  } catch {
+    return null;
+  }
+  let best = null;
+  for (const dirName of entries) {
+    const p = path.join(projects, dirName, `${sessionId}.jsonl`);
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) best = { path: p, mtimeMs: st.mtimeMs };
+    } catch {}
+  }
+  return best?.path || null;
+}
+
+// Checks whether the session's most recent permissionMode in its transcript is bypassPermissions.
+// Claude Code holds cross-session socket frames when bypassPermissions is active unless crossSessionInbound is "accept".
+export function claudeSessionBypassPermissions(sessionId, cwd) {
+  const file = findClaudeTranscript(sessionId, cwd);
+  if (!file) return false;
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, 128 * 1024);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    const text = buf.toString("utf8");
+    const matches = [...text.matchAll(/"permissionMode"\s*:\s*"([^"]+)"/g)];
+    if (!matches.length) return false;
+    return matches.at(-1)[1] === "bypassPermissions";
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function readClaudePeerToken(sessionsDir, pid, socketPath) {
+  const hash = crypto.createHash("sha256").update(socketPath).digest("hex");
+  const keyFile = readJsonLimited(path.join(sessionsDir, `${pid}.${hash}.key`), 64 * 1024);
+  const token = keyFile?.peerToken;
+  if (typeof token === "string" && token.length >= 16 && token.length <= 128 && /^[0-9a-f]+$/i.test(token)) {
+    return token;
+  }
+  return null;
+}
+
+// Returns live Claude Code Unix socket inbox metadata for `sessionId` (or newest live session if sessionId omitted).
+export function claudeLiveInbox(sessionId) {
+  if (process.platform === "win32") return null;
+  const sessionsDir = path.join(claudeHome(), "sessions");
+  let files = [];
+  try {
+    files = fs.readdirSync(sessionsDir);
+  } catch {
+    return null;
+  }
+  const want = sessionId ? String(sessionId).toLowerCase() : null;
+  let best = null;
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    const pid = Number(file.slice(0, -5));
+    if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) continue;
+    const rec = readJsonLimited(path.join(sessionsDir, file));
+    if (!rec || rec.pid !== pid || typeof rec.sessionId !== "string") continue;
+    const sid = rec.sessionId.toLowerCase();
+    if (want && sid !== want) continue;
+    const socketPath = rec.messagingSocketPath;
+    if (typeof socketPath !== "string" || !path.isAbsolute(socketPath)) continue;
+    try {
+      if (!fs.lstatSync(socketPath).isSocket()) continue;
+    } catch {
+      continue;
+    }
+    const updatedAt = Number(rec.updatedAt) || 0;
+    if (!best || updatedAt >= best.updatedAt) {
+      const cwd = typeof rec.cwd === "string" ? rec.cwd : null;
+      const held = claudeSessionBypassPermissions(sid, cwd) && !claudeCrossSessionAccepted();
+      best = {
+        sessionId: sid,
+        pid,
+        socket: socketPath,
+        token: readClaudePeerToken(sessionsDir, pid, socketPath),
+        cwd,
+        updatedAt,
+        held,
+      };
+    }
+  }
+  return best;
+}
+
+export function claudeSocketSend(inbox, text, msgId = crypto.randomUUID(), timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    if (!inbox?.socket) return resolve({ ok: false, error: "No Claude inbox socket." });
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(result);
+    };
+    const sock = net.createConnection(inbox.socket);
+    const timer = setTimeout(() => finish({ ok: false, error: "Claude socket send timed out." }), timeoutMs);
+    timer.unref?.();
+    sock.on("error", (err) => finish({ ok: false, error: err.message }));
+    sock.on("connect", () => {
+      let frames = "";
+      if (inbox.token) frames += JSON.stringify({ type: "auth", token: inbox.token }) + "\n";
+      frames += JSON.stringify({
+        type: "user",
+        session_id: inbox.sessionId,
+        uuid: msgId,
+        msg_id: msgId,
+        from: "Agent DM",
+        priority: "next",
+        message: { role: "user", content: text },
+      }) + "\n";
+      sock.end(frames, "utf8", () => {
+        // Give the peer a moment to accept before closing; resolve cleanly on close or short settle.
+        setTimeout(() => finish({ ok: true }), 100).unref?.();
+      });
+    });
+    sock.on("close", () => finish({ ok: true }));
+  });
+}
+
+// ============================================================================
+// 2. Codex thread writer-lock probe + thread/queue/add JSON-RPC
+// ============================================================================
+
+export function codexHome() {
+  return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+}
+
+// Non-blocking probe of ~/.codex/thread-writer-locks/<id>.lock.
+// Returns true if another Codex process currently holds the thread open, false if free, null if unknown.
+export function codexThreadOpen(threadId) {
+  if (process.platform === "win32") return null;
+  if (typeof threadId !== "string" || !/^[A-Za-z0-9-]{8,80}$/.test(threadId)) return null;
+  const lockDir = path.join(codexHome(), "thread-writer-locks");
+  const coordPath = path.join(lockDir, ".coordination.lock");
+  const threadPath = path.join(lockDir, `${threadId.toLowerCase()}.lock`);
+  if (!fs.existsSync(coordPath) || !fs.existsSync(threadPath)) return false;
+
+  // Use python3 fcntl.flock when available (standard on macOS & Linux) to acquire .coordination.lock
+  // briefly and test threadPath with LOCK_EX | LOCK_NB without creating any new files.
+  const py = spawnSync(
+    process.env.AGM_PYTHON_BIN || "python3",
+    [
+      "-c",
+      [
+        "import fcntl, sys, time",
+        "coord = open(sys.argv[1], 'r+b')",
+        "deadline = time.monotonic() + 1.5",
+        "while True:",
+        "  try:",
+        "    fcntl.flock(coord, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+        "    break",
+        "  except BlockingIOError:",
+        "    if time.monotonic() >= deadline: sys.exit(2)",
+        "    time.sleep(0.02)",
+        "try:",
+        "  f = open(sys.argv[2], 'r+b')",
+        "  try:",
+        "    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+        "    print('free')",
+        "  except BlockingIOError:",
+        "    print('open')",
+        "  finally:",
+        "    f.close()",
+        "except FileNotFoundError:",
+        "  print('free')",
+        "finally:",
+        "  coord.close()",
+      ].join("\n"),
+      coordPath,
+      threadPath,
+    ],
+    { encoding: "utf8", timeout: 3000 },
+  );
+  if (py.status === 0) {
+    const out = py.stdout.trim();
+    if (out === "open") return true;
+    if (out === "free") return false;
+  }
+  // Fallback to util-linux `flock -n` on Linux if python3 is unavailable.
+  const fl = spawnSync("flock", ["-n", threadPath, "true"], { encoding: "utf8", timeout: 2000 });
+  if (fl.status === 0) return false;
+  if (fl.status === 1) return true;
+  return null;
+}
+
+// Enqueue a message into any Codex thread (even if not currently loaded on the shared daemon)
+// using `codex app-server` JSON-RPC `thread/queue/add`.
+export function codexQueueAdd(threadId, text, clientId = crypto.randomUUID(), { codexBin = process.env.AGM_CODEX_BIN || "codex", timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let child;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child?.kill("SIGTERM"); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: "codex app-server thread/queue/add timed out." }), timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn(codexBin, ["app-server"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        shell: process.platform === "win32",
+      });
+    } catch (err) {
+      return finish({ ok: false, error: err.message });
+    }
+    let buf = "";
+    let stderr = "";
+    let sentQueue = false;
+    child.on("error", (err) => finish({ ok: false, error: err.message }));
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-400); });
+    child.on("exit", (code) => {
+      if (!settled) finish({ ok: false, error: stderr.trim() || `codex app-server exited (${code})` });
+    });
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id === 1 && !sentQueue) {
+          if (msg.error) return finish({ ok: false, error: msg.error.message || JSON.stringify(msg.error) });
+          sentQueue = true;
+          try {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+            child.stdin.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "thread/queue/add",
+                params: {
+                  threadId,
+                  clientUserMessageId: clientId,
+                  input: [{ type: "text", text, text_elements: [] }],
+                },
+              }) + "\n",
+            );
+          } catch (err) {
+            return finish({ ok: false, error: err.message });
+          }
+        } else if (msg.id === 2) {
+          if (msg.error) return finish({ ok: false, error: msg.error.message || JSON.stringify(msg.error) });
+          const q = msg.result?.queuedSubmission;
+          if (q?.clientUserMessageId === clientId && q?.id) {
+            return finish({ ok: true, queueId: String(q.id) });
+          }
+          return finish({ ok: false, error: "Unexpected thread/queue/add receipt from Codex." });
+        }
+      }
+    });
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { clientInfo: { name: "agm", version: "0.9.20" } },
+        }) + "\n",
+      );
+    } catch (err) {
+      finish({ ok: false, error: err.message });
+    }
+  });
+}
+
+// ============================================================================
+// 3. Antigravity App native waking (~/.gemini/antigravity/bin/agentapi)
+// ============================================================================
+
+export function antigravityHome() {
+  if (process.env.AGM_ANTIGRAVITY_HOME) return process.env.AGM_ANTIGRAVITY_HOME;
+  if (process.env.ANTIGRAVITY_APP_DATA_DIR) return process.env.ANTIGRAVITY_APP_DATA_DIR;
+  return path.join(os.homedir(), ".gemini", "antigravity");
+}
+
+export function antigravityAgentApi() {
+  if (process.env.AGM_ANTIGRAVITY_AGENTAPI && fs.existsSync(process.env.AGM_ANTIGRAVITY_AGENTAPI)) {
+    return process.env.AGM_ANTIGRAVITY_AGENTAPI;
+  }
+  const names = process.platform === "win32" ? ["agentapi.exe", "agentapi.cmd", "agentapi"] : ["agentapi"];
+  for (const name of names) {
+    const candidate = path.join(antigravityHome(), "bin", name);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function tcpReachable(port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    const done = (ok) => {
+      clearTimeout(t);
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    const t = setTimeout(() => done(false), timeoutMs);
+    t.unref?.();
+    sock.on("connect", () => done(true));
+    sock.on("error", () => done(false));
+  });
+}
+
+export async function antigravityHub() {
+  const daemonDir = path.join(antigravityHome(), "daemon");
+  let entries = [];
+  try {
+    entries = fs.readdirSync(daemonDir)
+      .filter((n) => n.startsWith("hub_") && n.endsWith(".json"))
+      .map((n) => {
+        const full = path.join(daemonDir, n);
+        try {
+          return { path: full, mtimeMs: fs.statSync(full).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    const data = readJsonLimited(entry.path, 64 * 1024);
+    const port = Number(data?.httpPort);
+    const token = typeof data?.csrfToken === "string" && data.csrfToken ? data.csrfToken : null;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) continue;
+    if (await tcpReachable(port)) {
+      return { address: `127.0.0.1:${port}`, token };
+    }
+  }
+  return null;
+}
+
+export async function antigravitySend(conversationId, text, { timeoutMs = 20000 } = {}) {
+  if (typeof conversationId !== "string" || !/^[A-Za-z0-9-]{8,80}$/.test(conversationId)) {
+    return { ok: false, error: "Invalid Antigravity conversation id." };
+  }
+  const hub = await antigravityHub();
+  if (!hub) return { ok: false, error: "Antigravity App hub is not running." };
+  const exe = antigravityAgentApi();
+  if (!exe) return { ok: false, error: "Antigravity agentapi binary not found." };
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const child = spawn(exe, ["send-message", "--title=AgentDM", conversationId, text], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-400); });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      finish({ ok: false, error: "agentapi send-message timed out." });
+    }, timeoutMs);
+    timer.unref?.();
+    child.on("error", (err) => finish({ ok: false, error: err.message }));
+    child.on("exit", (code) => {
+      if (code === 0) finish({ ok: true });
+      else finish({ ok: false, error: stderr.trim() || `agentapi exited (${code})` });
+    });
+  });
+}

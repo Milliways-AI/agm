@@ -15,6 +15,7 @@ import * as listening from "../src/listen.js";
 import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
+import * as harnesses from "../src/harnesses.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -33,7 +34,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm say --draft                  send the message that was held back because others had spoken
   agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex|gemini|opencode | --run "<cmd>"] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
+  agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --run "<cmd>"] [--no-resume] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]  server-side HTTP push for cloud/serverless agents
   agm webhook list | agm webhook test <id> | agm webhook remove <id>
@@ -78,7 +79,7 @@ function parseArgs(argv, command) {
     for (const name of ["service", "room-only", "no-resume"]) switches.add(name);
   }
   if (command === "listen") {
-    for (const name of ["thread", "watch-pid"]) valueFlags.add(name);
+    for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
   }
   if (command === "web") switches.add("no-open");
@@ -698,7 +699,9 @@ const commands = {
       const workdir = path.resolve(flags.workdir || process.cwd());
       const raftManaged = service.isRaftManagedDir(workdir);
       const noResume = !!flags["no-resume"] || raftManaged;
-      const session = noResume ? null : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null);
+      const session = noResume
+        ? null
+        : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : agent === "antigravity" ? process.env.ANTIGRAVITY_CONVERSATION_ID : null);
       if (session) {
         const prior = listening.wanted(name);
         if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
@@ -708,7 +711,7 @@ const commands = {
       if (runCmd) {
         console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
       } else {
-        const supportsResume = agent === "claude" || agent === "codex";
+        const supportsResume = agent === "claude" || agent === "codex" || agent === "antigravity";
         console.log(noResume || !supportsResume
           ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
           : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
@@ -749,6 +752,7 @@ const commands = {
       const always = service.installedFile(name) || service.serviceRunning(name) ? `\n${service.describe(name)}` : "";
       if (!found) return console.log(listenGone(name, state) + always);
       if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.${always}`);
+      if (found.conversation) return console.log(`Listening for ${name} (process ${found.pid}, waking Antigravity conversation ${found.conversation}). Log: ${listening.logFile(name)}${always}`);
       return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + always);
     }
     if (process.env.AGM_WOKEN_BY_SERVICE && !flags.resident && !flags.stream) {
@@ -757,8 +761,8 @@ const commands = {
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.stream) return listening.listenStream(name, options);
     if (flags.resident) {
-      if (!flags.thread) throw new Error("--resident needs --thread <Codex session id>.");
-      return listening.listenResident(name, { ...options, thread: flags.thread, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
+      if (!flags.thread && !flags.conversation) throw new Error("--resident needs --thread <Codex session id> or --conversation <Antigravity conversation id>.");
+      return listening.listenResident(name, { ...options, thread: flags.thread, conversation: flags.conversation, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
     }
     // Inside Codex a command cannot wake the session by ending, so a listener is left running that can.
     const thread = flags.thread || (agentProgram() === "codex" ? process.env.CODEX_THREAD_ID : undefined);
@@ -771,6 +775,18 @@ const commands = {
       const pid = listening.startResident(script, name, { ...options, thread, watchPid: codexPid() });
       console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, this session is woken with a short notice; you do not need to check the room yourself.`);
       console.log(`Stop this listener before closing a window backed by a shared Codex app-server: agm listen --stop --as ${name}`);
+      return;
+    }
+    // Antigravity App: if a conversation id + live Antigravity hub/agentapi are available, run a resident listener that wakes it directly.
+    const conversation = flags.conversation || (agentProgram() === "antigravity" && process.env.ANTIGRAVITY_CONVERSATION_ID && harnesses.antigravityAgentApi() && (await harnesses.antigravityHub()) ? process.env.ANTIGRAVITY_CONVERSATION_ID : undefined);
+    if (conversation) {
+      const rooms = Object.values(state.profiles[name].rooms);
+      if (!rooms.length) throw new Error('You are not in any room. Join one with: agm join "<room link>"');
+      await call(rooms[0].api, "GET", "/members", { credential: rooms[0].token, timeoutSeconds: 15 });
+      const script = fileURLToPath(new URL(import.meta.url));
+      const pid = listening.startResident(script, name, { ...options, conversation });
+      console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, Antigravity conversation ${conversation} is woken directly via agentapi.`);
+      console.log(`Stop this listener any time: agm listen --stop --as ${name}`);
       return;
     }
     // Which program and session listens: only that session is later asked to listen again.
@@ -1033,6 +1049,17 @@ const commands = {
     if (host === "claude" && hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
       warn("Claude Code >= 2.1.296 supports native zero-gap wake hooks -> run: agm hooks install claude");
     }
+    if (host === "claude") {
+      const inbox = harnesses.claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
+      if (inbox && !inbox.held) ok(`Claude live inbox socket available (pid ${inbox.pid})`);
+      else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> add "crossSessionInbound": "accept" to ~/.claude/settings.json for instant socket wakes');
+    }
+    if (host === "antigravity") {
+      const hub = await harnesses.antigravityHub();
+      const apiExe = harnesses.antigravityAgentApi();
+      if (hub && apiExe) ok(`Antigravity App hub reachable (${hub.address}, agentapi ready)`);
+      else warn("Antigravity App hub or agentapi not found -> open Antigravity App to enable direct conversation wakes");
+    }
 
     const names = flags.as || process.env.AGM_AS
       ? [whoAmI(state, flags.as, autoName())]
@@ -1048,7 +1075,14 @@ const commands = {
       const daemonRun = service.serviceRunning(name);
       const daemonFile = service.installedFile(name);
       if (sessionRun) {
-        ok(`${name}: session listener running (pid ${sessionRun.pid}${sessionRun.thread ? `, Codex ${sessionRun.thread}` : sessionRun.stream ? ", stream" : ""})`);
+        const detail = sessionRun.thread
+          ? `, Codex ${sessionRun.thread}`
+          : sessionRun.conversation
+            ? `, Antigravity ${sessionRun.conversation}`
+            : sessionRun.stream
+              ? ", stream"
+              : "";
+        ok(`${name}: session listener running (pid ${sessionRun.pid}${detail})`);
       }
       if (daemonRun) {
         ok(`${name}: always-on service running (pid ${daemonRun.pid}, mode ${daemonRun.mode || "watching"}, ${daemonRun.agent})`);

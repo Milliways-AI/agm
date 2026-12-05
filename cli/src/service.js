@@ -19,6 +19,7 @@ import path from "node:path";
 import { call } from "./api.js";
 import { load } from "./state.js";
 import * as listening from "./listen.js";
+import * as harnesses from "./harnesses.js";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
@@ -131,12 +132,13 @@ export function isRaftManagedDir(cwd) {
 export function ownSession(name, agent) {
   const intent = listening.wanted(name);
   if (!intent?.session || intent.program !== agent || !/^[A-Za-z0-9-]{8,80}$/.test(intent.session)) return null;
+  if (agent === "antigravity") return { session: intent.session, cwd: null };
   const cwd = agent === "claude" ? findClaude(intent.session) : agent === "codex" ? findCodex(intent.session) : null;
   if (!cwd || !fs.existsSync(cwd) || isRaftManagedDir(cwd)) return null;
   return { session: intent.session, cwd };
 }
 
-export const SUPPORTED_AGENTS = ["claude", "codex", "gemini", "opencode"];
+export const SUPPORTED_AGENTS = ["claude", "codex", "gemini", "opencode", "antigravity"];
 
 // What to run for one wake: { command, args, cwd, how }.
 export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
@@ -161,6 +163,9 @@ export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
   }
   if (agent === "opencode") {
     return { command: process.env.AGM_OPENCODE_BIN || "opencode", agent: "opencode", args: ["run"], notice: "last", cwd, how: "new session" };
+  }
+  if (agent === "antigravity") {
+    return { agent: "antigravity", direct: true, session: own?.session || null, cwd, how: own ? `antigravity ${own.session}` : "antigravity" };
   }
   throw new Error(`Say which agent the service wakes: --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
 }
@@ -305,11 +310,64 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     let code;
     let tail = "";
     try {
-      const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
-      code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
-        process.stdout.write(chunk);
-        tail = (tail + chunk).slice(-800);
-      });
+      // 1) Antigravity App: deliver directly to the conversation via local agentapi.
+      if (!run && agent === "antigravity") {
+        if (!own?.session) {
+          log("No Antigravity conversation recorded for this agent; cannot deliver wake.");
+          code = 1;
+        } else {
+          const res = await harnesses.antigravitySend(own.session, text);
+          if (res.ok) {
+            log(`Delivered wake to Antigravity conversation ${own.session}.`);
+            code = 0;
+          } else {
+            log(`Could not wake Antigravity conversation ${own.session}: ${res.error || "unknown error"}.`);
+            code = 1;
+          }
+        }
+      }
+      // 2) Claude Code: if the target session is ALREADY live with a Unix inbox socket (and not held by bypassPermissions),
+      // inject the content-free wake notice straight into the live session instead of spawning a new CLI process.
+      if (code === undefined && !run && agent === "claude" && !noResume && own?.session) {
+        const inbox = harnesses.claudeLiveInbox(own.session);
+        if (inbox && !inbox.held) {
+          const res = await harnesses.claudeSocketSend(inbox, text);
+          if (res.ok) {
+            log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}).`);
+            code = 0;
+          }
+        } else if (inbox?.held) {
+          log(`Live Claude session ${own.session} is in bypassPermissions without crossSessionInbound="accept"; falling back to CLI resume.`);
+        }
+      }
+      // 3) Codex: probe ~/.codex/thread-writer-locks/<id>.lock before spawning `codex exec resume`.
+      // If another Codex process currently holds this thread open, queue safely instead of colliding.
+      if (code === undefined && !run && agent === "codex" && !noResume && own?.session) {
+        if (harnesses.codexThreadOpen(own.session) === true) {
+          const codexBin = process.env.AGM_CODEX_BIN || "codex";
+          const q = spawnSync(codexBin, ["queue", "--thread", own.session, "--message", text], { encoding: "utf8", timeout: 30000, windowsHide: true, shell: process.platform === "win32" });
+          if (q.status === 0) {
+            log(`Codex thread ${own.session} is open in another process; queued wake safely via codex queue.`);
+            code = 0;
+          } else {
+            const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
+            if (rpc.ok) {
+              log(`Codex thread ${own.session} is open in another process; queued wake safely via thread/queue/add.`);
+              code = 0;
+            } else {
+              log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || "unknown"}); skipping resume to avoid write collision.`);
+              code = 1;
+            }
+          }
+        }
+      }
+      if (code === undefined) {
+        const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
+        code = await runOnce(spec, text, { ...auth, AGM_AS: name, AGM_WOKEN_BY_SERVICE: run ? "command" : roomOnly ? "room" : "full" }, (chunk) => {
+          process.stdout.write(chunk);
+          tail = (tail + chunk).slice(-800);
+        });
+      }
     } finally {
       clearInterval(timer);
       await report(0);
@@ -359,7 +417,7 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
 const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
