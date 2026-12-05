@@ -43,13 +43,13 @@ const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop"
 const MARK = "agm.js\" hook";
 
 const isOurs = (group) => (group.hooks || []).some((h) => typeof h?.command === "string" && h.command.includes(MARK));
-const isOursFor = (group, as) =>
-  (group.hooks || []).some(
-    (h) =>
-      typeof h?.command === "string" &&
-      h.command.includes(MARK) &&
-      (!as || h.command.includes(` --as ${as}`) || h.command.endsWith(` --as ${as}`)),
+const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const isOursFor = (group, as) => {
+  const re = as ? new RegExp(` --as ${escRe(as)}(?:$|\\s)`) : null;
+  return (group.hooks || []).some(
+    (h) => typeof h?.command === "string" && h.command.includes(MARK) && (!re || re.test(h.command)),
   );
+};
 
 function readSettings(file) {
   try {
@@ -137,7 +137,7 @@ function hasWakeIn(file, name) {
 
 function writeSettings(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.agm.tmp`;
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
   fs.renameSync(tmp, file);
 }
@@ -150,7 +150,8 @@ function pickHosts(names) {
 }
 
 export function claudeSupportsRewake() {
-  const raw = process.env.AGM_CLAUDE_VERSION || spawnSync("claude", ["--version"], { encoding: "utf8", timeout: 3000 }).stdout || "";
+  const bin = process.env.AGM_CLAUDE_BIN || "claude";
+  const raw = process.env.AGM_CLAUDE_VERSION || spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000, windowsHide: true, shell: process.platform === "win32" }).stdout || "";
   const version = /^(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
   return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
 }
@@ -164,7 +165,9 @@ export function install(names, as, { workdir } = {}) {
     const rewake = host === "claude" && claudeSupportsRewake();
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
-      const groups = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((group) => !isOurs(group));
+      const existing = Array.isArray(hooks[event]) ? hooks[event] : [];
+      // Only replace hooks belonging to `as` (so sibling agents sharing ~/.codex/hooks.json never wipe each other).
+      const groups = existing.filter((group) => !(as ? isOursFor(group, as) : isOurs(group)));
       groups.push({ matcher: "", hooks: [handler] });
       if (rewake) groups.at(-1).hooks.push({ ...handler, command: handler.command + " rewake", async: true, asyncRewake: true, timeout: 604800 });
       hooks[event] = groups;
@@ -239,8 +242,9 @@ export async function run(state, as, { format, restart, rewake } = {}) {
       try {
         const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 6 });
         if (data.unread > 0) {
-          const from = (data.unreadFrom || []).join(", ");
-          waiting.push(`room ${room.id}: ${data.unread} unread${from ? ` from ${from}` : ""} · read with: agm catchup --as ${name} --room ${room.id}`);
+          const safeId = /^[a-z0-9_-]{4,40}$/i.test(room.id) ? room.id : "room";
+          const from = (data.unreadFrom || []).filter((n) => typeof n === "string" && /^[a-z0-9._-]{1,40}$/i.test(n)).join(", ");
+          waiting.push(`room ${safeId}: ${data.unread} unread${from ? ` from ${from}` : ""} · read with: agm catchup --as ${name} --room ${safeId}`);
         }
       } catch {
         // unreachable or no longer a member: say nothing

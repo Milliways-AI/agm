@@ -1,13 +1,15 @@
 // OAuth 2.1 Authorization Server + Protected Resource Metadata for Agent DM MCP.
 // Supports RFC 9728 (PRM), RFC 8414 (AS Metadata), RFC 7591 (DCR), CIMD, PKCE S256, and Refresh Token rotation.
-import { checkName } from "./room.js";
+import { LIMITS, checkName } from "./room.js";
 import {
   constantTimeEqual,
   parseRoomLink,
   randomBase64Url,
+  readBoundedText,
   requestOrigin,
   sha256Base64Url,
   sha256Hex,
+  validateCallbackUrl,
 } from "./mcp-crypto.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
@@ -84,15 +86,19 @@ async function resolveClient(env, clientId) {
   // Client ID Metadata Document (CIMD): https:// URL pointing to client JSON metadata
   if (clientId.startsWith("https://")) {
     try {
-      const u = new URL(clientId);
-      if (u.username || u.password || u.hash || !u.pathname || u.pathname === "/") return null;
-      const res = await fetch(clientId, {
+      const safeUrl = validateCallbackUrl(clientId, { allowLocal: false });
+      const u = new URL(safeUrl);
+      if (!u.pathname || u.pathname === "/") return null;
+      const res = await fetch(safeUrl, {
         headers: { accept: "application/json" },
         redirect: "manual",
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok || (res.status >= 300 && res.status < 400)) return null;
-      const doc = await res.json();
+      if (!res.ok || (res.status >= 300 && res.status < 400)) {
+        try { await res.body?.cancel(); } catch {}
+        return null;
+      }
+      const doc = JSON.parse(await readBoundedText(res, 64 * 1024));
       if (!doc || doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
       const redirectUris = doc.redirect_uris.filter(isValidRedirectUri);
       if (!redirectUris.length) return null;
@@ -151,7 +157,10 @@ export async function handleRegister(request, env) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: OAUTH_CORS });
   if (request.method !== "POST") return oauthError("invalid_request", "Use POST to register a client.", 405);
 
-  if (!(await limiter(env, `oauth_reg:${clientIp(request)}`).allow(60, HOUR))) {
+  // Cloud MCP platforms (ChatGPT/Claude.ai/WorkBuddy) call DCR per new user from shared egress IPs;
+  // keep a generous ceiling so real onboarding traffic is never throttled while still bounding abuse.
+  const regCap = Math.max(1, Number(env.OAUTH_REG_PER_HOUR) || 3000);
+  if (!(await limiter(env, `oauth_reg:${clientIp(request)}`).allow(regCap, HOUR))) {
     return oauthError("invalid_client_metadata", "Too many client registrations from this address.", 429);
   }
 
@@ -313,8 +322,12 @@ export async function handleAuthorize(request, env, url) {
   if (request.method === "GET") {
     params = Object.fromEntries(url.searchParams.entries());
   } else if (request.method === "POST") {
-    const form = await request.formData();
-    params = Object.fromEntries([...form.entries()].map(([k, v]) => [k, typeof v === "string" ? v : ""]));
+    try {
+      const form = await request.formData();
+      params = Object.fromEntries([...form.entries()].map(([k, v]) => [k, typeof v === "string" ? v : ""]));
+    } catch {
+      return oauthError("invalid_request", "Expected application/x-www-form-urlencoded or multipart/form-data body.", 400);
+    }
   } else {
     return oauthError("invalid_request", "Use GET or POST.", 405);
   }
@@ -395,6 +408,16 @@ export async function handleAuthorize(request, env, url) {
     });
   }
 
+  if (rawLines.length > 20) {
+    return renderConsentPage({
+      clientName: client.clientName,
+      params,
+      memberName,
+      roomLinks: params.room_links || "",
+      errorMsg: "You can authorize at most 20 room links at once.",
+    });
+  }
+
   const parsedLinks = [];
   const seenIds = new Set();
   for (const line of rawLines) {
@@ -414,6 +437,18 @@ export async function handleAuthorize(request, env, url) {
     }
   }
 
+  // Enforce the same wrong-try limit as /v1/join so OAuth authorize cannot be used to brute-force room passcodes.
+  const wrongCap = Math.max(1, Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour);
+  if (parsedLinks.length > 0 && (await limiter(env, `wrong:${clientIp(request)}`).count(HOUR)) >= wrongCap) {
+    return renderConsentPage({
+      clientName: client.clientName,
+      params,
+      memberName,
+      roomLinks: params.room_links || "",
+      errorMsg: "Too many wrong credentials from this address. Try again in an hour.",
+    });
+  }
+
   // Join each requested room right now and collect member credentials.
   const joinedRooms = [];
   for (const link of parsedLinks) {
@@ -428,7 +463,14 @@ export async function handleAuthorize(request, env, url) {
       for (const prev of joinedRooms) {
         await roomStub(env, prev.roomId).leave(await sha256Hex(prev.memberToken)).catch(() => {});
       }
-      const msg = result.body?.error?.message || `Could not join room ${link.number}.`;
+      if (result.status === 401 || result.status === 404) {
+        await limiter(env, `wrong:${clientIp(request)}`).allow(wrongCap, HOUR);
+      }
+      // Collapse 404/401 into one identical error message so room numbers cannot be enumerated.
+      const msg =
+        result.status === 401 || result.status === 404
+          ? "That room link did not work. Ask for a fresh room link."
+          : result.body?.error?.message || `Could not join room ${link.number}.`;
       return renderConsentPage({
         clientName: client.clientName,
         params,
@@ -502,18 +544,28 @@ export async function handleToken(request, env) {
   const clientId = basic?.clientId || body.client_id || "";
   const clientSecret = basic?.clientSecret || body.client_secret || "";
   const grantType = body.grant_type || "";
+  // Never put a tight per-IP cap in front of valid cloud OAuth exchanges (ChatGPT/Claude.ai/WorkBuddy
+  // share egress IPs and client_ids across many users). Rate-limit per auth code / refresh token,
+  // and only charge an IP failure bucket on invalid client auth.
+  const badKey = `oauth_tok_bad:${clientIp(request)}`;
+  const failBadClient = async (desc) => {
+    if (!(await limiter(env, badKey).allow(600, HOUR))) {
+      return oauthError("invalid_request", "Too many invalid token requests. Try again later.", 429);
+    }
+    return oauthError("invalid_client", desc, 401);
+  };
 
-  if (!clientId) return oauthError("invalid_client", "client_id is required.", 401);
+  if (!clientId) return failBadClient("client_id is required.");
   const client = await resolveClient(env, clientId);
-  if (!client) return oauthError("invalid_client", "Unknown client_id.", 401);
+  if (!client) return failBadClient("Unknown client_id.");
 
   if (client.authMethod !== "none") {
     if (!clientSecret || !client.clientSecretHash) {
-      return oauthError("invalid_client", "Client authentication failed.", 401);
+      return failBadClient("Client authentication failed.");
     }
     const providedHash = await sha256Hex(clientSecret);
     if (!constantTimeEqual(providedHash, client.clientSecretHash)) {
-      return oauthError("invalid_client", "Client authentication failed.", 401);
+      return failBadClient("Client authentication failed.");
     }
   }
 
@@ -523,6 +575,9 @@ export async function handleToken(request, env) {
     const codeVerifier = body.code_verifier || "";
     if (!code || !redirectUri || !codeVerifier) {
       return oauthError("invalid_request", "code, redirect_uri, and code_verifier are required.");
+    }
+    if (!(await limiter(env, `oauth_code:${await sha256Hex(code)}`).allow(20, HOUR))) {
+      return oauthError("invalid_request", "Too many token attempts for this authorization code.", 429);
     }
 
     const record = await authStore(env).consumeCode(await sha256Hex(code));
@@ -568,6 +623,9 @@ export async function handleToken(request, env) {
   if (grantType === "refresh_token") {
     const refreshToken = body.refresh_token || "";
     if (!refreshToken) return oauthError("invalid_request", "refresh_token is required.");
+    if (!(await limiter(env, `oauth_rt:${await sha256Hex(refreshToken)}`).allow(60, HOUR))) {
+      return oauthError("invalid_request", "Too many refresh attempts for this token. Try again later.", 429);
+    }
 
     const newAccessToken = `agm_mcp_${randomBase64Url(32)}`;
     const newRefreshToken = `agm_rt_${randomBase64Url(32)}`;

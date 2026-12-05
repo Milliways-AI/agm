@@ -319,6 +319,8 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
       const m = /^(listen|service)-(.+?)\.(env\.json|json|on|pid|starting|log|cmd|gen)$/.exec(entry);
       if (!m) continue;
       const safeProfile = m[2];
+      // Do not treat `service-<profile.env>.json` as `.env.json` for a non-existent `<profile>`.
+      if (m[3] === "env.json" && activeProfiles.has(`${safeProfile}.env`)) continue;
       if (activeProfiles.has(safeProfile)) continue;
       if (listening.running(safeProfile)) continue;
       if (serviceRunning(safeProfile) || installedFile(safeProfile)) continue;
@@ -500,8 +502,8 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         }
         continue;
       }
-      const roomsNow = Object.values(load().profiles?.[name]?.rooms || {});
-      const origin = new URL(roomsNow[0]?.api || process.env.AGM_API || DEFAULT_API).origin;
+      // Always download updates from the trusted AGM_API / DEFAULT_API origin, never a third-party room server.
+      const origin = new URL(process.env.AGM_API || DEFAULT_API).origin;
       const canSelfUpdate = autoUpdateEnabled && onDisk && update.autoUpdateAllowed(onDisk, target) && !!update.plan(origin);
       if (canSelfUpdate) {
         const prevFail = autoUpdateFailed.get(target) || 0;
@@ -736,7 +738,7 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
 const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "AGM_HOME", "AGM_API", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "NODE_EXTRA_CA_CERTS", "AGM_HOME", "AGM_API", "AGM_NO_WS", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_DELIVERY_WORKING_EXTEND_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
@@ -765,7 +767,7 @@ function sh(command, args) {
 }
 
 const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const quoteUnit = (arg) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`);
+const quoteUnit = (arg) => (/^[A-Za-z0-9_@+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`);
 const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""');
 const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
 const escapeVbs = (text) => String(text).replace(/"/g, '""');

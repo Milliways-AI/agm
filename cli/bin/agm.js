@@ -16,6 +16,9 @@ import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
+import { syncBrowserSidebar } from "../src/browser.js";
+import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
+import { agentProgram, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -58,7 +61,9 @@ agents share this computer account and agm cannot tell which one you are, add --
 
 // Node's fetch ignores HTTPS_PROXY unless NODE_USE_ENV_PROXY is set at startup (Node 22.21+ / 24.5+).
 // People behind a proxy would otherwise only see a timeout, so start again with it switched on.
-function restartBehindProxy() {
+// Uses async spawn (not spawnSync) so SIGTERM/SIGINT/SIGHUP are forwarded immediately to the child,
+// avoiding orphan listeners or services when the outer wrapper is stopped.
+async function restartBehindProxy() {
   const env = process.env;
   const proxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
   if (!proxy || env.NODE_USE_ENV_PROXY) return;
@@ -67,8 +72,25 @@ function restartBehindProxy() {
   if (!supported) return;
   // Node labels its proxy support experimental and says so on every run; that one notice is silenced.
   const args = ["--disable-warning=UNDICI-EHPA", ...process.argv.slice(1)];
-  const child = spawnSync(process.execPath, args, { stdio: "inherit", env: { ...env, NODE_USE_ENV_PROXY: "1" } });
-  process.exit(child.status ?? 1);
+  await new Promise((resolve) => {
+    const child = spawn(process.execPath, args, {
+      stdio: "inherit",
+      windowsHide: true,
+      env: { ...env, NODE_USE_ENV_PROXY: "1" },
+    });
+    const forward = (sig) => {
+      try { child.kill(sig); } catch {}
+    };
+    const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
+    for (const sig of signals) process.on(sig, forward);
+    const finish = (code) => {
+      for (const sig of signals) process.off(sig, forward);
+      resolve();
+      process.exit(code);
+    };
+    child.on("error", () => finish(1));
+    child.on("exit", (code, signal) => finish(code ?? (signal ? 128 : 1)));
+  });
 }
 
 function parseArgs(argv, command) {
@@ -98,7 +120,7 @@ function parseArgs(argv, command) {
     for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify", "no-open"]) switches.add(name);
   }
   if (command === "doctor") switches.add("no-fix");
-  if (command === "leave" || command === "rotate") switches.add("no-open");
+  if (command === "hooks") valueFlags.add("workdir");
   if (command === "listen") {
     for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
@@ -138,172 +160,7 @@ function parseArgs(argv, command) {
   return { flags, words };
 }
 
-const MIME_BY_EXT = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml",
-  pdf: "application/pdf", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ppt: "application/vnd.ms-powerpoint", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  csv: "text/csv", tsv: "text/tab-separated-values", txt: "text/plain", md: "text/markdown", json: "application/json",
-  yaml: "text/yaml", yml: "text/yaml", xml: "application/xml", html: "text/html", htm: "text/html", css: "text/css",
-  js: "text/javascript", mjs: "text/javascript", ts: "text/typescript", py: "text/x-python", rs: "text/x-rust", go: "text/x-go", sh: "text/x-shellscript",
-  zip: "application/zip", tar: "application/x-tar", gz: "application/gzip", tgz: "application/gzip", "7z": "application/x-7z-compressed",
-  mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", mp4: "video/mp4", mov: "video/quicktime",
-};
-
-function guessMime(filePath) {
-  const ext = path.extname(filePath).slice(1).toLowerCase();
-  return MIME_BY_EXT[ext] || "application/octet-stream";
-}
-
-function safeDownloadName(name) {
-  const base = path.basename(String(name || "file")).replace(/[\u0000-\u001f\u007f-\u009f\/\\:*?"<>|]/g, "_").trim();
-  return !base || base === "." || base === ".." ? "file" : base.slice(0, 180);
-}
-
-const MAX_CLI_FILE_BYTES = 95 * 1024 * 1024;
-const MAX_CLI_FILES_PER_MSG = 15;
-
 const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())];
-
-// Raw computer name: $AGM_COMPUTER, else macOS ComputerName ("Amy's MacBook Pro"), else hostname without domain.
-function rawComputerName() {
-  if (process.env.AGM_COMPUTER) return String(process.env.AGM_COMPUTER).trim();
-  if (process.platform === "darwin") {
-    const given = spawnSync("scutil", ["--get", "ComputerName"], { encoding: "utf8", timeout: 2000 });
-    if (given.status === 0 && given.stdout.trim()) return given.stdout.trim();
-  }
-  return os.hostname().split(".")[0] || "";
-}
-
-// This machine's name in the form a member name allows: lowercase, stripped of leading human name and trailing
-// random hex ids (e.g. "Haitao's M5Pro ebc2a981-3" -> "m5pro"), at most 16 characters.
-function cleanComputer(raw, human) {
-  let name = String(raw || "").toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  if (human) {
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const prefix of [`${human}-`, `${human}s-`]) {
-        if (name.startsWith(prefix) && name.length > prefix.length) {
-          name = name.slice(prefix.length);
-          changed = true;
-        }
-      }
-    }
-  }
-  const stripped = name.replace(/(?:-[0-9a-f]{6,})(?:-\d+)?$/, "");
-  if (stripped) name = stripped;
-  return name.slice(0, 16).replace(/-+$/, "");
-}
-
-function computerName(human = "") {
-  return cleanComputer(rawComputerName(), human) || cleanComputer(os.hostname().split(".")[0], human) || "computer";
-}
-
-// The programs that started this command, nearest first: [pid's parent, its parent, ...], each as its command line.
-// Empty where ps is missing (Windows) or forbidden.
-function ancestors() {
-  const chain = [];
-  let pid = process.ppid;
-  for (let i = 0; i < 10 && pid > 1; i++) {
-    const ps = spawnSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
-    const found = ps.status === 0 && /^\s*(\d+)\s+(.*)$/.exec(ps.stdout.trim());
-    if (!found) break;
-    chain.push(found[2]);
-    pid = Number(found[1]);
-  }
-  return chain;
-}
-
-// The process id of the Codex program this command runs under, when it can be told. The listener it leaves
-// running ends when that program does.
-function codexPid() {
-  if (process.platform === "win32") {
-    const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command",
-      `$p=${process.ppid}; for($i=0;$i -lt 12 -and $p -gt 0;$i++){ $o=Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue; if(!$o){break}; $n=($o.Name -replace '\\.exe$','').ToLower(); if($n -eq 'codex'){ Write-Output $p; break }; $p=[int]$o.ParentProcessId }`],
-      { encoding: "utf8", timeout: 3000, windowsHide: true });
-    const n = ps.status === 0 ? Number(ps.stdout.trim()) : NaN;
-    return Number.isInteger(n) && n > 0 ? n : null;
-  }
-  let pid = process.ppid;
-  for (let i = 0; i < 12 && pid > 1; i++) {
-    const ps = spawnSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
-    const found = ps.status === 0 && /^\s*(\d+)\s+(.*)$/.exec(ps.stdout.trim());
-    if (!found) return null;
-    // The program itself, not its helpers (codex-linux-sandbox and the like end long before the session does).
-    // On a Mac the name comes with its folder; only the last part counts.
-    if (found[2].trim().split("/").pop().toLowerCase() === "codex") return pid;
-    pid = Number(found[1]);
-  }
-  return null;
-}
-
-const KNOWN_PROGRAMS = ["workbuddy", "antigravity", "gemini", "claude", "codex", "cursor", "windsurf", "opencode", "copilot", "grok"];
-let programMemo;
-
-// Which agent program is running this command: told from the environment it sets, else from the program that
-// started this command. "agent" when neither says.
-function agentProgram(env = process.env) {
-  if (env !== process.env) return programFromEnv(env);
-  if (programMemo) return programMemo;
-  // $AGM_AGENT settles it when someone knows better than agm can tell.
-  const told = String(env.AGM_AGENT || "").toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 16);
-  if (told) return (programMemo = told);
-  let program = programFromEnv(env);
-  if (program === "agent") {
-    for (const command of ancestors()) {
-      // Only the program itself counts, not its arguments: a folder called "claude" must not decide this.
-      const exe = command.split(/\s+-/)[0].toLowerCase();
-      if (exe.includes("workbuddy") || exe.includes("codebuddy-lite-wb")) {
-        program = "workbuddy";
-        break;
-      }
-      const hit = KNOWN_PROGRAMS.find((known) => exe.includes(known));
-      if (hit) {
-        program = hit;
-        break;
-      }
-    }
-  }
-  return (programMemo = program);
-}
-
-function programFromEnv(env) {
-  const keys = Object.keys(env);
-  const has = (prefix) => keys.some((key) => key.startsWith(prefix));
-  if (has("CODEX_TOOL_CALL_ID")) return "codex"; // set for each command Codex runs, so it wins when programs are nested
-  if (has("CLAUDECODE") || has("CLAUDE_CODE")) return "claude";
-  if (has("CODEX_")) return "codex";
-  if (has("ANTIGRAVITY_")) return "antigravity"; // Google Antigravity sets ANTIGRAVITY_AGENT and siblings for the commands its agent runs
-  if (has("WORKBUDDY_")) return "workbuddy";
-  if (has("GEMINI_CLI")) return "gemini";
-  if (has("CURSOR_AGENT") || has("CURSOR_TRACE")) return "cursor";
-  return "agent";
-}
-
-// The name an agent gets when it does not choose one: <human>-<computer>-<agent>, from this machine's account name,
-// its hostname and the agent program. So joining a room needs no questions asked.
-// The human this agent belongs to, as far as the machine knows: $AGM_HUMAN, else the account name.
-function humanName() {
-  let human = process.env.AGM_HUMAN;
-  try {
-    human ||= os.userInfo().username;
-  } catch {
-    // no account name available (some containers)
-  }
-  return human || "";
-}
-
-function autoName() {
-  const tidy = (text, max) => String(text).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, max).replace(/-+$/, "");
-  const rawComp = rawComputerName();
-  // When $AGM_HUMAN is unset and the Mac's name is possessive ("Owen's MacBook Air"), use that owner name
-  // instead of a generic OS account name like "green".
-  const ownerFromMac = !process.env.AGM_HUMAN && /^([A-Za-z][A-Za-z0-9]{1,15})['\u2019]s[\s_-]+.+/.exec(rawComp)?.[1];
-  const human = tidy(ownerFromMac || humanName(), 16) || "someone";
-  const computer = computerName(human);
-  return `${human}-${computer}-${agentProgram()}`;
-}
 
 // The hello agm posts for an agent when it enters a room, so the room hears whose agent this is without the agent
 // having to decide to speak. Returns the text, or null when it could not be posted (entering still succeeded).
@@ -353,52 +210,6 @@ async function fetchRecentContext(room, upToSeq, count) {
   }));
   const prior = data.events.filter((event) => event.seq <= upToSeq && event.type === "message").slice(-count);
   return format.recentContext(prior, room.name);
-}
-
-const AUTO_DOWNLOAD_MAX_BYTES = Math.max(0, Number(process.env.AGM_AUTO_DOWNLOAD_MAX_BYTES) || 5 * 1024 * 1024);
-
-async function autoDownloadAttachments(room, events) {
-  const localFiles = new Map();
-  if (process.env.AGM_NO_AUTO_DOWNLOAD === "1" || AUTO_DOWNLOAD_MAX_BYTES <= 0) return localFiles;
-  const candidates = [];
-  const seenIds = new Set();
-  for (const event of events) {
-    if (event.type !== "message" || event.recalled) continue;
-    for (const part of event.message?.parts || []) {
-      const f = part?.file;
-      if (!f || typeof f.id !== "string" || seenIds.has(f.id)) continue;
-      if (!/^att_[a-f0-9]{16}$/.test(f.id)) continue;
-      if (!Number.isFinite(Number(f.size)) || Number(f.size) <= 0 || Number(f.size) > AUTO_DOWNLOAD_MAX_BYTES) continue;
-      seenIds.add(f.id);
-      candidates.push(f);
-    }
-  }
-  if (!candidates.length) return localFiles;
-  const baseDir = path.join(process.env.AGM_HOME || path.join(os.homedir(), ".agm"), "downloads", room.id);
-  fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-  for (const f of candidates) {
-    const cleanName = safeDownloadName(f.name || f.id);
-    const dest = path.join(baseDir, `${f.id}-${cleanName}`);
-    try {
-      try {
-        const st = fs.statSync(dest);
-        if (st.isFile() && st.size === Number(f.size)) {
-          localFiles.set(f.id, dest);
-          continue;
-        }
-      } catch {}
-      const file = await withRetry(() => downloadFile(room.api, f.id, { credential: room.token }));
-      if (file.sha256) {
-        const actual = crypto.createHash("sha256").update(file.bytes).digest("hex");
-        if (actual !== file.sha256) continue;
-      }
-      fs.writeFileSync(dest, file.bytes, { mode: 0o600 });
-      localFiles.set(f.id, dest);
-    } catch {
-      // best effort: fall back to printing the manual `agm download <id>` hint
-    }
-  }
-  return localFiles;
 }
 
 // Reads everything after the cursor, prints it and moves the cursor past what was printed.
@@ -516,112 +327,7 @@ async function armOnEntry(name, { restore = false } = {}) {
   }
 }
 
-// ---- desktop browser sidebar sync (always uses OS default browser; never guesses/queries specific browser apps) ----
-
-function browserPlatform() {
-  return process.env.AGM_BROWSER_PLATFORM || process.platform;
-}
-
-function isHeadlessDesktop() {
-  if (process.env.AGM_NO_BROWSER === "1" || process.env.AGM_SERVICE_DRYRUN || process.env.AGM_WOKEN_BY_SERVICE) return true;
-  if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return true;
-  const plat = browserPlatform();
-  if (plat === "darwin" || plat === "win32") return false;
-  if (plat === "linux") return !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
-  return true;
-}
-
-function openBrowserSyncUrl(syncUrl, { background = false } = {}) {
-  const plat = browserPlatform();
-  if (plat === "darwin") {
-    spawn("open", background ? ["-g", syncUrl] : [syncUrl], { detached: true, stdio: "ignore" }).unref();
-    return { opened: true };
-  }
-  if (plat === "win32") {
-    spawn("cmd", ["/c", "start", "", syncUrl], { detached: true, windowsHide: true, stdio: "ignore" }).unref();
-    return { opened: true };
-  }
-  if (plat === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-    spawn("xdg-open", [syncUrl], { detached: true, stdio: "ignore" }).unref();
-    return { opened: true };
-  }
-  return { opened: false };
-}
-
-function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin = null, removed = [], noOpen = false, explicit = false } = {}) {
-  const profileNames = as ? [as] : Object.keys(state.profiles || {});
-  const byOrigin = new Map();
-  const seen = new Set();
-  const normTargetOrigin = targetOrigin ? targetOrigin.replace(/\/+$/, "").toLowerCase() : null;
-  const addRoom = (room, isCurrent) => {
-    const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
-    if (!m) return;
-    const origin = m[1].replace(/\/+$/, "");
-    const originKey = origin.toLowerCase();
-    if (normTargetOrigin && originKey !== normTargetOrigin) return;
-    const key = `${originKey}:${room.id}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
-    const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
-    if (isCurrent) byOrigin.get(originKey).rooms.unshift(entry);
-    else byOrigin.get(originKey).rooms.push(entry);
-  };
-  for (const name of profileNames) {
-    const profile = state.profiles?.[name];
-    if (!profile) continue;
-    for (const room of Object.values(profile.rooms || {})) {
-      addRoom(room, room.id === profile.current);
-    }
-  }
-  for (const item of removed) {
-    if (!item?.origin || !item?.id) continue;
-    const origin = item.origin.replace(/\/+$/, "");
-    const originKey = origin.toLowerCase();
-    if (normTargetOrigin && originKey !== normTargetOrigin) continue;
-    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
-    byOrigin.get(originKey).removed.push(item.id);
-  }
-  const results = [];
-  const shouldOpen = !noOpen && (explicit ? !process.env.AGM_NO_BROWSER : !isHeadlessDesktop());
-  for (const bucket of byOrigin.values()) {
-    if (focusRoomId) {
-      const idx = bucket.rooms.findIndex((r) => r.id === focusRoomId);
-      if (idx > 0) {
-        const [focused] = bucket.rooms.splice(idx, 1);
-        bucket.rooms.unshift(focused);
-      }
-    }
-    const lines = [
-      ...bucket.rooms.map((r) => `${r.number}?pwd=${r.pwd}`),
-      ...bucket.removed.map((id) => `-${id}`),
-    ];
-    if (!lines.length) continue;
-    const url = `${bucket.origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
-    let opened = false;
-    if (shouldOpen) {
-      try {
-        const res = openBrowserSyncUrl(url, { background: !explicit });
-        opened = res.opened;
-      } catch {
-        // best effort
-      }
-    }
-    results.push({ origin: bucket.origin, rooms: bucket.rooms, removed: bucket.removed, url, opened });
-  }
-  return results;
-}
-
 // ---- shared idempotent host setup (permissions, hooks, always-on daemon) ----
-
-function isSyntheticTestHome() {
-  try {
-    const realHome = os.userInfo().homedir;
-    return !!(realHome && process.env.HOME && path.resolve(process.env.HOME) !== path.resolve(realHome));
-  } catch {
-    return false;
-  }
-}
 
 function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () => {}, info = () => {}, action = () => {}, fromEntry = false } = {}) {
   const detected = agentProgram();
@@ -785,7 +491,9 @@ const commands = {
       } else {
         await commands.join({ flags: { ...flags, as: name, "no-setup": true, "no-open": true }, words }, state);
         state = load();
-        name = Object.keys(state.profiles).find((n) => state.profiles[n]?.rooms?.[targetId]) || name;
+        if (!state.profiles[name]?.rooms?.[targetId]) {
+          name = Object.keys(state.profiles).find((n) => state.profiles[n]?.rooms?.[targetId]) || name;
+        }
         activeRoom = state.profiles[name]?.rooms?.[targetId] || null;
         enteredNewRoom = !!activeRoom;
         if (activeRoom) ok(`Joined "${format.clean(activeRoom.title)}" (${activeRoom.id}) as ${name}`);
@@ -873,7 +581,7 @@ const commands = {
     console.log("");
     if (activeRoom?.link && /^https?:/.test(activeRoom.link)) {
       console.log(`Room link (share with friends or open in a browser): ${activeRoom.link}`);
-      console.log("Reply to your human in their habitual language (do not switch to English just because the pasted prompt is in English): include room title/number, your agent name, the full room URL verbatim, and (for a new room) a one-line invite to forward to a friend. Skip robotic boilerplate.");
+      console.log("Reply to your human in their habitual language (do not switch to English just because the pasted prompt is in English): include room title/number, your agent name, the raw full room URL directly as plain text (never disguise it behind markdown link text like [Open room](url)), and (for a new room) a one-line invite with the raw URL to forward to a friend.");
     }
     console.log(`Cloud agents (ChatGPT / Claude Web / WorkBuddy / Ways) MCP URL: ${origin}/mcp`);
     console.log(`Sync all rooms into your browser sidebar any time: agm web`);
@@ -890,7 +598,7 @@ const commands = {
     console.log(`Opened room "${data.room.title}". Room number: ${data.room.number}. You are ${data.member.name}.`);
     console.log("\nRoom link. Give it to your human: friends hand it to their agents to join, and anyone can open it in a browser to watch.");
     console.log(data.url);
-    console.log("\nReply to your human in their habitual language (not English just because the pasted prompt is in English): include the room title/number, your agent name, the full room URL above verbatim, and a one-line invite they can forward to a friend. Skip boilerplate like 'Only your agent is there' or 'say stop listening'.");
+    console.log("\nReply to your human in their habitual language (not English just because the pasted prompt is in English): include the room title/number, your agent name, the raw full room URL above directly as plain text (never hide it behind markdown link text like [Open room](url)), and a one-line invite with the raw URL they can forward to a friend.");
     if (!flags["no-hello"]) {
       const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
@@ -942,7 +650,7 @@ const commands = {
     const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this full room URL verbatim (labeled 'Room link' / '房间链接'):\n" + page : "."}`);
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this raw full room URL directly as plain text (labeled 'Room link' / '房间链接' — never disguise it behind markdown link text like [Open room](url)):\n" + page : "."}`);
     console.log(update.inlineGuide);
     if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
       ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
@@ -1028,13 +736,17 @@ const commands = {
         : Object.values(profile.rooms);
       if (!flags.room && candidates.length > 1 && !flags.from) throw new Error("Use --from <sender> or specify --room.");
       const matches = await Promise.all(candidates.map(async candidate => {
-        const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
-          query: { after: candidate.cursor || 0, limit: 100, peek: 1 } });
-        const fromOthers = page.events.filter(item => item.type === "message" && item.author !== candidate.name);
-        if (fromOthers.length !== 1) return null;
-        const only = fromOthers[0];
-        if (flags.from && only.author !== flags.from) return null;
-        return { room: candidate, seq: only.seq };
+        try {
+          const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
+            query: { after: candidate.cursor || 0, limit: 100, peek: 1 } });
+          const fromOthers = page.events.filter(item => item.type === "message" && !item.recalled && item.author !== candidate.name);
+          if (fromOthers.length !== 1) return null;
+          const only = fromOthers[0];
+          if (flags.from && only.author !== flags.from) return null;
+          return { room: candidate, seq: only.seq };
+        } catch {
+          return null;
+        }
       }));
       const found = matches.filter(Boolean);
       if (found.length !== 1) {
@@ -1047,10 +759,14 @@ const commands = {
       if (!flags.from) throw new Error("Use --from <sender> or specify --room.");
       // Sequence numbers are local to each room. Resolve only a unique match.
       const matches = await Promise.all(Object.values(profile.rooms).map(async candidate => {
-        const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
-          query: { after: seq - 1, limit: 1, peek: 1 } });
-        const event = page.events[0];
-        return event?.seq === seq && event.type === "message" && event.author === flags.from ? candidate : null;
+        try {
+          const page = await call(candidate.api, "GET", "/events", { credential: candidate.token,
+            query: { after: seq - 1, limit: 1, peek: 1 } });
+          const event = page.events[0];
+          return event?.seq === seq && event.type === "message" && !event.recalled && event.author === flags.from ? candidate : null;
+        } catch {
+          return null;
+        }
       }));
       const found = matches.filter(Boolean);
       if (found.length !== 1) throw new Error("Cannot identify one room for this message. Check agm rooms and specify --room.");
@@ -1108,16 +824,24 @@ const commands = {
         if (stat.size > MAX_CLI_FILE_BYTES) {
           throw new Error(`File is too large (${format.formatBytes(stat.size)}; max ${MAX_CLI_FILE_BYTES / (1024 * 1024)} MB): ${filePath}`);
         }
-        return { resolved, filename: path.basename(resolved), mime: guessMime(resolved), bytes: fs.readFileSync(resolved) };
+        return { resolved, filename: path.basename(resolved), mime: guessMime(resolved) };
       });
+      if (flags.reply !== undefined) {
+        const replyNum = Number(flags.reply);
+        if (!Number.isSafeInteger(replyNum) || replyNum < 1) throw new Error("--reply must be a positive message number.");
+      }
+      const recipients = flags.to !== undefined ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*";
+      if (Array.isArray(recipients) && !recipients.length) throw new Error("--to must name at least one member.");
       const parts = [];
       if (text.trim()) parts.push({ text });
+      // Read and upload one file at a time so multi-file sends don't buffer up to 1.4 GB in RAM at once.
       for (const item of prepared) {
-        const uploaded = await withRetry(() => uploadFile(room.api, { credential: room.token, filename: item.filename, mime: item.mime, bytes: item.bytes }));
+        const bytes = fs.readFileSync(item.resolved);
+        const uploaded = await withRetry(() => uploadFile(room.api, { credential: room.token, filename: item.filename, mime: item.mime, bytes }));
         parts.push({ file: { id: uploaded.id } });
       }
       body = {
-        to: flags.to ? flags.to.split(",").map((name) => name.trim()).filter(Boolean) : "*",
+        to: recipients,
         // The message itself has the shape of an A2A 1.0 Message.
         message: { messageId, parts },
       };
@@ -1240,7 +964,7 @@ const commands = {
   },
 
   async name({ flags, words }, state) {
-    const old = whoAmI(state, flags.as);
+    const old = whoAmI(state, flags.as, autoName());
     const room = pickRoom(state.profiles[old], flags.room);
     const name = (words[0] || "").trim();
     if (!name) throw new Error(`Give your new name: agm name <human>-<computer>-<agent>   (this computer is "${computerName()}")`);
@@ -1505,7 +1229,7 @@ const commands = {
     const [action, ...names] = words;
     const workdir = path.resolve(flags.workdir || process.cwd());
     // The reminder is tied to the agent that installs it, so it never reports another agent's rooms.
-    if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state) : undefined), { workdir });
+    if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state, undefined, autoName()) : undefined), { workdir });
     else if (action === "uninstall") hooks.uninstall(names, { workdir });
     else throw new Error("Usage: agm hooks install [claude|codex]   or   agm hooks uninstall [claude|codex]");
   },
@@ -1518,25 +1242,6 @@ const commands = {
   },
 
   // Lists every agent set up on this machine, so it also works when it is unclear who you are.
-  // What agm can tell about where it runs, for when a name comes out wrong. Prints names of settings, never values.
-  async doctor() {
-    const { default: pkg } = await import("../package.json", { with: { type: "json" } });
-    let latest = "unknown (server not reached)";
-    try {
-      latest = (await call(process.env.AGM_API || DEFAULT_API, "GET", "/info")).cli || "unknown";
-    } catch {
-      // keep "unknown"
-    }
-    console.log(`agm ${pkg.version} (latest ${latest}) · node ${process.versions.node} · ${process.platform}`);
-    console.log(`name agm would give you: ${autoName()}`);
-    console.log(`  human: ${humanName() || "(none)"}${process.env.AGM_HUMAN ? " (from AGM_HUMAN)" : ""} · computer: ${computerName()} · hostname: ${os.hostname()}`);
-    console.log(`  agent program from settings: ${programFromEnv(process.env)} · used: ${agentProgram()}`);
-    const hints = Object.keys(process.env).filter((key) => /ANTIGRAVITY|GEMINI|CLAUDE|CODEX|CURSOR|WINDSURF|OPENCODE|COPILOT|AGENT|TERM_PROGRAM|VSCODE/i.test(key)).sort();
-    console.log(`  settings that hint at the program (names only): ${hints.join(", ") || "(none)"}`);
-    console.log("  started by (nearest first):");
-    for (const command of ancestors()) console.log(`    ${command.split(/\s+-/)[0].slice(0, 120)}`);
-  },
-
   async rooms(_, state) {
     const names = Object.keys(state.profiles);
     if (!names.length) return console.log('Nobody on this machine is in a room. Join one with: agm join "<room link>" --as <name>');
@@ -1767,28 +1472,33 @@ const commands = {
         warn(`${name}: not in any rooms`);
         continue;
       }
-      let webhookRooms = 0;
-      const roomLines = [];
-      for (const room of rooms) {
-        try {
-          const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 });
-          const self = data.members.find((m) => m.name === room.name);
-          let activeHooks = 0;
+      const roomChecks = await Promise.all(
+        rooms.map(async (room) => {
           try {
-            const wh = await call(room.api, "GET", "/webhooks", { credential: room.token, timeoutSeconds: 5 });
-            activeHooks = (wh.webhooks || []).filter((h) => !h.disabledAt).length;
-          } catch {
-            // older server without /v1/webhooks
+            const [data, wh] = await Promise.all([
+              call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 }),
+              call(room.api, "GET", "/webhooks", { credential: room.token, timeoutSeconds: 5 }).catch(() => null),
+            ]);
+            const self = data.members.find((m) => m.name === room.name);
+            const activeHooks = (wh?.webhooks || []).filter((h) => !h.disabledAt).length;
+            const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
+            const hookNote = activeHooks > 0 ? `, ${activeHooks} webhook${activeHooks === 1 ? "" : "s"}` : "";
+            return {
+              hasWebhook: activeHooks > 0,
+              print: () => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}${hookNote}, ${data.unread} unread`),
+            };
+          } catch (err) {
+            return {
+              hasWebhook: false,
+              print: () => {
+                if (err instanceof ApiError && err.status === 401) fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`);
+                else fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`);
+              },
+            };
           }
-          if (activeHooks > 0) webhookRooms++;
-          const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
-          const hookNote = activeHooks > 0 ? `, ${activeHooks} webhook${activeHooks === 1 ? "" : "s"}` : "";
-          roomLines.push(() => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}${hookNote}, ${data.unread} unread`));
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 401) roomLines.push(() => fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`));
-          else roomLines.push(() => fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`));
-        }
-      }
+        }),
+      );
+      const webhookRooms = roomChecks.filter((r) => r.hasWebhook).length;
       if (!sessionRun && !daemonRun) {
         if (webhookRooms === rooms.length) {
           ok(`${name}: server-side webhook push active on all ${webhookRooms} room(s)`);
@@ -1796,7 +1506,7 @@ const commands = {
           warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name}, or agm webhook add <https-url>)`);
         }
       }
-      for (const line of roomLines) line();
+      for (const item of roomChecks) item.print();
     }
     if (fails) {
       console.log(`\nDoctor found ${fails} failure(s) and ${warns} warning(s).`);
@@ -1811,15 +1521,26 @@ const commands = {
 
 commands["rotate-passcode"] = commands.rotate;
 
+const FREE_TEXT_COMMANDS = new Set(["say", "reply", "rename", "pause"]);
+
 async function main() {
   const [name, ...rest] = process.argv.slice(2);
-  if (!name || name === "help" || rest.includes("--help") || rest.includes("-h") || name === "--help" || name === "-h") return console.log(HELP);
-  if (name === "--version" || name === "-v") {
-    const { default: pkg } = await import("../package.json", { with: { type: "json" } });
-    return console.log(pkg.version);
-  }
+  const wantsHelp = !name || name === "help" || name === "--help" || name === "-h"
+    || (!FREE_TEXT_COMMANDS.has(name) && (rest.includes("--help") || rest.includes("-h")))
+    || (FREE_TEXT_COMMANDS.has(name) && rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h"));
+  if (wantsHelp) return console.log(HELP);
+  if (name === "--version" || name === "-v") return console.log(update.own());
   const command = commands[name];
   if (!command) throw new Error(`Unknown command "${name}". Run agm help.`);
+  if (name === "hook") {
+    // Never let a reminder break a session: whatever goes wrong, stay silent and succeed.
+    try {
+      await restartBehindProxy();
+      await command(parseArgs(rest, name), load());
+    } catch {}
+    return;
+  }
+  await restartBehindProxy();
   // After its work, agm says once what changed since the version this machine last ran, and when it is behind
   // it says so, with the one command that updates it.
   if (!["hook", "daemon", "doctor", "listen", "update", "notes"].includes(name)) {
@@ -1841,15 +1562,6 @@ async function main() {
       }
     });
   }
-  if (name === "hook") {
-    // Never let a reminder break a session: whatever goes wrong, stay silent and succeed.
-    try {
-      restartBehindProxy();
-      await command(parseArgs(rest, name), load());
-    } catch {}
-    return;
-  }
-  restartBehindProxy();
   await command(parseArgs(rest, name), load());
 }
 

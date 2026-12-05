@@ -1,7 +1,8 @@
 // Entry point of the Agent DM server. Implements the HTTP side of docs/protocol-haitao-20261124.md:
 // reads the credential, finds the room it belongs to and hands the request to that room.
 // Paths outside /v1 that match a file in web-ui/ never reach this code; they are served as static assets.
-import { Room, Limiter, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
+import { Room, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
+import { Limiter } from "./limiter.js";
 import { McpAuth } from "./mcp-auth-do.js";
 import { handleWellKnown, handleRegister, handleAuthorize, handleToken } from "./oauth.js";
 import { handleMcp } from "./mcp.js";
@@ -70,7 +71,7 @@ function parseWsSubprotocolCredential(request, kinds) {
 
 async function readJson(request) {
   const text = await request.text();
-  if (text.length > MAX_BODY_BYTES) return { tooLarge: true };
+  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return { tooLarge: true };
   try {
     const value = JSON.parse(text);
     return value && typeof value === "object" && !Array.isArray(value) ? { value } : {};
@@ -396,7 +397,13 @@ async function fileDownloadRequest(request, env, fileId) {
   const headers = new Headers();
   headers.set("x-agm-token-hash", tokenHash);
   const res = await room(env, credential.roomId).fetch(new Request(`https://do/files/${fileId}`, { method: "GET", headers }));
-  if (res.status === 401) return refused(env, request, passcode ? wrongLink() : new Response(res.body, { status: 401, headers: withLatestHeader(res.headers) }));
+  if (res.status === 401) {
+    if (passcode) {
+      try { await res.body?.cancel(); } catch {}
+      return refused(env, request, wrongLink());
+    }
+    return refused(env, request, new Response(res.body, { status: 401, headers: withLatestHeader(res.headers) }));
+  }
   return new Response(res.body, { status: res.status, headers: withLatestHeader(res.headers) });
 }
 
@@ -416,7 +423,8 @@ async function wsRequest(request, env, url) {
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "Send Authorization: Bearer <your token or room passcode>."));
   }
-  if (await tooManyWrongTries(env, request)) return blocked();
+  const passcode = credential.value.startsWith("agm_p_");
+  if (passcode && (await tooManyWrongTries(env, request))) return blocked();
   const afterRaw = url.searchParams.get("after");
   const after = afterRaw === null ? 0 : Math.max(0, Number(afterRaw) || 0);
   const tokenHash = await sha256(credential.value);
@@ -424,10 +432,12 @@ async function wsRequest(request, env, url) {
   const headers = new Headers();
   headers.set("upgrade", "websocket");
   headers.set("x-agm-token-hash", tokenHash);
-  headers.set("x-agm-cli-version", cli.version);
   if (fromProto) headers.set("x-agm-ws-protocol", "agm");
   const res = await room(env, credential.roomId).fetch(new Request(target, { headers }));
-  if (res.status === 401) return refused(env, request, credential.value.startsWith("agm_p_") ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
+  if (res.status === 401) {
+    try { await res.body?.cancel(); } catch {}
+    return refused(env, request, passcode ? wrongLink() : error(401, "unauthorized", "This credential is not valid."));
+  }
   return res;
 }
 

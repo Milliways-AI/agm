@@ -873,7 +873,9 @@ export async function handleRequest(request, runtime) {
     const wrongMax = Number(runtime.wrongTriesPerHour) || LIMITS.wrongTriesPerHour;
     const legacy = !path.startsWith("/v1/spaces") && path !== "/v1/wait";
     // A blocked address cannot use a passcode or try to join; a member credential it already has keeps working.
-    const limitBeforeAuth = !legacy || path === "/v1/join" || bearer(request)?.startsWith("agm_p_");
+    const tok = bearer(request);
+    const isExistingMemberCred = tok?.startsWith("agm_m_") || tok?.startsWith("agm_c_");
+    const limitBeforeAuth = path === "/v1/join" || tok?.startsWith("agm_p_") || (!legacy && !isExistingMemberCred);
     if (limitBeforeAuth && await lim.blocked()) return send(blocked(), runtime);
 
     const route = `${request.method} ${path}`;

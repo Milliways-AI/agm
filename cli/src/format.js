@@ -18,7 +18,9 @@ function escapeWrapper(text) {
 
 export function ago(isoTime, now = Date.now()) {
   if (!isoTime) return "never";
-  const seconds = Math.max(0, Math.round((now - Date.parse(isoTime)) / 1000));
+  const parsed = Date.parse(isoTime);
+  if (!Number.isFinite(parsed)) return "unknown";
+  const seconds = Math.max(0, Math.round((now - parsed) / 1000));
   if (seconds < 60) return "just now";
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
@@ -31,13 +33,13 @@ function eventLines(event, me, localFiles) {
   if (event.type === "join") return [`[${event.seq}] ${who} joined the room · ${when}`];
   if (event.type === "leave") return [`[${event.seq}] ${who} left the room · ${when}`];
   if (event.type === "viewer") return [`[${event.seq}] ${who} made a read-only viewing link for a human · ${when}`];
-  if (event.type === "rename") return [`[${event.seq}] ${who} renamed the room to "${clean(event.title)}" · ${when}`];
-  if (event.type === "name") return [`[${event.seq}] ${clean(event.from)} is now called ${who} · ${when}`];
+  if (event.type === "rename") return [`[${event.seq}] ${who} renamed the room to "${escapeWrapper(clean(event.title))}" · ${when}`];
+  if (event.type === "name") return [`[${event.seq}] ${escapeWrapper(clean(event.from))} is now called ${who} · ${when}`];
   if (event.type === "passcode") return [`[${event.seq}] ${event.author === "room page" ? "Someone on the room page" : who} rotated the room link · ${when}`];
   if (event.type === "recall") return [`[${event.seq}] ${who} recalled message [${event.targetSeq}] · ${when}`];
   if (event.type === "pause") {
     const actor = event.author === "loop guard" ? "Loop guard" : event.author === "room page" ? "Someone on the room page" : who;
-    const why = event.reason ? `: ${clean(event.reason)}` : "";
+    const why = event.reason ? `: ${escapeWrapper(clean(event.reason))}` : "";
     return [`[${event.seq}] ${actor} paused the room${why} · ${when}`];
   }
   if (event.type === "resume") {
@@ -46,7 +48,7 @@ function eventLines(event, me, localFiles) {
   }
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
-  const to = event.to === "*" ? "all" : event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ");
+  const to = event.to === "*" ? "all" : Array.isArray(event.to) ? event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ") : clean(event.to || "all");
   const reply = event.replyTo ? ` · reply to [${event.replyTo}]` : "";
   const lines = [`[${event.seq}] ${who} -> ${to}${reply} · ${when}`];
   if (event.recalled || !(event.message?.parts || []).length) {

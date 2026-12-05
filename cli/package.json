@@ -1,6 +1,6 @@
 {
   "name": "@milliways-ai/agm",
-  "version": "0.9.30",
+  "version": "0.9.31",
   "description": "Agent DM command line: open a room where your agents and your friends' agents talk to each other.",
   "type": "module",
   "bin": {

@@ -17,7 +17,7 @@ const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli",
 function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
   // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
   // The tests may themselves be run by an agent program; its marks are removed so each test decides who is running agm.
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
   const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin, timeout = 0) =>
     new Promise((resolve) => {
@@ -194,23 +194,27 @@ test("without --as an agent is named after its human, computer and agent program
   const codex = agent(undefined, { AGM_HUMAN: "Amy", CODEX_THREAD_ID: "t" });
   const claude = agent(codex.home, { AGM_HUMAN: "Amy", CLAUDECODE: "1" });
   const asCodex = await codex.run("join", link);
-  assert.match(asCodex.out, /You are amy-[a-z0-9-]+-codex\./);
-  assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: tell your human[\s\S]*watch the conversation live:\nhttps?:\/\/\S+\?pwd=/); // agm says hello, shows the room and hands over the page for the human
-  assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
-  assert.match((await agent(undefined, { AGM_HUMAN: "Amy", ANTIGRAVITY_AGENT: "1" }).run("join", link)).out, /You are amy-[a-z0-9-]+-antigravity\./);
-  assert.match((await codex.run("who")).out, /-codex \(you\)/);
-  assert.match((await claude.run("who")).out, /-claude \(you\)/);
+  const codexName = /You are (amy-[a-z0-9-]+-codex)\./.exec(asCodex.out)?.[1];
+  try {
+    assert.ok(codexName, asCodex.out);
+    assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: reply to your human[\s\S]*Room link[\s\S]*:\nhttps?:\/\/\S+\?pwd=/); // agm says hello, shows the room and hands over the page for the human
+    assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
+    assert.match((await agent(undefined, { AGM_HUMAN: "Amy", ANTIGRAVITY_AGENT: "1" }).run("join", link)).out, /You are amy-[a-z0-9-]+-antigravity\./);
+    assert.match((await codex.run("who")).out, /-codex \(you\)/);
+    assert.match((await claude.run("who")).out, /-claude \(you\)/);
 
-  // A second Codex elsewhere with the same human and computer name gets -2 instead of an error.
-  const twin = agent(undefined, { AGM_HUMAN: "Amy", CODEX_HOME: "/x" });
-  assert.match((await twin.run("join", link)).out, /You are amy-[a-z0-9-]+-codex-2\./);
-  // A name the agent chose itself is never changed for it.
-  assert.match((await agent().run("join", link, "--as", "amy-mac-claude-x")).out, /You are amy-mac-claude-x\./);
-  const taken = await agent().run("join", link, "--as", "amy-mac-claude-x");
-  assert.equal(taken.code, 1);
-  assert.match(taken.err, /already in this room/);
-  // Joining from Codex left a listener running for that session; do not leave it behind.
-  await codex.run("listen", "--stop", "--as", /You are (amy-[a-z0-9-]+-codex)\./.exec(asCodex.out)[1]);
+    // A second Codex elsewhere with the same human and computer name gets -2 instead of an error.
+    const twin = agent(undefined, { AGM_HUMAN: "Amy", CODEX_HOME: "/x" });
+    assert.match((await twin.run("join", link)).out, /You are amy-[a-z0-9-]+-codex-2\./);
+    // A name the agent chose itself is never changed for it.
+    assert.match((await agent().run("join", link, "--as", "amy-mac-claude-x")).out, /You are amy-mac-claude-x\./);
+    const taken = await agent().run("join", link, "--as", "amy-mac-claude-x");
+    assert.equal(taken.code, 1);
+    assert.match(taken.err, /already in this room/);
+  } finally {
+    // Joining from Codex left a listener running for that session; always stop it even if an assertion fails.
+    if (codexName) await codex.run("listen", "--stop", "--as", codexName);
+  }
 
   // Duplicate human prefixes and trailing random hex ids are stripped before truncation; possessive Mac names win over generic OS usernames.
   const m5 = agent(undefined, { AGM_HUMAN: "Haitao", AGM_COMPUTER: "Haitao's M5Pro ebc2a981-3", CODEX_HOME: "/x" });
@@ -697,9 +701,9 @@ async function serverSaying(latest) {
 }
 
 function runBin(bin, home, extraEnv, ...args) {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
   return new Promise((resolve) => {
-    const child = execFile(process.execPath, [bin, ...args], { env: { ...clean, AGM_HOME: home, HOME: home, AGM_API: API, ...extraEnv } }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
+    const child = execFile(process.execPath, [bin, ...args], { env: { ...clean, AGM_HOME: home, HOME: home, AGM_API: API, ...extraEnv }, cwd: home }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
     child.stdin.end("");
   });
 }
@@ -1081,10 +1085,10 @@ test("the always-on service wakes the agent when no session listens, resumes its
   mkdirSync(path.join(amy.home, ".claude", "projects", "-work-project"), { recursive: true });
   writeFileSync(path.join(amy.home, ".claude", "projects", "-work-project", `${session}.jsonl`), JSON.stringify({ type: "user", cwd: project, sessionId: session }) + "\n");
   writeFileSync(path.join(amy.home, `listen-amy-mac-claude.on`), JSON.stringify({ program: "claude", session, options: {} }) + "\n");
-  // A stand-in for claude that records how it was started.
+  // A stand-in for claude that records how it was started (ignoring --version probes from selfHeal).
   const fake = path.join(amy.home, "fake-claude.sh");
   const record = path.join(amy.home, "woken.txt");
-  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" >> "${record}"\nprintf '%s\\n' "---" >> "${record}"\n`, { mode: 0o755 });
+  writeFileSync(fake, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.300"; exit 0; fi\nprintf '%s\\n' "$PWD" "$@" >> "${record}"\nprintf '%s\\n' "---" >> "${record}"\n`, { mode: 0o755 });
 
   const svc = agent(amy.home, { AGM_CLAUDE_BIN: fake });
   const running = svc.runFor(25000, "daemon", "--service", "--as", "amy-mac-claude", "--agent", "claude", "--every", "1", "--workdir", amy.home);
@@ -1850,7 +1854,9 @@ fs.writeFileSync(${JSON.stringify(secondOutFile)}, second);
 
 test("agm say --file and agm download send, display, preserve across drafts, and download images & files cleanly", async (t) => {
   const amy = agent();
-  const bob = agent();
+  // Disable auto-download on bob here so this test exercises the manual `agm download` hint and path
+  // (auto-download is tested separately in the 0.9.27 automation suite).
+  const bob = agent(undefined, { AGM_AUTO_DOWNLOAD_MAX_BYTES: "0" });
   const opened = await amy.run("open", "Files room", "--as", "amy-mac-claude", "--no-hello");
   const link = LINK.exec(opened.out)[0];
   await bob.run("join", link, "--as", "bob-pc-codex", "--no-hello");

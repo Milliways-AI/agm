@@ -15,8 +15,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { alive, stateDir as dir } from "./util.js";
+
 const root = path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))); // the installed package
-const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 // One record per agent program (claude, codex, ...): agents sharing this computer account each hear what is
 // new, and a command run by the human does not use up an agent's notes.
 const seenFile = (who) => path.join(dir(), `version-${String(who || "agent").replace(/[^a-z0-9]/gi, "")}`);
@@ -102,7 +103,12 @@ export async function withUpdateLock(fn, { staleMs = 10 * 60 * 1000 } = {}) {
   fs.mkdirSync(lockDir, { recursive: true });
   try {
     const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lockPath, { force: true });
+    let deadHolder = false;
+    try {
+      const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (Number.isInteger(info?.pid) && !alive(info.pid)) deadHolder = true;
+    } catch {}
+    if (deadHolder || Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lockPath, { force: true });
   } catch {}
   try {
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }) + "\n", { flag: "wx", mode: 0o600 });

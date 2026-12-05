@@ -154,6 +154,9 @@ export class Room extends DurableObject {
       )
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS webhook_outbox_next ON webhook_outbox (next_attempt_at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS webhook_outbox_wh ON webhook_outbox (webhook_id)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS events_type_at ON events (type, at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS events_type_seq ON events (type, seq)");
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS attachments (
         id TEXT PRIMARY KEY,
@@ -351,18 +354,21 @@ export class Room extends DurableObject {
           },
           body,
         });
-        if (res.status >= 300 && res.status < 400) {
+        const status = res.status;
+        const okRes = res.ok;
+        try { await res.body?.cancel(); } catch {}
+        if (status >= 300 && status < 400) {
           return false;
         }
-        if (res.ok) {
+        if (okRes) {
           this.sql.exec("UPDATE mcp_subs SET last_seq = MAX(last_seq, ?) WHERE id = ?", seq, sub.id);
           return true;
         }
-        if (res.status === 410) {
+        if (status === 410) {
           this.sql.exec("DELETE FROM mcp_subs WHERE id = ?", sub.id);
           return false;
         }
-        if (res.status === 413 || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+        if (status === 413 || (status >= 400 && status < 500 && status !== 429)) {
           return false;
         }
       } catch {
@@ -410,7 +416,11 @@ export class Room extends DurableObject {
       event: ev,
     };
     if (ev.type === "message" && Array.isArray(fields?.parts)) {
-      payload.text = fields.parts.map((p) => p.text || "").join("\n").slice(0, 12000);
+      payload.text = fields.parts
+        .map((p) => (p.text !== undefined ? p.text : p.file ? `[file: ${p.file.name || p.file.id}${p.file.size ? `, ${p.file.size} bytes` : ""}]` : ""))
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 12000);
     }
     return payload;
   }
@@ -472,10 +482,11 @@ export class Room extends DurableObject {
         body,
       });
       status = res.status;
+      try { await res.body?.cancel(); } catch {}
       if (status >= 200 && status < 300) {
         const now = Date.now();
         this.sql.exec(
-          "UPDATE webhooks SET last_seq = MAX(last_seq, ?), last_delivered_at = ?, last_status = ?, consecutive_failures = 0 WHERE id = ?",
+          "UPDATE webhooks SET last_seq = MAX(last_seq, ?), last_delivered_at = ?, last_status = ?, consecutive_failures = 0, disabled_at = NULL WHERE id = ?",
           seq || 0,
           now,
           status,
@@ -617,14 +628,29 @@ export class Room extends DurableObject {
     return member;
   }
 
+  nextListenGraceDue(now = Date.now()) {
+    let earliest = null;
+    for (const [name, at] of this.lastListen) {
+      const due = at + LISTENING_GRACE_MS;
+      if (due <= now) {
+        this.lastListen.delete(name);
+      } else if (earliest === null || due < earliest) {
+        earliest = due;
+      }
+    }
+    return earliest;
+  }
+
   scheduleNextAlarm(idleDueOverride) {
     const now = Date.now();
     const idleDue = idleDueOverride ?? (this.one("SELECT active_at FROM room").active_at + LIMITS.idleDays * DAY);
     const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", now);
+    const listenGrace = this.nextListenGraceDue(now);
     let target = idleDue;
     if (pending?.next) target = Math.min(target, pending.next);
     if (act?.next) target = Math.min(target, act.next + 50);
+    if (listenGrace) target = Math.min(target, listenGrace + 50);
     this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(now + 50, target)));
   }
 
@@ -640,23 +666,33 @@ export class Room extends DurableObject {
   async alarm() {
     if (!this.exists) return;
     const now = Date.now();
+    let presenceChanged = false;
     const expiredAct = this.one("SELECT COUNT(*) AS n FROM activity WHERE until_ms <= ?", now).n;
     if (expiredAct > 0) {
       this.sql.exec("DELETE FROM activity WHERE until_ms <= ?", now);
-      this.broadcastPresence();
+      presenceChanged = true;
     }
+    for (const [name, at] of [...this.lastListen]) {
+      if (now - at >= LISTENING_GRACE_MS) {
+        this.lastListen.delete(name);
+        presenceChanged = true;
+      }
+    }
+    if (presenceChanged) this.broadcastPresence();
     await this.processWebhookOutbox();
     const idleSince = this.one("SELECT active_at FROM room").active_at;
     const due = idleSince + LIMITS.idleDays * DAY;
     const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", Date.now());
-    if (!pending?.next && !act?.next && Date.now() >= due) {
+    const listenGrace = this.nextListenGraceDue(Date.now());
+    if (!pending?.next && !act?.next && !listenGrace && Date.now() >= due) {
       await this.ctx.storage.deleteAll();
       this.exists = false;
     } else {
       let target = due;
       if (pending?.next) target = Math.min(target, pending.next);
       if (act?.next) target = Math.min(target, act.next + 50);
+      if (listenGrace) target = Math.min(target, listenGrace + 50);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, target));
     }
   }
@@ -824,14 +860,14 @@ export class Room extends DurableObject {
       .exec("SELECT author FROM events WHERE type = 'message' AND seq > ? AND at > ? ORDER BY seq", lastResumeSeq, now - 60_000)
       .toArray();
     if (recentRows.length + 1 >= loopLimit) {
-      const authors = [...recentRows.map((r) => r.author), me.name];
-      const distinct = new Set(authors).size;
+      const windowAuthors = [...recentRows.map((r) => r.author), me.name].slice(-loopLimit);
+      const distinct = new Set(windowAuthors).size;
       let switches = 0;
-      for (let i = 1; i < authors.length; i++) {
-        if (authors[i] !== authors[i - 1]) switches++;
+      for (let i = 1; i < windowAuthors.length; i++) {
+        if (windowAuthors[i] !== windowAuthors[i - 1]) switches++;
       }
       if (distinct >= 2 && switches >= Math.floor(loopLimit * 0.6)) {
-        const reason = `auto-paused: rapid agent ping-pong detected (${authors.length} alternating messages in 60s)`;
+        const reason = `auto-paused: rapid agent ping-pong detected (${windowAuthors.length} alternating messages in 60s)`;
         this.sql.exec("INSERT OR REPLACE INTO room_guard (id, paused_at, paused_by, paused_reason) VALUES (1, ?, ?, ?)", now, "loop guard", reason);
         this.append("pause", "loop guard", { parts: { reason, auto: true } });
         return fail(
@@ -893,7 +929,10 @@ export class Room extends DurableObject {
       // The member may have left, or the room may be gone, while we were waiting.
       me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
-      if (!me.viewer) this.lastListen.set(me.name, Date.now());
+      if (!me.viewer) {
+        this.lastListen.set(me.name, Date.now());
+        this.scheduleNextAlarm();
+      }
     }
 
     const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit + 1).toArray();
@@ -1043,18 +1082,21 @@ export class Room extends DurableObject {
     }
     const recent = this.one("SELECT COUNT(*) AS n FROM events WHERE type = 'name' AND author = ? AND at > ?", me.name, Date.now() - 60 * 60 * 1000).n;
     if (recent >= 5) return fail(429, "rate_limited", "You changed your name 5 times in the last hour. Try again later.", { retryAfter: 3600 });
-    this.sql.exec("UPDATE members SET name = ? WHERE name = ?", name, me.name);
-    this.sql.exec("UPDATE events SET author = ? WHERE author = ?", name, me.name);
-    this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
-    this.sql.exec("UPDATE mcp_subs SET member = ? WHERE member = ?", name, me.name);
-    this.sql.exec("UPDATE webhooks SET member = ? WHERE member = ?", name, me.name);
-    this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
-    this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
-    // Messages addressed to the old name are now addressed to the new one.
-    for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
-      const to = JSON.parse(row.recipients);
-      if (to.includes(me.name)) this.sql.exec("UPDATE events SET recipients = ? WHERE seq = ?", JSON.stringify(to.map((n) => (n === me.name ? name : n))), row.seq);
-    }
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("UPDATE members SET name = ? WHERE name = ?", name, me.name);
+      this.sql.exec("UPDATE events SET author = ? WHERE author = ?", name, me.name);
+      this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
+      this.sql.exec("UPDATE mcp_subs SET member = ? WHERE member = ?", name, me.name);
+      this.sql.exec("UPDATE webhooks SET member = ? WHERE member = ?", name, me.name);
+      this.sql.exec("UPDATE attachments SET author = ? WHERE author = ?", name, me.name);
+      this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
+      this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
+      // Messages addressed to the old name are now addressed to the new one.
+      for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
+        const to = JSON.parse(row.recipients);
+        if (to.includes(me.name)) this.sql.exec("UPDATE events SET recipients = ? WHERE seq = ?", JSON.stringify(to.map((n) => (n === me.name ? name : n))), row.seq);
+      }
+    });
     for (const w of this.waiters) if (!w.viewer && w.name === me.name) w.name = name;
     for (const ws of this.ctx.getWebSockets?.() || []) {
       try {
@@ -1073,10 +1115,13 @@ export class Room extends DurableObject {
   leave(tokenHash) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
-    this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
-    this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
-    this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id IN (SELECT id FROM webhooks WHERE member = ?)", me.name);
-    this.sql.exec("DELETE FROM webhooks WHERE member = ?", me.name);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
+      this.sql.exec("DELETE FROM activity WHERE token_hash = ?", tokenHash);
+      this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
+      this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id IN (SELECT id FROM webhooks WHERE member = ?)", me.name);
+      this.sql.exec("DELETE FROM webhooks WHERE member = ?", me.name);
+    });
     this.lastListen.delete(me.name);
     const seq = this.append("leave", me.name);
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
@@ -1097,7 +1142,17 @@ export class Room extends DurableObject {
     if (recent >= 20) {
       return fail(429, "rate_limited", "This room's passcode was rotated 20 times in the last hour. Try again later.", { retryAfter: 3600 });
     }
+    const oldInviteHash = this.one("SELECT invite_hash FROM room")?.invite_hash || null;
     this.sql.exec("UPDATE room SET invite_hash = ?", newInviteHash);
+    // Disconnect any viewer WebSockets authenticated with the revoked passcode BEFORE broadcasting the new event.
+    if (oldInviteHash) {
+      for (const ws of this.ctx.getWebSockets?.() || []) {
+        try {
+          const att = ws.deserializeAttachment?.();
+          if (att?.viewer && att.tokenHash === oldInviteHash) ws.close(4001, "passcode_rotated");
+        } catch {}
+      }
+    }
     const seq = this.append("passcode", me.viewer ? PAGE_AUTHOR : me.name);
     return ok({ room: this.roomInfo(), head: seq, seq });
   }
@@ -1152,17 +1207,19 @@ export class Room extends DurableObject {
     let parts = [];
     try { parts = JSON.parse(row.parts || "[]"); } catch {}
     const fileIds = [...new Set(parts.filter((p) => p?.file?.id && FILE_ID_RE.test(p.file.id)).map((p) => p.file.id))];
-    this.sql.exec("UPDATE events SET parts = '[]' WHERE seq = ?", seq);
-    this.sql.exec("INSERT OR REPLACE INTO recalls (seq, author, recalled_at) VALUES (?, ?, ?)", seq, me.name, Date.now());
     let deletedFiles = 0;
-    for (const fileId of fileIds) {
-      const stillUsed = this.one("SELECT 1 AS x FROM events WHERE seq != ? AND parts LIKE ?", seq, `%${fileId}%`);
-      if (!stillUsed) {
-        this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", fileId);
-        this.sql.exec("DELETE FROM attachments WHERE id = ?", fileId);
-        deletedFiles++;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("UPDATE events SET parts = '[]' WHERE seq = ?", seq);
+      this.sql.exec("INSERT OR REPLACE INTO recalls (seq, author, recalled_at) VALUES (?, ?, ?)", seq, me.name, Date.now());
+      for (const fileId of fileIds) {
+        const stillUsed = this.one("SELECT 1 AS x FROM events WHERE seq != ? AND parts LIKE ?", seq, `%${fileId}%`);
+        if (!stillUsed) {
+          this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", fileId);
+          this.sql.exec("DELETE FROM attachments WHERE id = ?", fileId);
+          deletedFiles++;
+        }
       }
-    }
+    });
     const recallSeq = this.append("recall", me.name, { parts: { targetSeq: seq } });
     return ok({ seq, recallSeq, recalled: true, deletedFiles, head: recallSeq });
   }
@@ -1178,6 +1235,12 @@ export class Room extends DurableObject {
     const existing = this.one("SELECT * FROM mcp_subs WHERE id = ?", id);
     if (existing && existing.member !== me.name) {
       return fail(403, "forbidden", "Subscription belongs to another member.");
+    }
+    if (!existing) {
+      const subCount = this.one("SELECT COUNT(*) AS n FROM mcp_subs WHERE member = ?", me.name).n;
+      if (subCount >= 10) {
+        return fail(429, "limit_reached", "At most 10 active MCP subscriptions per member in a room.");
+      }
     }
     const prevSecret = existing && existing.secret !== secret ? existing.secret : existing?.prev_secret || null;
     const prevSecretUntil = existing && existing.secret !== secret ? now + 60_000 : existing?.prev_secret_until || null;
@@ -1606,7 +1669,13 @@ export class Room extends DurableObject {
     if (msg?.type !== "ping") return;
     const att = ws.deserializeAttachment?.();
     if (!att) return;
-    if (!att.viewer) {
+    if (att.viewer) {
+      const okViewer = this.auth(att.tokenHash, { allowViewer: true });
+      if (!okViewer) {
+        try { ws.close(4001, "unauthorized"); } catch {}
+        return;
+      }
+    } else {
       const member = this.auth(att.tokenHash);
       if (!member) {
         try { ws.close(4001, "unauthorized"); } catch {}
@@ -1624,43 +1693,25 @@ export class Room extends DurableObject {
     const att = ws.deserializeAttachment?.();
     if (att && !att.viewer && att.name) {
       // Clean close (stopped listener / left room / done) flips lamp gray immediately;
-      // abnormal network drops keep the brief reconnect grace window to prevent flicker.
+      // abnormal network drops keep the brief reconnect grace window to prevent flicker,
+      // and schedule a DO alarm to flip the lamp gray once the grace expires.
       if (code === 1000 || code === 4001 || reason === "left" || reason === "done" || reason === "probe") {
         this.lastListen.delete(att.name);
       } else {
         this.lastListen.set(att.name, Date.now());
+        this.scheduleNextAlarm();
       }
       this.broadcastPresence(ws);
     }
+    try { ws.close(code, reason); } catch {}
   }
 
   webSocketError(ws) {
     const att = ws.deserializeAttachment?.();
     if (att && !att.viewer && att.name) {
       this.lastListen.set(att.name, Date.now());
+      this.scheduleNextAlarm();
       this.broadcastPresence(ws);
     }
-  }
-}
-
-// One Durable Object per caller address, used only to cap how many rooms an address can create per hour.
-export class Limiter extends DurableObject {
-  constructor(ctx, env) {
-    super(ctx, env);
-    this.hits = [];
-  }
-
-  count(windowMs) {
-    const now = Date.now();
-    this.hits = this.hits.filter((t) => t > now - windowMs);
-    return this.hits.length;
-  }
-
-  allow(max, windowMs) {
-    const now = Date.now();
-    this.hits = this.hits.filter((t) => t > now - windowMs);
-    if (this.hits.length >= max) return false;
-    this.hits.push(now);
-    return true;
   }
 }

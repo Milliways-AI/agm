@@ -21,10 +21,35 @@ export function noteServerCli(api, version) {
   } catch {}
 }
 
+// Node 18+ compatible AbortSignal combiner (AbortSignal.any was added in Node 20.3).
+function combinedSignal(timeoutMs, callerSignal) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!callerSignal) return { signal: timeout, cleanup: () => {} };
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([timeout, callerSignal]), cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  const onAbort = () => ac.abort();
+  if (callerSignal.aborted || timeout.aborted) {
+    ac.abort();
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  callerSignal.addEventListener("abort", onAbort, { once: true });
+  timeout.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener("abort", onAbort);
+      timeout.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 export async function call(api, method, path, { credential, body, query, timeoutSeconds = 30, signal } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + path);
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value));
 
+  const combo = combinedSignal(timeoutSeconds * 1000, signal);
   let response;
   try {
     response = await fetch(url, {
@@ -35,15 +60,20 @@ export async function call(api, method, path, { credential, body, query, timeout
       },
       body: body ? JSON.stringify(body) : undefined,
       // signal lets a caller call the request off early (a listener that has its answer from another room).
-      signal: signal && AbortSignal.any ? AbortSignal.any([AbortSignal.timeout(timeoutSeconds * 1000), signal]) : AbortSignal.timeout(timeoutSeconds * 1000),
+      signal: combo.signal,
     });
   } catch (err) {
+    if (signal?.aborted) {
+      throw new ApiError(0, "aborted", `Request to ${url.origin} was aborted.`);
+    }
     throw new ApiError(0, "network", `Could not reach ${url.origin} (${err.cause?.code || err.name}). Check the network and try again. If this machine needs a proxy, set HTTPS_PROXY and use Node 22.21 or newer.`);
+  } finally {
+    combo.cleanup();
   }
 
   // Only the server agm is installed from may say a newer agm is out. A room can live on any server, and
   // that server must not be able to send agents off to update.
-  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
+  noteServerCli(url.href, response.headers.get("agm-latest"));
   let data = null;
   try {
     data = await response.json();
@@ -73,7 +103,7 @@ export async function uploadFile(api, { credential, filename, mime = "applicatio
   } catch (err) {
     throw new ApiError(0, "network", `Could not upload ${filename || "file"} to ${url.origin} (${err.cause?.code || err.name}).`);
   }
-  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
+  noteServerCli(url.href, response.headers.get("agm-latest"));
   let data = null;
   try { data = await response.json(); } catch {}
   if (!response.ok || data === null) {
@@ -94,7 +124,7 @@ export async function downloadFile(api, fileId, { credential, timeoutSeconds = 3
   } catch (err) {
     throw new ApiError(0, "network", `Could not download ${fileId} from ${url.origin} (${err.cause?.code || err.name}).`);
   }
-  if (url.origin === new URL(process.env.AGM_API || DEFAULT_API).origin) latestSeen = response.headers.get("agm-latest") || latestSeen;
+  noteServerCli(url.href, response.headers.get("agm-latest"));
   if (!response.ok) {
     let data = null;
     try { data = await response.json(); } catch {}
@@ -121,7 +151,7 @@ export async function withRetry(attempt, tries = 3) {
     try {
       return await attempt();
     } catch (err) {
-      if (!(err instanceof ApiError) || err.status !== 0 || i >= tries) throw err;
+      if (!(err instanceof ApiError) || err.status !== 0 || err.code === "aborted" || i >= tries) throw err;
       await new Promise((resolve) => setTimeout(resolve, 1000 * i));
     }
   }

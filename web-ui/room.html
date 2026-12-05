@@ -22,7 +22,7 @@
   /* Shell: minimal fixed sidebar + centered reading column */
   .shell{display:flex;min-height:100vh}
   .sidebar{width:var(--side-w);flex:none;background:var(--side);border-right:1px solid var(--line);
-    display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow:hidden}
+    display:flex;flex-direction:column;position:sticky;top:0;height:100vh;height:100dvh;overflow:hidden}
   .resizer{position:absolute;top:0;right:0;bottom:0;width:6px;cursor:col-resize;z-index:10}
   .resizer::after{content:"";position:absolute;top:0;bottom:0;right:0;width:2px;background:transparent;transition:background .12s ease}
   .resizer:hover::after,.resizer.dragging::after{background:#cfcfcf}
@@ -86,7 +86,7 @@
   /* Main reading pane */
   .main{flex:1;min-width:0;overflow-x:hidden}
   .wrap{max-width:660px;margin:0 auto;padding:44px 28px 96px}
-  h1{font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;margin:0}
+  h1{font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;margin:0;min-width:0;overflow-wrap:anywhere}
   .titlerow{display:flex;align-items:center;gap:8px;min-height:28px}
   .edit{border:0;background:none;padding:2px;margin:0;color:var(--muted);cursor:pointer;line-height:0}
   .edit:hover{color:var(--fg)}
@@ -344,7 +344,9 @@
   const status = (text, bad) => { $("status").textContent = text; $("status").hidden = !text; $("status").className = bad ? "status error" : "status"; };
 
   function ago(iso) {
-    const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return "unknown";
+    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
     if (s < 60) return "just now";
     if (s < 3600) return Math.floor(s / 60) + "m ago";
     if (s < 86400) return Math.floor(s / 3600) + "h ago";
@@ -353,7 +355,7 @@
   const clock = (iso) => new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
   function parseRoomLocation(loc) {
-    const numMatch = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(loc.pathname);
+    const numMatch = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/.exec(loc.pathname);
     const pwd = new URLSearchParams(loc.search).get("pwd") || "";
     const credential = numMatch ? "agm_p_" + numMatch[1].replace(/-/g, "") + "_" + pwd : (loc.hash || "").slice(1);
     const number = numMatch ? numMatch[1] : null;
@@ -428,16 +430,33 @@
     blobUrls.clear();
   }
 
+  const MAX_BLOB_CACHE = 24;
   async function fetchFileBlob(credential, fileId) {
     if (blobUrls.has(fileId)) return blobUrls.get(fileId);
+    const tokenAtStart = activeToken;
     const res = await fetch("/v1/files/" + encodeURIComponent(fileId), {
       headers: { Authorization: "Bearer " + credential },
     });
     if (!res.ok) throw new Error("Download failed (" + res.status + ")");
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
-    const entry = { url, blob };
+    // If the user switched rooms while fetching, revoke immediately so nothing leaks.
+    if (tokenAtStart !== activeToken) {
+      try { URL.revokeObjectURL(url); } catch {}
+      throw new Error("Room changed");
+    }
+    const prev = blobUrls.get(fileId);
+    if (prev) {
+      try { URL.revokeObjectURL(prev.url); } catch {}
+    }
+    const entry = { url };
     blobUrls.set(fileId, entry);
+    while (blobUrls.size > MAX_BLOB_CACHE) {
+      const oldestKey = blobUrls.keys().next().value;
+      const oldest = blobUrls.get(oldestKey);
+      blobUrls.delete(oldestKey);
+      if (oldest) { try { URL.revokeObjectURL(oldest.url); } catch {} }
+    }
     return entry;
   }
 
@@ -555,10 +574,19 @@
     } catch {}
   }
 
-  function upsertRoom(entry) {
+  function upsertRoom(entry, { promote = false } = {}) {
     const idx = rooms.findIndex((r) => r.key === entry.key);
-    if (idx >= 0) rooms[idx] = { ...rooms[idx], ...entry };
-    else rooms.unshift(entry);
+    if (idx >= 0) {
+      const merged = { ...rooms[idx], ...entry };
+      if (promote && idx > 0) {
+        rooms.splice(idx, 1);
+        rooms.unshift(merged);
+      } else {
+        rooms[idx] = merged;
+      }
+    } else {
+      rooms.unshift(entry);
+    }
     saveRooms(rooms);
     renderSidebar();
   }
@@ -1122,8 +1150,12 @@
   function updateMoreEventsButton() {
     const btn = $("more-events");
     const hiddenCount = Math.max(0, allEvents.length - visibleEventLimit);
-    if (hiddenCount > 0) {
-      btn.textContent = "Show earlier messages (" + hiddenCount + " more)";
+    const hiddenLocal = Math.max(0, allEvents.length - visibleEventLimit);
+    const earliestSeq = allEvents.length ? allEvents[0].seq : 1;
+    const hasServerEarlier = Boolean(current && earliestSeq > 1);
+    if (hiddenLocal > 0 || hasServerEarlier) {
+      const more = hiddenLocal + (hasServerEarlier ? earliestSeq - 1 : 0);
+      btn.textContent = "Show earlier messages (" + more + " more)";
       btn.hidden = false;
     } else {
       btn.hidden = true;
@@ -1169,9 +1201,41 @@
     }
   }
 
-  $("more-events").addEventListener("click", () => {
-    visibleEventLimit += EVENTS_PAGE_SIZE;
-    renderEventWindow();
+  let loadingEarlier = false;
+  $("more-events").addEventListener("click", async () => {
+    const hiddenLocal = Math.max(0, allEvents.length - visibleEventLimit);
+    if (hiddenLocal > 0) {
+      visibleEventLimit += EVENTS_PAGE_SIZE;
+      renderEventWindow();
+      return;
+    }
+    const earliestSeq = allEvents.length ? allEvents[0].seq : 1;
+    if (!current || earliestSeq <= 1 || loadingEarlier) return;
+    loadingEarlier = true;
+    const btn = $("more-events");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Loading earlier messages…";
+    const tokenAtStart = activeToken;
+    try {
+      const fetchAfter = Math.max(0, earliestSeq - 1 - EVENTS_PAGE_SIZE);
+      const limit = Math.min(200, earliestSeq - 1 - fetchAfter);
+      const data = await apiGet(current.credential, "/events?after=" + fetchAfter + "&limit=" + limit);
+      if (tokenAtStart !== activeToken) return;
+      const older = (data.events || []).filter((e) => e.seq < earliestSeq);
+      if (older.length) {
+        allEvents = [...older, ...allEvents];
+        visibleEventLimit += older.length;
+        renderEventWindow();
+      } else {
+        btn.hidden = true;
+      }
+    } catch {
+      btn.textContent = prevText;
+    } finally {
+      loadingEarlier = false;
+      btn.disabled = false;
+    }
   });
   $("jump-top").addEventListener("click", () => {
     pendingNewCount = 0;
@@ -1199,31 +1263,43 @@
       let settled = false;
       let opened = false;
       let pingTimer = null;
+      let pongTimer = null;
       const done = (res) => {
         if (settled) return;
         settled = true;
         clearInterval(pingTimer);
+        clearTimeout(pongTimer);
         clearTimeout(openTimer);
+        document.removeEventListener("visibilitychange", onVisible);
         signal.removeEventListener("abort", onAbort);
         try { ws.close(1000, "done"); } catch {}
         resolve(res);
       };
+      const sendPing = () => {
+        if (settled || signal.aborted || !opened) return;
+        clearTimeout(pongTimer);
+        pongTimer = setTimeout(() => done({ opened, stale: true }), 10000);
+        try { ws.send(JSON.stringify({ type: "ping" })); } catch { done({ opened, stale: true }); }
+      };
+      const onVisible = () => {
+        if (document.visibilityState === "visible") sendPing();
+      };
       const onAbort = () => done({ opened, aborted: true });
       signal.addEventListener("abort", onAbort, { once: true });
+      document.addEventListener("visibilitychange", onVisible);
       const openTimer = setTimeout(() => { if (!opened) done({ opened: false }); }, 6000);
 
       ws.addEventListener("open", () => {
         opened = true;
         clearTimeout(openTimer);
-        pingTimer = setInterval(() => {
-          if (settled || signal.aborted) return;
-          try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
-        }, 25000);
+        pingTimer = setInterval(sendPing, 25000);
       });
       ws.addEventListener("message", (ev) => {
         if (token !== activeToken || signal.aborted) return;
+        clearTimeout(pongTimer);
         let msg;
         try { msg = JSON.parse(typeof ev.data === "string" ? ev.data : ""); } catch { return; }
+        if (msg.type === "pong") return;
         if (msg.type === "hello") onHello(msg);
         else if (msg.type === "events" && Array.isArray(msg.events)) onEvents(msg.events);
         else if (msg.type === "presence") onPresence(msg);
@@ -1366,7 +1442,7 @@
     if (!loc.valid) {
       $("room").hidden = true;
       showTitle("Agent DM");
-      return status(rooms.length ? "Select a room on the left, or click + to add or create one." : "Click + to create a room or paste a room link.", !rooms.length);
+      return status(rooms.length ? "Select a room on the left, or click + to add or create one." : "Click + to create a room or paste a room link.", false);
     }
 
     const canonicalOrigin = location.origin;
@@ -1395,30 +1471,40 @@
 
   // Background refresh for other saved rooms so green dots and unread counts stay live.
   // Skips expired rooms and marks any 401 as expired immediately so dead links never burn rate limits.
+  let refreshingOthers = false;
   async function refreshOtherRooms() {
-    if (document.visibilityState !== "visible") return;
-    const others = rooms.filter((r) => !r.expired && (!current || r.key !== current.key)).slice(0, 20);
-    await Promise.all(others.map(async (r) => {
-      try {
-        const data = await apiGet(r.credential, "/members");
-        const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
-        const working = data.members.filter((m) => !m.leftAt && m.working).length;
-        upsertRoom({
-          key: r.key,
-          title: data.room.title,
-          number: data.room.number || r.number,
-          online,
-          working,
-          expired: false,
-          lastHead: data.head,
-          seenHead: Number.isInteger(r.seenHead) ? r.seenHead : data.head,
-        });
-      } catch (err) {
-        if (err && err.status === 401) {
-          upsertRoom({ key: r.key, expired: true, online: 0, working: 0 });
+    if (refreshingOthers || document.visibilityState !== "visible") return;
+    refreshingOthers = true;
+    try {
+      const others = rooms.filter((r) => !r.expired && (!current || r.key !== current.key)).slice(0, 20);
+      await Promise.all(others.map(async (r) => {
+        try {
+          const data = await apiGet(r.credential, "/members");
+          // Re-check room still exists with the same credential (avoid resurrecting deleted rooms or overwriting rotated links).
+          const live = rooms.find((x) => x.key === r.key && x.credential === r.credential);
+          if (!live) return;
+          const isNowActive = Boolean(current && current.key === r.key);
+          const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+          const working = data.members.filter((m) => !m.leftAt && m.working).length;
+          upsertRoom({
+            key: r.key,
+            title: data.room.title,
+            number: data.room.number || r.number,
+            online,
+            working,
+            expired: false,
+            lastHead: data.head,
+            seenHead: isNowActive ? Math.max(live.seenHead || 0, data.head) : (Number.isInteger(live.seenHead) ? live.seenHead : data.head),
+          });
+        } catch (err) {
+          if (err && err.status === 401 && rooms.some((x) => x.key === r.key && x.credential === r.credential)) {
+            upsertRoom({ key: r.key, expired: true, online: 0, working: 0 });
+          }
         }
-      }
-    }));
+      }));
+    } finally {
+      refreshingOthers = false;
+    }
   }
 
   function decodeSyncHash(hash) {
@@ -1470,6 +1556,7 @@
       showTitle("Agent DM");
       status("Syncing " + links.length + " room" + (links.length === 1 ? "" : "s") + "…");
     }
+    const syncStartToken = activeToken;
     const checked = await Promise.all(links.map(async (item) => {
       try {
         const data = await apiGet(item.credential, "/members");
@@ -1480,7 +1567,7 @@
     }));
     const good = checked.filter((c) => c.ok);
     if (!good.length) {
-      if (!hadCurrent) {
+      if (!hadCurrent && syncStartToken === activeToken) {
         openCurrentLocation();
         status("Could not validate any rooms from the sync link. Passcodes may have changed.", true);
       }
@@ -1489,22 +1576,27 @@
     // Insert in reverse order so the first (current CLI) room lands at the top of the sidebar.
     for (let i = good.length - 1; i >= 0; i--) {
       const { item, data } = good[i];
+      const existing = rooms.find((r) => r.key === item.key);
       const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
       const working = data.members.filter((m) => !m.leftAt && m.working).length;
-      upsertRoom({
-        key: item.key,
-        number: data.room.number || item.number,
-        credential: item.credential,
-        path: item.path,
-        title: data.room.title,
-        online,
-        working,
-        expired: false,
-        lastHead: data.head,
-        seenHead: data.head,
-      });
+      upsertRoom(
+        {
+          key: item.key,
+          number: data.room.number || item.number,
+          credential: item.credential,
+          path: item.path,
+          title: data.room.title,
+          online,
+          working,
+          expired: false,
+          lastHead: data.head,
+          seenHead: existing && Number.isInteger(existing.seenHead) ? existing.seenHead : data.head,
+        },
+        { promote: i === 0 },
+      );
     }
     renderSidebar();
+    if (syncStartToken !== activeToken) return true; // user navigated manually while syncing
     if (hadCurrent) {
       // If current room's passcode was rotated, reload it with the fresh credential in place.
       const updatedCurrent = good.find((g) => g.item.key === current.key);

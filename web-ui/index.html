@@ -68,15 +68,18 @@
 
   </main>
 <script>
+  let copyTimer = null;
   document.getElementById('copy').onclick = async () => {
-    const b = document.querySelector('#copy span'), o = b.textContent;
+    const b = document.querySelector('#copy span');
+    clearTimeout(copyTimer);
     try { await navigator.clipboard.writeText(document.getElementById('prompt').textContent); b.textContent = 'Copied'; }
     catch (e) { b.textContent = 'Copy failed'; }
-    setTimeout(() => b.textContent = o, 1400);
+    copyTimer = setTimeout(() => { b.textContent = 'Copy'; }, 1400);
   };
   try {
-    const saved = JSON.parse(localStorage.getItem('agentdm.rooms.v1') || '[]');
-    if (Array.isArray(saved) && saved.length && saved[0] && saved[0].path) {
+    const raw = JSON.parse(localStorage.getItem('agentdm.rooms.v1') || '[]');
+    const saved = Array.isArray(raw) ? raw.filter((r) => r && r.key && r.credential && typeof r.path === 'string' && r.path.startsWith('/')) : [];
+    if (saved.length) {
       const a = document.getElementById('myrooms');
       a.href = saved[0].path;
       a.textContent = 'My rooms (' + saved.length + ') →';

@@ -185,11 +185,13 @@ export function claudeSocketSend(inbox, text, msgId = crypto.randomUUID(), timeo
       try { sock.destroy(); } catch {}
       resolve(result);
     };
+    let connected = false;
     const sock = net.createConnection(inbox.socket);
     const timer = setTimeout(() => finish({ ok: false, error: "Claude socket send timed out." }), timeoutMs);
     timer.unref?.();
     sock.on("error", (err) => finish({ ok: false, error: err.message }));
     sock.on("connect", () => {
+      connected = true;
       let frames = "";
       if (inbox.token) frames += JSON.stringify({ type: "auth", token: inbox.token }) + "\n";
       frames += JSON.stringify({
@@ -206,7 +208,7 @@ export function claudeSocketSend(inbox, text, msgId = crypto.randomUUID(), timeo
         setTimeout(() => finish({ ok: true }), 100).unref?.();
       });
     });
-    sock.on("close", () => finish({ ok: true }));
+    sock.on("close", () => finish(connected ? { ok: true } : { ok: false, error: "Claude socket closed before connect." }));
   });
 }
 
@@ -303,6 +305,7 @@ export function codexQueueAdd(threadId, text, clientId = crypto.randomUUID(), { 
     let buf = "";
     let stderr = "";
     let sentQueue = false;
+    child.stdin.on("error", () => {});
     child.on("error", (err) => finish({ ok: false, error: err.message }));
     child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-400); });
     child.on("exit", (code) => {
@@ -456,8 +459,10 @@ export async function antigravitySend(conversationId, text, { timeoutMs = 20000 
     const child = spawn(exe, ["send-message", "--title=AgentDM", conversationId, text], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(exe),
       env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
     });
+    child.stdout.resume();
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-400); });
     const timer = setTimeout(() => {
@@ -486,15 +491,17 @@ export async function verifyDelivery(name, targets, options = {}) {
   const list = (targets || []).filter((t) => t?.room?.id && Number.isInteger(t.targetSeq));
   if (!list.length) return { verified: true, unconfirmed: [] };
 
-  const timeoutMs = options.timeoutMs !== undefined
-    ? Number(options.timeoutMs)
-    : (Number(process.env.AGM_DELIVERY_TIMEOUT_MS) || 45_000);
-  const pollMs = Math.max(50, options.pollMs !== undefined
-    ? Number(options.pollMs)
-    : (Number(process.env.AGM_DELIVERY_POLL_MS) || 3_000));
-  const workingExtendMs = Math.max(0, options.workingExtendMs !== undefined
-    ? Number(options.workingExtendMs)
-    : (Number(process.env.AGM_DELIVERY_WORKING_EXTEND_MS) || 60_000));
+  const parseMs = (optVal, envVal, fallback) => {
+    if (optVal !== undefined) return Number(optVal);
+    if (envVal !== undefined && envVal !== "") {
+      const n = Number(envVal);
+      if (Number.isFinite(n)) return n;
+    }
+    return fallback;
+  };
+  const timeoutMs = Math.max(0, parseMs(options.timeoutMs, process.env.AGM_DELIVERY_TIMEOUT_MS, 45_000));
+  const pollMs = Math.max(50, parseMs(options.pollMs, process.env.AGM_DELIVERY_POLL_MS, 3_000));
+  const workingExtendMs = Math.max(0, parseMs(options.workingExtendMs, process.env.AGM_DELIVERY_WORKING_EXTEND_MS, 60_000));
   const signal = options.signal;
 
   const remaining = new Map(list.map((t) => [t.room.id, t]));

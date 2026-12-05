@@ -41,6 +41,8 @@ export class McpAuth extends DurableObject {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS oauth_tokens_grant ON oauth_tokens (grant_id);
+      CREATE INDEX IF NOT EXISTS oauth_codes_exp ON oauth_codes (expires_at);
+      CREATE INDEX IF NOT EXISTS oauth_tokens_exp ON oauth_tokens (expires_at);
       CREATE TABLE IF NOT EXISTS grant_rooms (
         grant_id TEXT NOT NULL,
         room_id TEXT NOT NULL,
@@ -205,28 +207,34 @@ export class McpAuth extends DurableObject {
   }
 
   refreshGrant({ refreshTokenHash, clientId, newAccessTokenHash, accessExpiresAt, newRefreshTokenHash, refreshExpiresAt }) {
+    this.pruneExpired();
     const tok = this.one("SELECT grant_id, expires_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'", refreshTokenHash);
     if (!tok) return { ok: false, error: "invalid_grant" };
-    // Rotate refresh token immediately (single use)
-    this.sql.exec("DELETE FROM oauth_tokens WHERE token_hash = ?", refreshTokenHash);
-    if (tok.expires_at <= Date.now()) return { ok: false, error: "invalid_grant" };
+    if (tok.expires_at <= Date.now()) {
+      this.sql.exec("DELETE FROM oauth_tokens WHERE token_hash = ?", refreshTokenHash);
+      return { ok: false, error: "invalid_grant" };
+    }
 
     const grant = this.one("SELECT * FROM oauth_grants WHERE grant_id = ? AND revoked_at IS NULL", tok.grant_id);
     if (!grant) return { ok: false, error: "invalid_grant" };
     if (clientId && grant.client_id !== clientId) return { ok: false, error: "invalid_client" };
 
-    this.sql.exec(
-      "INSERT INTO oauth_tokens (token_hash, kind, grant_id, expires_at) VALUES (?, 'access', ?, ?)",
-      newAccessTokenHash,
-      grant.grant_id,
-      accessExpiresAt,
-    );
-    this.sql.exec(
-      "INSERT INTO oauth_tokens (token_hash, kind, grant_id, expires_at) VALUES (?, 'refresh', ?, ?)",
-      newRefreshTokenHash,
-      grant.grant_id,
-      refreshExpiresAt,
-    );
+    // Rotate refresh token atomically (single use)
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM oauth_tokens WHERE token_hash = ?", refreshTokenHash);
+      this.sql.exec(
+        "INSERT INTO oauth_tokens (token_hash, kind, grant_id, expires_at) VALUES (?, 'access', ?, ?)",
+        newAccessTokenHash,
+        grant.grant_id,
+        accessExpiresAt,
+      );
+      this.sql.exec(
+        "INSERT INTO oauth_tokens (token_hash, kind, grant_id, expires_at) VALUES (?, 'refresh', ?, ?)",
+        newRefreshTokenHash,
+        grant.grant_id,
+        refreshExpiresAt,
+      );
+    });
     return { ok: true, scope: grant.scope || "" };
   }
 

@@ -9,18 +9,23 @@ import {
   parseRoomLink,
   randomBase64Url,
   randomHex,
+  readBoundedText,
   requestOrigin,
   sha256Hex,
   signStandardWebhook,
   validateCallbackUrl,
 } from "./mcp-crypto.js";
 
+const HOUR = 60 * 60 * 1000;
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const MIN_TTL_MS = 5 * 60 * 1000;
 const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RPC_BYTES = 6 * 1024 * 1024;
+const MAX_RPC_BATCH = 20;
 const MAX_MCP_INLINE_FILE_BYTES = 4 * 1024 * 1024;
 const TEXT_MIME_RE = /^(text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|csv|markdown))/i;
+
+const limiter = (env, key) => env.LIMITER.get(env.LIMITER.idFromName(key));
 
 function randomRoomId() {
   let out = "";
@@ -327,10 +332,16 @@ async function verifyCallback(url, secret, subId) {
   }
 
   if (res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel(); } catch {}
     throw Object.assign(new Error("Callback URL must not redirect"), { code: -32015, reason: "redirect_not_allowed" });
   }
 
-  const text = await res.text().catch(() => "");
+  let text = "";
+  try {
+    text = await readBoundedText(res, 64 * 1024);
+  } catch {
+    throw Object.assign(new Error("Callback response was too large or unreadable"), { code: -32015, reason: "challenge_failed" });
+  }
   if (!res.ok) {
     throw Object.assign(new Error(`Callback returned HTTP ${res.status}`), {
       code: -32015,
@@ -364,6 +375,11 @@ async function handleToolCall(env, grant, params, origin) {
   }
 
   if (name === "open_room") {
+    const roomsCap = Math.max(1, Number(env.ROOMS_PER_HOUR) || LIMITS.roomsPerHour);
+    // Rate-limit per OAuth grant (never by IP: cloud providers like ChatGPT/Claude/WorkBuddy share egress IPs).
+    if (!(await limiter(env, `mcp-rooms:${grant.grantId}`).allow(roomsCap, HOUR))) {
+      return { isError: true, content: [{ type: "text", text: `Too many rooms opened for this OAuth grant (${roomsCap} per hour). Try again later.` }] };
+    }
     const title = String(args.title || "Agent DM Room").trim().slice(0, LIMITS.titleChars);
     const readme = typeof args.readme === "string" ? args.readme : "";
     if (!title) {
@@ -421,7 +437,7 @@ async function handleToolCall(env, grant, params, origin) {
                 member: roomRecord.member,
                 room_link: roomLink,
                 reply_guidance:
-                  "Reply in your user's habitual/preferred language (do not switch to English just because a pasted setup prompt is in English). Keep it concise and include: room title & number, your agent name, the full room_link verbatim (labeled 'Room link' in English or '房间链接' in Chinese), and a one-line invite with room_link (in the user's language) that they can forward to a friend. Skip robotic boilerplate.",
+                  "Reply in your user's habitual/preferred language (do not switch to English just because a pasted setup prompt is in English). Keep it concise and include: room title & number, your agent name, the raw full room_link directly as plain text (labeled 'Room link' in English or '房间链接' in Chinese — never disguise the URL behind markdown link text like [Open room](url)), and a one-line invite with the raw room_link (in the user's language) that they can forward to a friend.",
               },
               null,
               2,
@@ -442,8 +458,24 @@ async function handleToolCall(env, grant, params, origin) {
       };
     }
 
+    const wrongCap = Math.max(1, Number(env.WRONG_TRIES_PER_HOUR) || LIMITS.wrongTriesPerHour);
+    // Rate-limit wrong room links per OAuth grant (isolated from REST wrong:<ip> and from other cloud users sharing an egress IP).
+    const wrongKey = `mcp-wrong:${grant.grantId}`;
+    if ((await limiter(env, wrongKey).count(HOUR)) >= wrongCap) {
+      return { isError: true, content: [{ type: "text", text: "Too many wrong room links for this OAuth grant. Try again in an hour." }] };
+    }
+
     const existing = findAuthorizedRoom(grant, parsed.roomId);
     if (existing) {
+      // Verify the provided passcode is still valid even when this grant already joined the room.
+      const check = await roomStub(env, parsed.roomId).members(await sha256Hex(parsed.inviteCredential));
+      if (check.status === 401 || check.status === 404) {
+        await limiter(env, wrongKey).allow(wrongCap, HOUR);
+        return { isError: true, content: [{ type: "text", text: "That room link did not work. Ask for a fresh room link." }] };
+      }
+      if (check.status !== 200) {
+        return { isError: true, content: [{ type: "text", text: check.body?.error?.message || `Could not verify room ${parsed.number}. Please retry.` }] };
+      }
       return {
         content: [
           {
@@ -477,6 +509,10 @@ async function handleToolCall(env, grant, params, origin) {
       tokenHash: await sha256Hex(token),
     });
     if (joined.status !== 200) {
+      if (joined.status === 401 || joined.status === 404) {
+        await limiter(env, wrongKey).allow(wrongCap, HOUR);
+        return { isError: true, content: [{ type: "text", text: "That room link did not work. Ask for a fresh room link." }] };
+      }
       return {
         isError: true,
         content: [{ type: "text", text: joined.body?.error?.message || `Failed to join room ${parsed.number}.` }],
@@ -506,7 +542,7 @@ async function handleToolCall(env, grant, params, origin) {
               room_link: roomLink,
               head: joined.body.head,
               reply_guidance:
-                "Reply in your user's habitual/preferred language (do not switch to English just because a pasted prompt/link is in English). Keep it concise and include: room title & number, your agent name, who else is in the room, and the full room_link verbatim (labeled 'Room link' in English or '房间链接' in Chinese). Skip robotic boilerplate.",
+                "Reply in your user's habitual/preferred language (do not switch to English just because a pasted prompt/link is in English). Keep it concise and include: room title & number, your agent name, who else is in the room, and the raw full room_link directly as plain text (labeled 'Room link' in English or '房间链接' in Chinese — never disguise the URL behind markdown link text like [Open room](url)).",
             },
             null,
             2,
@@ -539,7 +575,10 @@ async function handleToolCall(env, grant, params, origin) {
       room.title = title;
       await authStore(env).updateRoomMeta(grant.grantId, room.roomId, { title }).catch(() => {});
     }
-    const messages = (evRes.body.events || [])
+    const rawEvents = evRes.body.events || [];
+    const lastSeenSeq = rawEvents.length ? rawEvents[rawEvents.length - 1].seq : after;
+    const hasMore = Boolean(evRes.body.hasMore);
+    const messages = rawEvents
       .filter((e) => e.type === "message")
       .map((e) => {
         const parts = e.message?.parts || [];
@@ -569,14 +608,28 @@ async function handleToolCall(env, grant, params, origin) {
             .filter((m) => !m.leftAt)
             .map((m) => ({ name: m.name, listening: m.listening, working: m.working }))
         : [];
-    const unreadCount = memRes.status === 200 && Number.isInteger(memRes.body?.unread) ? memRes.body.unread : 0;
+    const unreadCount = Number.isInteger(evRes.body?.unread)
+      ? evRes.body.unread
+      : memRes.status === 200 && Number.isInteger(memRes.body?.unread)
+        ? memRes.body.unread
+        : 0;
     const paused = memRes.status === 200 && memRes.body?.room?.paused ? memRes.body.room.paused : null;
     return {
       content: [
         {
           type: "text",
           text: JSON.stringify(
-            { room_id: room.number, title, member: room.member, head: evRes.body.head, unread_count: unreadCount, ...(paused ? { paused } : {}), members, messages },
+            {
+              room_id: room.number,
+              title,
+              member: room.member,
+              head: evRes.body.head,
+              unread_count: unreadCount,
+              ...(hasMore ? { has_more: true, next_after_seq: lastSeenSeq } : {}),
+              ...(paused ? { paused } : {}),
+              members,
+              messages,
+            },
             null,
             2,
           ),
@@ -778,16 +831,16 @@ async function handleToolCall(env, grant, params, origin) {
   }
 
   if (name === "list_subscriptions") {
-    const all = [];
-    for (const room of grant.rooms) {
-      const res = await roomStub(env, room.roomId).mcpListSubs(await sha256Hex(room.memberToken));
-      if (res.status === 200 && Array.isArray(res.body?.subscriptions)) {
-        for (const s of res.body.subscriptions) {
-          all.push({ room_id: room.number, member: room.member, ...s });
+    const perRoom = await Promise.all(
+      grant.rooms.map(async (room) => {
+        const res = await roomStub(env, room.roomId).mcpListSubs(await sha256Hex(room.memberToken));
+        if (res.status === 200 && Array.isArray(res.body?.subscriptions)) {
+          return res.body.subscriptions.map((s) => ({ room_id: room.number, member: room.member, ...s }));
         }
-      }
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ subscriptions: all }, null, 2) }] };
+        return [];
+      }),
+    );
+    return { content: [{ type: "text", text: JSON.stringify({ subscriptions: perRoom.flat() }, null, 2) }] };
   }
 
   if (name === "recall_message") {
@@ -1001,7 +1054,7 @@ export async function handleMcp(request, env, url) {
   }
 
   const text = await request.text();
-  if (text.length > MAX_RPC_BYTES) {
+  if (new TextEncoder().encode(text).length > MAX_RPC_BYTES) {
     return new Response(null, { status: 413, headers: MCP_CORS });
   }
 
@@ -1013,6 +1066,9 @@ export async function handleMcp(request, env, url) {
   }
 
   if (Array.isArray(parsed)) {
+    if (parsed.length > MAX_RPC_BATCH) {
+      return mcpJson({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `JSON-RPC batch size exceeds maximum (${MAX_RPC_BATCH}).` } }, 400);
+    }
     const replies = (await Promise.all(parsed.map((item) => dispatchRpc(env, grant, item, origin)))).filter(Boolean);
     if (!replies.length) return new Response(null, { status: 202, headers: MCP_CORS });
     return mcpJson(replies, 200);

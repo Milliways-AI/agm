@@ -16,15 +16,14 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { call, ApiError, latestSeen, noteServerCli } from "./api.js";
+import { call, ApiError, DEFAULT_API, latestSeen, noteServerCli } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, save } from "./state.js";
 import { codexQueueAdd, antigravitySend, verifyDelivery } from "./harnesses.js";
+import { alive, stateDir as dir, safeName as safe } from "./util.js";
 
-const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
-// Member names are [a-z0-9._-]; anything else is replaced so the name cannot leave the folder.
-const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
+export { alive };
 const memoFile = (name) => path.join(dir(), `listen-${safe(name)}.json`);
 const pidFile = (name) => path.join(dir(), `listen-${safe(name)}.pid`);
 // Remember listener intent until an explicit stop, including across unexpected exits.
@@ -90,18 +89,12 @@ function startedAt(pid) {
     const ps = spawnSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`], { encoding: "utf8", timeout: 3000, windowsHide: true });
     return ps.status === 0 ? ps.stdout.trim() : "";
   }
-  const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+  const ps = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 2000,
+    env: { ...process.env, LC_ALL: "C" },
+  });
   return ps.status === 0 ? ps.stdout.trim() : "";
-}
-
-export function alive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === "EPERM";
-  }
 }
 
 // The listener running for this agent, if there is one: { pid, started, thread? }.
@@ -257,7 +250,8 @@ export async function trySilentListenUpdate(name, target, log = () => {}) {
   }
   const rooms = Object.values(load().profiles?.[name]?.rooms || {});
   if (!rooms.length) return { updated: false, reason: "no_rooms" };
-  const origin = new URL(rooms[0].api).origin;
+  // Only download updates from the trusted configured AGM_API / DEFAULT_API origin, never a third-party room server.
+  const origin = new URL(process.env.AGM_API || DEFAULT_API).origin;
   if (!onDisk || !update.autoUpdateAllowed(onDisk, target) || !update.plan(origin)) {
     return { updated: false, reason: "not_allowed" };
   }
@@ -317,16 +311,21 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
     openTimer = setTimeout(() => { if (!opened) finish(null); }, 8000);
     openTimer.unref?.();
 
+    let lastActivity = Date.now();
     ws.addEventListener("open", () => {
       opened = true;
+      lastActivity = Date.now();
       clearTimeout(openTimer);
       pingTimer = setInterval(() => {
         if (round.over || settled) return;
-        try { ws.send(JSON.stringify({ type: "ping" })); } catch {}
+        // Detect silently dropped TCP/NAT connections after laptop sleep or Wi-Fi handoff.
+        if (Date.now() - lastActivity > 65000) return finish(null);
+        try { ws.send(JSON.stringify({ type: "ping" })); } catch { finish(null); }
       }, 25000);
       pingTimer.unref?.();
     });
     ws.addEventListener("message", (ev) => {
+      lastActivity = Date.now();
       let msg;
       try {
         msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
@@ -366,6 +365,7 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
 // this agent is no longer in the room, or with null when the round was called off.
 async function watchRoom(room, { all, told, round, outstanding, log }) {
   let after = Math.max(room.cursor || 0, told || 0);
+  let skippedOtherSeq = 0;
   let pairMemo;
   // Is a message to everyone meant for me? Only when there are two of us, where "everyone" can mean nobody
   // else. If the room cannot be asked, say yes: a wake too many is better than a message nobody hears.
@@ -392,6 +392,7 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
       if (event.type === "rename" && typeof event.title === "string") renamedTo = event.title;
       if (event.type !== "message" || event.author === room.name) continue;
       if (all || (Array.isArray(event.to) ? event.to.includes(room.name) : await pair())) mine.push(event);
+      else skippedOtherSeq = Math.max(skippedOtherSeq, event.seq);
     }
     if (renamedTo && renamedTo !== room.title) {
       room.title = renamedTo;
@@ -419,7 +420,9 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
     }
     const unread = mine.filter((event) => event.seq > cursor);
     if (!unread.length) return null;
-    if (process.env.AGM_NO_AUTO_ACK_READ !== "1" && unread.every((event) => isPureAckMessage(event))) {
+    // Only auto-mark pure acks read when no earlier unread message from others sits between cursor and this batch.
+    const hasEarlierUnreadOther = (told || 0) > cursor || skippedOtherSeq > cursor;
+    if (!hasEarlierUnreadOther && process.env.AGM_NO_AUTO_ACK_READ !== "1" && unread.every((event) => isPureAckMessage(event))) {
       const marked = await autoMarkRead(room, cursor, after, log);
       if (marked) return null;
     }
@@ -786,7 +789,20 @@ export async function listenHook(name, session) {
     if (hits && wanted(name)?.session === session) {
       if (hits.update) {
         const auto = await trySilentListenUpdate(name, hits.update);
-        if (auto.updated) return; // updated silently; next hook turn runs the new binary
+        if (auto.updated) {
+          release(name);
+          const child = spawnSync(
+            process.execPath,
+            [update.script(), "hook", "--format", "claude", "--as", name, "rewake"],
+            {
+              input: JSON.stringify({ hook_event_name: "Stop", session_id: session }),
+              stdio: ["pipe", "inherit", "inherit"],
+              windowsHide: true,
+            },
+          );
+          process.exitCode = child.status ?? 0;
+          return;
+        }
       }
       if (!hits.update) await markWorking(hits);
       fs.writeSync(2, (hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false })) + "\n");

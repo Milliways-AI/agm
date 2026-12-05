@@ -143,7 +143,7 @@ function isPublicLiteralIp(host) {
     if (ip === "::" || ip === "::1") return false;
     if (/^(fc|fd|fe[89ab]|ff)/.test(ip)) return false;
     if (ip.startsWith("2001:db8:") || ip.startsWith("2002:")) return false;
-    return /^[23]/.test(ip);
+    return /^[23][0-9a-f]{3}:/.test(ip);
   }
   return null; // not an IP literal
 }
@@ -169,8 +169,8 @@ export function validateCallbackUrl(urlStr, { allowLocal = false } = {}) {
   }
   if (allowLocal) return parsed.toString();
 
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
     throw Object.assign(new Error("Callback host is not a public address"), { code: -32015, reason: "non_public_address" });
   }
   const literalCheck = isPublicLiteralIp(host);
@@ -178,6 +178,35 @@ export function validateCallbackUrl(urlStr, { allowLocal = false } = {}) {
     throw Object.assign(new Error("Callback IP is not a public address"), { code: -32015, reason: "non_public_address" });
   }
   return parsed.toString();
+}
+
+// Read up to maxBytes from a Fetch Response body and cancel any remainder to prevent OOM.
+export async function readBoundedText(res, maxBytes = 64 * 1024) {
+  if (!res?.body) return "";
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw Object.assign(new Error(`Response exceeded ${maxBytes} bytes`), { tooLarge: true });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(out);
 }
 
 const PASSCODE_RE = /^[A-Za-z0-9_-]{20,64}$/;

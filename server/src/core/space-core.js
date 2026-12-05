@@ -1253,7 +1253,7 @@ export class SpaceCore {
     }
     if (actor.kind !== "anyone") {
       this.touch(actor);
-      if (wait > 0 && actor.kind === "member") {
+      if (wait > 0 && !peek && actor.kind === "member") {
         this.sql.exec("DELETE FROM space_activity WHERE space_id = ? AND member_id = ? AND source = 'agent'", this.spaceId, actor.id);
       }
     }

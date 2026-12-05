@@ -40,6 +40,8 @@ export const LEGACY_ROOM_SCHEMA = `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS legacy_room_events_client
     ON legacy_room_events(room_id, author, client_id) WHERE client_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS legacy_room_events_author_at
+    ON legacy_room_events(room_id, author, at);
   CREATE TABLE IF NOT EXISTS legacy_room_activity (
     room_id TEXT NOT NULL,
     token_hash TEXT NOT NULL,
