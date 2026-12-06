@@ -23,6 +23,7 @@ import * as harnesses from "./harnesses.js";
 import * as hooks from "./hooks.js";
 import * as codexRules from "./codex.js";
 import * as update from "./update.js";
+import { syncCloudRoomBox } from "./browser.js";
 import { alive, stateDir as dir, safeName as safe, sleep } from "./util.js";
 
 const statusFile = (name) => path.join(dir(), `service-${safe(name)}.json`);
@@ -452,6 +453,10 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     if (healed.needsRestart) quit();
   };
   runPeriodicSelfHeal();
+  // Best-effort RoomBox sync on startup: backfills legacy room hostTokens and pushes memberTokens for Web UI Leave/End room.
+  if (!process.env.AGM_SERVICE_DRYRUN) {
+    syncCloudRoomBox(load(), { as: name }).catch(() => {});
+  }
 
   let stepped = null;
   let failures = 0;

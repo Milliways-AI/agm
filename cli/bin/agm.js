@@ -1035,6 +1035,8 @@ const commands = {
     } catch (err) {
       if (!(err instanceof ApiError) || err.status !== 401) throw err; // already out of the room: just forget it locally
     }
+    const origin = new URL(room.api).origin;
+    const linkMatch = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
     const profile = me(state, flags);
     delete profile.rooms[room.id];
     if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
@@ -1043,6 +1045,10 @@ const commands = {
       listening.unwant(room.name); // no room left to listen to
     }
     save(state);
+    await syncCloudRoomBox(load(), {
+      targetOrigin: origin,
+      leftRoom: linkMatch ? { origin, id: room.id, number: linkMatch[1], pwd: linkMatch[2], title: room.title, memberName: room.name } : null,
+    });
     console.log(`Left "${room.title}". To come back you need the invite again.`);
   },
 

@@ -333,6 +333,10 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
         return;
       }
       if (msg?.cli) noteServerCli(room.api, msg.cli);
+      if (msg?.type === "left") {
+        try { removeLocalRoom(room.name, room.id); } catch {}
+        return finish({ room, left: true });
+      }
       if (msg?.type === "hello" && typeof msg.room?.title === "string" && msg.room.title !== room.title) {
         room.title = msg.room.title;
         try {
@@ -356,7 +360,10 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
         try { removeLocalRoom(room.name, room.id); } catch {}
         return finish({ room, left: true });
       }
-      if (ev.code === 4001 || ev.reason === "left") return finish({ room, left: true });
+      if (ev.code === 4001 || ev.reason === "left") {
+        try { removeLocalRoom(room.name, room.id); } catch {}
+        return finish({ room, left: true });
+      }
       finish(null);
     });
     ws.addEventListener("error", () => {
@@ -393,16 +400,20 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
     const mine = [];
     let renamedTo = null;
     let roomEnded = false;
+    let selfLeft = false;
     for (const event of events) {
       if (event.type === "rename" && typeof event.title === "string") renamedTo = event.title;
       if (event.type === "end") roomEnded = true;
+      if (event.type === "leave" && event.author === room.name) selfLeft = true;
       if (event.type !== "message" || event.author === room.name) continue;
       if (all || (Array.isArray(event.to) ? event.to.includes(room.name) : await pair())) mine.push(event);
       else skippedOtherSeq = Math.max(skippedOtherSeq, event.seq);
     }
-    if (roomEnded) {
+    if (roomEnded || selfLeft) {
       try { removeLocalRoom(room.name, room.id); } catch {}
-      log?.(`Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`);
+      log?.(roomEnded
+        ? `Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`
+        : `Left room "${room.title}" (${room.id}); stopped listening and removed from active rooms.`);
       return { room, left: true };
     }
     if (renamedTo && renamedTo !== room.title) {
@@ -479,7 +490,11 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
         log?.(`Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`);
         return { room, left: true };
       }
-      if (err instanceof ApiError && err.status === 401) return { room, left: true };
+      if (err instanceof ApiError && err.status === 401) {
+        try { removeLocalRoom(room.name, room.id); } catch {}
+        log?.(`Credential revoked for "${room.title}" (${room.id}); stopped listening and removed from active rooms.`);
+        return { room, left: true };
+      }
       errors++;
       const delay = errors === 1 ? 2000 : errors === 2 ? 5000 : 15000;
       await Promise.race([sleep(delay), round.ended]);

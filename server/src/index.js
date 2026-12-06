@@ -367,6 +367,12 @@ async function memberRequest(request, env, url, route) {
       return answer(await stub.resume(tokenHash));
     case "POST /v1/room/end":
       return answer(await stub.end(tokenHash));
+    case "POST /v1/room/host-token": {
+      const hostToken = `agm_h_${credential.roomId}_${randomSecret()}`;
+      const result = await stub.claimHostToken(tokenHash, await sha256(hostToken));
+      if (result.status !== 200) return answer(result);
+      return json({ ...result.body, hostToken });
+    }
   }
   const delMessage = /^DELETE \/v1\/messages\/(\d{1,12})$/.exec(route);
   if (delMessage) return answer(await stub.recall(tokenHash, Number(delMessage[1])));
@@ -557,6 +563,7 @@ export default {
         case "POST /v1/room/pause":
         case "POST /v1/room/resume":
         case "POST /v1/room/end":
+        case "POST /v1/room/host-token":
           return await memberRequest(request, env, url, route);
       }
       if (/^DELETE \/v1\/box\/rooms\/[0-9-]{9,11}$/.test(route)) {

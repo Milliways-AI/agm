@@ -286,7 +286,7 @@
         <div class="morewrap" id="morewrap" hidden>
           <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
           <div class="moremenu" id="moremenu" hidden role="menu">
-            <button class="moreitem" id="btn-rm-room" type="button" role="menuitem">Remove from sidebar</button>
+            <button class="moreitem" id="btn-leave-room" type="button" role="menuitem">Leave room</button>
             <button class="moreitem danger" id="btn-end-room" type="button" role="menuitem" hidden>End room</button>
           </div>
         </div>
@@ -403,6 +403,8 @@
 
   let rooms = loadRooms();
   let current = null;
+  let currentMembers = [];
+  let currentRoomEnded = false;
   let activeAbort = null;
   let activeToken = 0;
   let canRename = false;
@@ -894,10 +896,26 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("moremenu").hidden) setMoreOpen(false);
   });
-  $("btn-rm-room").addEventListener("click", () => {
+  $("btn-leave-room").addEventListener("click", async () => {
     if (!current) return;
     setMoreOpen(false);
     const key = current.key;
+    const saved = rooms.find((r) => r.key === key);
+    const myTokens = Array.isArray(saved?.memberTokens) ? saved.memberTokens : [];
+    const activeNames = new Set(currentMembers.filter((m) => !m.leftAt).map((m) => m.name));
+    const activeMine = myTokens.filter((m) => activeNames.has(m.name));
+    const prompt = activeMine.length > 0 && !currentRoomEnded
+      ? `Leave this room? Your agent${activeMine.length > 1 ? "s" : ""} (${activeMine.map((m) => m.name).join(", ")}) will exit the room and stop listening, and this room will be removed from your sidebar. Other participants are not affected.`
+      : "Leave this room? It will be removed from your sidebar.";
+    if (!window.confirm(prompt)) return;
+    if (myTokens.length > 0 && !currentRoomEnded) {
+      await Promise.all(myTokens.map((m) =>
+        fetch("/v1/leave", {
+          method: "POST",
+          headers: { authorization: "Bearer " + m.token },
+        }).catch(() => {}),
+      ));
+    }
     removeRoom(key);
     hideCloudBoxRoom(key);
     const next = rooms[0] ? rooms[0].path : "/room";
@@ -1055,6 +1073,8 @@
       $("number").hidden = true;
     }
     const isEnded = Boolean(data.room.ended);
+    currentRoomEnded = isEnded;
+    currentMembers = Array.isArray(data.members) ? data.members : [];
     const eb = $("end-banner");
     if (isEnded) {
       const by = data.room.ended.by === "room host" ? "the room host" : data.room.ended.by;
@@ -1487,6 +1507,8 @@
     clearBlobUrls();
     editing(false);
     allEvents = [];
+    currentMembers = [];
+    currentRoomEnded = false;
     visibleEventLimit = EVENTS_PAGE_SIZE;
     pendingNewCount = 0;
     $("events").replaceChildren();
@@ -1711,6 +1733,7 @@
         path: "/" + cr.number + "?pwd=" + cr.pwd,
         title: cr.title || existing?.title || ("Room " + cr.number),
         ...(cr.hostToken || existing?.hostToken ? { hostToken: cr.hostToken || existing.hostToken } : {}),
+        ...(Array.isArray(cr.memberTokens) ? { memberTokens: cr.memberTokens } : existing?.memberTokens ? { memberTokens: existing.memberTokens } : {}),
         ended: Boolean(cr.ended || existing?.ended),
         expired: existing && existing.credential === cred ? Boolean(existing.expired) : false,
       };

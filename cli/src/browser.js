@@ -48,16 +48,23 @@ function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
   const seen = new Map();
   const normTargetOrigin = targetOrigin ? targetOrigin.replace(/\/+$/, "").toLowerCase() : null;
 
-  const addRoom = (room, isCurrent) => {
+  const addRoom = (profileName, room, isCurrent) => {
     const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
     if (!m) return;
     const origin = m[1].replace(/\/+$/, "");
     const originKey = origin.toLowerCase();
     if (normTargetOrigin && originKey !== normTargetOrigin) return;
+    const memberToken = typeof room.token === "string" && room.token.startsWith(`agm_m_${room.id}_`) ? room.token : null;
     const dedupeKey = `${originKey}:${room.id}`;
     if (seen.has(dedupeKey)) {
       const existing = seen.get(dedupeKey);
       if (!existing.hostToken && room.hostToken) existing.hostToken = room.hostToken;
+      if (memberToken && !existing.memberTokens.some((x) => x.name === profileName)) {
+        existing.memberTokens.push({ name: profileName, token: memberToken });
+      }
+      if (!existing.hostToken && !existing.legacyCandidate && memberToken && !room.hostBackfillTried) {
+        existing.legacyCandidate = { name: profileName, token: memberToken };
+      }
       return;
     }
     if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, originKey, rooms: [], removed: [] });
@@ -67,6 +74,8 @@ function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
       pwd: m[3],
       title: room.title || m[2],
       ...(room.hostToken ? { hostToken: room.hostToken } : {}),
+      memberTokens: memberToken ? [{ name: profileName, token: memberToken }] : [],
+      ...(!room.hostToken && memberToken && !room.hostBackfillTried ? { legacyCandidate: { name: profileName, token: memberToken } } : {}),
     };
     seen.set(dedupeKey, entry);
     if (isCurrent) byOrigin.get(originKey).rooms.unshift(entry);
@@ -77,7 +86,7 @@ function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
     const profile = state.profiles?.[name];
     if (!profile) continue;
     for (const room of Object.values(profile.rooms || {})) {
-      addRoom(room, room.id === profile.current);
+      addRoom(name, room, room.id === profile.current);
     }
   }
   for (const item of removed) {
@@ -91,11 +100,11 @@ function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
   return byOrigin;
 }
 
-// Lazily creates a personal cloud RoomBox for an origin, pushes all local rooms (+ hostTokens),
-// and optionally mints short-lived single-use claim tickets for auto-open and human-clickable Room Browser links.
+// Lazily creates a personal cloud RoomBox for an origin, backfills legacy room hostTokens once,
+// pushes all local rooms (+ hostTokens + memberTokens), and optionally mints short-lived single-use claim tickets.
 export async function syncCloudRoomBox(
   state,
-  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], endedRoom = null, mintAutoTicket = false, mintClickTicket = false } = {},
+  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], endedRoom = null, leftRoom = null, mintAutoTicket = false, mintClickTicket = false } = {},
 ) {
   const byOrigin = collectBuckets(state, { as, targetOrigin });
   if (endedRoom?.origin && endedRoom?.number && endedRoom?.pwd) {
@@ -107,10 +116,60 @@ export async function syncCloudRoomBox(
     if (existing) existing.ended = true;
     else bucket.rooms.unshift({ id: endedRoom.id, number: endedRoom.number, pwd: endedRoom.pwd, title: endedRoom.title, hostToken: endedRoom.hostToken, ended: true });
   }
+  if (leftRoom?.origin && leftRoom?.number && leftRoom?.pwd && leftRoom?.memberName) {
+    const origin = leftRoom.origin.replace(/\/+$/, "");
+    const originKey = origin.toLowerCase();
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, originKey, rooms: [], removed: [] });
+    const bucket = byOrigin.get(originKey);
+    const existing = bucket.rooms.find((r) => r.id === leftRoom.id);
+    if (existing) {
+      existing.removeMemberNames = [...new Set([...(existing.removeMemberNames || []), leftRoom.memberName])];
+    } else {
+      bucket.rooms.push({
+        id: leftRoom.id,
+        number: leftRoom.number,
+        pwd: leftRoom.pwd,
+        title: leftRoom.title,
+        removeMemberNames: [leftRoom.memberName],
+      });
+    }
+  }
   const results = [];
   for (const bucket of byOrigin.values()) {
     const api = `${bucket.origin}/v1`;
     try {
+      // One-time best-effort hostToken backfill for legacy pre-0.9.33 rooms where our agent is the creator.
+      let stateMutated = false;
+      let latestForBackfill = null;
+      for (const r of bucket.rooms) {
+        if (r.hostToken || !r.legacyCandidate) continue;
+        try {
+          const claimed = await call(api, "POST", "/room/host-token", { credential: r.legacyCandidate.token, timeoutSeconds: 4 });
+          if (claimed?.hostToken) {
+            r.hostToken = claimed.hostToken;
+            latestForBackfill ||= load();
+            for (const p of Object.values(latestForBackfill.profiles || {})) {
+              if (p.rooms?.[r.id]) {
+                p.rooms[r.id].hostToken = claimed.hostToken;
+                delete p.rooms[r.id].hostBackfillTried;
+                stateMutated = true;
+              }
+            }
+          }
+        } catch (err) {
+          if (err?.status === 403 || err?.status === 409 || err?.status === 410) {
+            latestForBackfill ||= load();
+            for (const p of Object.values(latestForBackfill.profiles || {})) {
+              if (p.rooms?.[r.id] && !p.rooms[r.id].hostToken) {
+                p.rooms[r.id].hostBackfillTried = true;
+                stateMutated = true;
+              }
+            }
+          }
+        }
+      }
+      if (stateMutated && latestForBackfill) save(latestForBackfill);
+
       const fresh = load();
       fresh.syncBoxes ||= {};
       let box = fresh.syncBoxes[bucket.originKey];
@@ -134,6 +193,8 @@ export async function syncCloudRoomBox(
           pwd: r.pwd,
           title: r.title,
           ...(r.hostToken ? { hostToken: r.hostToken } : {}),
+          ...(r.memberTokens?.length ? { memberTokens: r.memberTokens } : {}),
+          ...(r.removeMemberNames?.length ? { removeMemberNames: r.removeMemberNames } : {}),
           ...(r.ended ? { ended: true } : {}),
         })),
         ...(focusRoomId ? { focusKey: focusRoomId } : {}),

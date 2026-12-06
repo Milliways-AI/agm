@@ -10,9 +10,50 @@ const MAX_ROOMS_PER_BOX = 200;
 const MAX_ACTIVE_CLAIMS = 30;
 const MAX_SESSIONS = 100;
 const DEFAULT_CLAIM_TTL_MS = 10 * 60 * 1000;
+const MAX_MEMBER_TOKENS_PER_ROOM = 20;
 const NUMBER_RE = /^\d{3}-\d{3}-\d{3}$/;
 const PWD_RE = /^[A-Za-z0-9_-]{20,64}$/;
 const HOST_TOKEN_RE = /^agm_h_\d{9}_[A-Za-z0-9_-]{20,}$/;
+const MEMBER_TOKEN_RE = /^agm_m_\d{9}_[A-Za-z0-9_-]{20,}$/;
+const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+
+function parseMemberTokens(raw, key) {
+  if (!raw) return [];
+  let list;
+  try {
+    list = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  const prefix = `agm_m_${key}_`;
+  const byName = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const name = String(item.name || "").trim();
+    const token = String(item.token || "").trim();
+    if (!MEMBER_NAME_RE.test(name) || !MEMBER_TOKEN_RE.test(token) || !token.startsWith(prefix)) continue;
+    byName.set(name, { name, token });
+    if (byName.size >= MAX_MEMBER_TOKENS_PER_ROOM) break;
+  }
+  return [...byName.values()];
+}
+
+function mergeMemberTokens(existingRaw, incomingList, removeNames, key) {
+  const byName = new Map();
+  for (const item of parseMemberTokens(existingRaw, key)) byName.set(item.name, item);
+  if (Array.isArray(removeNames)) {
+    for (const n of removeNames) byName.delete(String(n || "").trim());
+  }
+  if (Array.isArray(incomingList)) {
+    for (const item of parseMemberTokens(incomingList, key)) {
+      if (byName.size >= MAX_MEMBER_TOKENS_PER_ROOM && !byName.has(item.name)) break;
+      byName.set(item.name, item);
+    }
+  }
+  const merged = [...byName.values()];
+  return merged.length ? JSON.stringify(merged) : null;
+}
 
 const ok = (body, status = 200) => ({ status, body });
 const fail = (status, code, message) => ({ status, body: { error: { code, message } } });
@@ -23,6 +64,14 @@ export class RoomBox extends DurableObject {
     this.sql = ctx.storage.sql;
     this.alarmSetAt = 0;
     this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='box_meta'").toArray().length > 0;
+    if (this.exists) this.migrate();
+  }
+
+  migrate() {
+    const cols = this.sql.exec("PRAGMA table_info(box_rooms)").toArray().map((c) => c.name);
+    if (!cols.includes("member_tokens")) {
+      this.sql.exec("ALTER TABLE box_rooms ADD COLUMN member_tokens TEXT");
+    }
   }
 
   one(query, ...args) {
@@ -61,7 +110,7 @@ export class RoomBox extends DurableObject {
   snapshot() {
     const meta = this.one("SELECT box_id, version, updated_at FROM box_meta WHERE id = 1");
     const activeRows = this.sql
-      .exec("SELECT room_key, number, pwd, title, host_token, ended, sort_order, updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
+      .exec("SELECT room_key, number, pwd, title, host_token, member_tokens, ended, sort_order, updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
       .toArray();
     const hiddenRows = this.sql
       .exec("SELECT room_key FROM box_rooms WHERE hidden = 1")
@@ -69,16 +118,20 @@ export class RoomBox extends DurableObject {
     return {
       boxId: meta.box_id,
       version: meta.version,
-      rooms: activeRows.map((r) => ({
-        key: r.room_key,
-        number: r.number,
-        pwd: r.pwd,
-        path: `/${r.number}?pwd=${r.pwd}`,
-        title: r.title || `Room ${r.number}`,
-        ...(r.host_token ? { hostToken: r.host_token } : {}),
-        ...(r.ended ? { ended: true } : {}),
-        updatedAt: r.updated_at,
-      })),
+      rooms: activeRows.map((r) => {
+        const memberTokens = parseMemberTokens(r.member_tokens, r.room_key);
+        return {
+          key: r.room_key,
+          number: r.number,
+          pwd: r.pwd,
+          path: `/${r.number}?pwd=${r.pwd}`,
+          title: r.title || `Room ${r.number}`,
+          ...(r.host_token ? { hostToken: r.host_token } : {}),
+          ...(memberTokens.length ? { memberTokens } : {}),
+          ...(r.ended ? { ended: true } : {}),
+          updatedAt: r.updated_at,
+        };
+      }),
       hiddenKeys: hiddenRows.map((r) => r.room_key),
     };
   }
@@ -107,6 +160,7 @@ export class RoomBox extends DurableObject {
         pwd TEXT NOT NULL,
         title TEXT,
         host_token TEXT,
+        member_tokens TEXT,
         ended INTEGER NOT NULL DEFAULT 0,
         hidden INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 1000,
@@ -154,20 +208,24 @@ export class RoomBox extends DurableObject {
           : null;
         const ended = item.ended ? 1 : 0;
 
-        const existing = this.one("SELECT room_key, pwd, title, host_token, ended, hidden, sort_order FROM box_rooms WHERE room_key = ?", key);
+        const existing = this.one("SELECT room_key, pwd, title, host_token, member_tokens, ended, hidden, sort_order FROM box_rooms WHERE room_key = ?", key);
         if (existing) {
           // Respect user's explicit hide tombstone unless explicitly unhidden (e.g. re-joined/re-opened/added).
           const nextHidden = existing.hidden && !unhide.has(key) ? 1 : 0;
           const nextTitle = title || existing.title || `Room ${number}`;
           const nextHost = hostToken || existing.host_token || null;
           const nextEnded = existing.ended || ended ? 1 : 0;
+          const nextMembers = (Array.isArray(item.memberTokens) || Array.isArray(item.removeMemberNames))
+            ? mergeMemberTokens(existing.member_tokens, item.memberTokens, item.removeMemberNames, key)
+            : (existing.member_tokens || null);
           const nextSort = focusNorm === key ? 0 : (existing.sort_order > 0 ? existing.sort_order : i + 10);
           this.sql.exec(
-            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ? WHERE room_key = ?",
+            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, member_tokens = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ? WHERE room_key = ?",
             number,
             pwd,
             nextTitle,
             nextHost,
+            nextMembers,
             nextEnded,
             nextHidden,
             nextSort,
@@ -178,13 +236,17 @@ export class RoomBox extends DurableObject {
           const total = this.one("SELECT COUNT(*) AS n FROM box_rooms").n;
           if (total >= MAX_ROOMS_PER_BOX) continue;
           const sortOrder = focusNorm === key ? 0 : i + 10;
+          const nextMembers = Array.isArray(item.memberTokens)
+            ? mergeMemberTokens(null, item.memberTokens, item.removeMemberNames, key)
+            : null;
           this.sql.exec(
-            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, ended, hidden, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
             key,
             number,
             pwd,
             title || `Room ${number}`,
             hostToken,
+            nextMembers,
             ended,
             sortOrder,
             now,
@@ -209,11 +271,11 @@ export class RoomBox extends DurableObject {
     this.ctx.storage.transactionSync(() => {
       const existing = this.one("SELECT room_key FROM box_rooms WHERE room_key = ?", key);
       if (existing) {
-        this.sql.exec("UPDATE box_rooms SET hidden = 1, updated_at = ? WHERE room_key = ?", now, key);
+        this.sql.exec("UPDATE box_rooms SET hidden = 1, member_tokens = NULL, updated_at = ? WHERE room_key = ?", now, key);
       } else {
         const number = `${key.slice(0, 3)}-${key.slice(3, 6)}-${key.slice(6)}`;
         this.sql.exec(
-          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, ended, hidden, sort_order, updated_at) VALUES (?, ?, '', '', NULL, 0, 1, 9999, ?)",
+          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at) VALUES (?, ?, '', '', NULL, NULL, 0, 1, 9999, ?)",
           key,
           number,
           now,

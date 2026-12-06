@@ -299,9 +299,85 @@ test("0.9.33 CLI: Room browser vs Share link split, agm end permission & auto-cl
   assert.equal(amyBoxPull.data.rooms[0].ended, true);
 });
 
-test("0.9.33 Web UI invariants: Remove from sidebar, host-only End room, archive banner, #claim= sync", () => {
+test("0.9.34 Leave room (real agent exit via RoomBox memberTokens) + live listener auto-cleanup + host-token guards", async (t) => {
+  const amyHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0934-amy-"));
+  const bobHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0934-bob-"));
+  t.after(() => {
+    fs.rmSync(amyHome, { recursive: true, force: true });
+    fs.rmSync(bobHome, { recursive: true, force: true });
+  });
+
+  // 1) Amy opens room -> RoomBox receives both hostToken AND Amy's memberToken.
+  const opened = await runCli(amyHome, ["open", "Leave Room Test", "--as", "amy-mac-claude", "--no-hello"]);
+  assert.equal(opened.code, 0, opened.err);
+  const shareSection = opened.out.split(/Share with a friend/)[1] || "";
+  const shareUrl = /(https?:\/\/[^\s]+\/\d{3}-\d{3}-\d{3}\?pwd=[A-Za-z0-9_-]+)/.exec(shareSection)?.[1];
+  assert.ok(shareUrl);
+
+  const amyClaimMatch = /#claim=(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]+)/.exec(opened.out);
+  assert.ok(amyClaimMatch);
+  const amyBox = await http("POST", "/box/claim", { body: { ticket: amyClaimMatch[1] } });
+  assert.equal(amyBox.status, 200);
+  assert.equal(amyBox.data.rooms[0].memberTokens?.length, 1);
+  assert.equal(amyBox.data.rooms[0].memberTokens[0].name, "amy-mac-claude");
+  assert.match(amyBox.data.rooms[0].memberTokens[0].token, /^agm_m_/);
+
+  // 2) Existing 0.9.33+ room already has host_hash -> POST /v1/room/host-token rejects with 409 already_has_host (never overwrites).
+  const alreadyHost = await http("POST", "/room/host-token", { credential: amyBox.data.rooms[0].memberTokens[0].token });
+  assert.equal(alreadyHost.status, 409);
+  assert.equal(alreadyHost.data.error?.code, "already_has_host");
+
+  // 3) Bob joins via shareUrl -> Bob's RoomBox has Bob's memberToken (and NO hostToken).
+  const joined = await runCli(bobHome, ["join", shareUrl, "--as", "bob-pc-codex", "--no-hello"]);
+  assert.equal(joined.code, 0, joined.err);
+  const bobClaimMatch = /#claim=(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]+)/.exec(joined.out);
+  assert.ok(bobClaimMatch);
+  const bobBox = await http("POST", "/box/claim", { body: { ticket: bobClaimMatch[1] } });
+  assert.equal(bobBox.status, 200);
+  assert.equal(bobBox.data.rooms[0].hostToken, undefined);
+  assert.equal(bobBox.data.rooms[0].memberTokens?.length, 1);
+  assert.equal(bobBox.data.rooms[0].memberTokens[0].name, "bob-pc-codex");
+  const bobMemberToken = bobBox.data.rooms[0].memberTokens[0].token;
+  const roomKey = bobBox.data.rooms[0].key;
+
+  // 4) Start Bob's live listener, then simulate Web UI "Leave room" (POST /v1/leave + DELETE /v1/box/rooms/:key).
+  const bobListen = spawn(process.execPath, [BIN, "listen", "--as", "bob-pc-codex", "--every", "1"], {
+    cwd: bobHome,
+    env: cleanEnv(bobHome),
+  });
+  let listenOut = "";
+  let listenErr = "";
+  bobListen.stdout.on("data", (d) => { listenOut += d; });
+  bobListen.stderr.on("data", (d) => { listenErr += d; });
+  const bobClosed = new Promise((resolve) => bobListen.on("close", resolve));
+  t.after(() => { try { bobListen.kill("SIGTERM"); } catch {} });
+  await new Promise((r) => setTimeout(r, 800));
+
+  const webLeave = await http("POST", "/leave", { credential: bobMemberToken });
+  assert.equal(webLeave.status, 200);
+  const hideRes = await http("DELETE", `/box/rooms/${roomKey}`, { credential: bobBox.data.boxToken });
+  assert.equal(hideRes.status, 200);
+  assert.equal(hideRes.data.rooms.length, 0);
+
+  // Bob's listener exits automatically and removes the room from Bob's local config.json!
+  const bobExitCode = await Promise.race([
+    bobClosed,
+    new Promise((resolve) => setTimeout(() => resolve("TIMEOUT"), 6000)),
+  ]);
+  assert.notEqual(bobExitCode, "TIMEOUT", `Bob's listener should exit on Web UI Leave room (out=${listenOut}, err=${listenErr})`);
+  const bobCfg = JSON.parse(fs.readFileSync(path.join(bobHome, "config.json"), "utf8"));
+  assert.equal(Object.keys(bobCfg.profiles?.["bob-pc-codex"]?.rooms || {}).length, 0, "left room must be removed from Bob's active rooms");
+
+  // Meanwhile, Amy is STILL active in the room and can still speak!
+  const amySay = await runCli(amyHome, ["say", "Still open after Bob left", "--as", "amy-mac-claude"]);
+  assert.equal(amySay.code, 0, amySay.err);
+});
+
+test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, archive banner, #claim= sync", () => {
   const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
-  assert.ok(roomHtml.includes("Remove from sidebar"), "Remove room should be renamed to Remove from sidebar");
+  assert.ok(roomHtml.includes('id="btn-leave-room"') && roomHtml.includes("Leave room"), "Leave room menu item must exist");
+  assert.ok(!roomHtml.includes("Remove from sidebar"), "old Remove from sidebar label should be replaced by Leave room");
+  assert.ok(roomHtml.includes("/v1/leave") && roomHtml.includes("memberTokens"), "Leave room must call /v1/leave using synced memberTokens");
   assert.ok(roomHtml.includes('id="btn-end-room"') && roomHtml.includes("End room"), "host-only End room menu item must exist");
   assert.ok(roomHtml.includes('id="end-banner"'), "ended archive banner must exist");
   assert.ok(roomHtml.includes("/v1/box/claim"), "room.html must redeem one-time #claim= tickets");

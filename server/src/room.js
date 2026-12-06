@@ -243,7 +243,7 @@ export class Room extends DurableObject {
       for (const ws of sockets) {
         try {
           const att = ws.deserializeAttachment?.();
-          if (!att || (!att.viewer && att.name === author)) continue;
+          if (!att || (!att.viewer && att.name === author && type !== "end" && type !== "leave")) continue;
           ws.send(payload);
         } catch {
           // closed socket; cleaned up by runtime
@@ -899,9 +899,13 @@ export class Room extends DurableObject {
     for (const ws of this.ctx.getWebSockets?.() || []) {
       try {
         const att = ws.deserializeAttachment?.();
-        if (att && !att.viewer && att.name === me.name) ws.close(1000, "left");
+        if (att && !att.viewer && att.name === me.name) {
+          try { ws.send(JSON.stringify({ type: "left", seq })); } catch {}
+          ws.close(1000, "left");
+        }
       } catch {}
     }
+    this.broadcastPresence();
     return ok({ seq });
   }
 
@@ -985,6 +989,36 @@ export class Room extends DurableObject {
     this.broadcastPresence();
     this.touch();
     return ok({ room: this.roomInfo(), seq, head: seq, ended: true });
+  }
+
+  // One-time host-token backfill for legacy rooms created before 0.9.33 (where room_host.host_hash is NULL).
+  // Allows only the earliest member (or sole active member) to mint a hostToken once so Web UI shows End room.
+  claimHostToken(tokenHash, newHostHash) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
+    const host = this.hostRow();
+    if (host?.host_hash) {
+      return fail(409, "already_has_host", "This room already has a host credential.");
+    }
+    if (host?.creator_member) {
+      if (host.creator_member !== me.name) {
+        return fail(403, "forbidden", "Only the room creator can claim the host credential.");
+      }
+    } else {
+      const earliest = this.one("SELECT name FROM members ORDER BY joined_at ASC, name ASC LIMIT 1")?.name;
+      const activeCount = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+      if (earliest !== me.name && activeCount > 1) {
+        return fail(403, "forbidden", "Only the room creator can claim the host credential.");
+      }
+    }
+    this.sql.exec(
+      "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, NULL, NULL)",
+      newHostHash,
+      me.name,
+    );
+    this.touch();
+    return ok({ room: this.roomInfo(), creator: me.name });
   }
 
   // ---- P0-4 room guardrails: pause/resume & sender-side message/attachment recall ----
