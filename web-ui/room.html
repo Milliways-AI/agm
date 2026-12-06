@@ -130,6 +130,7 @@
   @keyframes pulse{50%{opacity:.45}}
   @media(prefers-reduced-motion:reduce){.dot.working{animation:none}}
   .dot.on{background:#22a45d}
+  .dot.polling{background:#3b82f6}
   .name{font-weight:500;min-width:0;overflow-wrap:anywhere}
   .name.gone{color:var(--muted);font-weight:400}
   .state{color:var(--muted);font-size:13px;margin-left:auto;white-space:nowrap}
@@ -688,14 +689,20 @@
       if (unread > 0) top.append(el("span", "badge", unread > 99 ? "99+" : String(unread)));
 
       const sub = el("div", "r-sub");
-      const dotCls = (r.expired || r.ended) ? "dot" : r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : "dot";
+      const dotCls = (r.expired || r.ended) ? "dot" : r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : r.polling > 0 ? "dot polling" : "dot";
       sub.append(el("span", dotCls));
       if (r.ended) {
         sub.append(el("span", "r-ended", "ended"));
       } else if (r.expired) {
         sub.append(el("span", "r-expired", "link expired"));
       } else {
-        const onlineText = r.online === undefined ? "…" : (r.online > 0 ? r.online + " listening" : "0 listening");
+        const onlineText = r.online === undefined
+          ? "…"
+          : r.online > 0
+            ? r.online + " listening"
+            : r.polling > 0
+              ? r.polling + " polling"
+              : "0 listening";
         sub.append(el("span", "r-online", onlineText));
       }
       if (r.number) sub.append(el("span", "r-num", "· " + r.number));
@@ -1161,14 +1168,36 @@
     }
   });
 
-  function memberRow(m, head) {
+  const POLLING_WINDOW_MS = 35 * 60 * 1000;
+  function isPeriodicActive(m, isEnded) {
+    if (isEnded || !m || m.leftAt || m.working || m.listening || !m.lastSeenAt) return false;
+    const ts = Date.parse(m.lastSeenAt);
+    return Number.isFinite(ts) && Date.now() - ts <= POLLING_WINDOW_MS;
+  }
+
+  function memberRow(m, head, isEnded = false) {
     const row = el("div", "member");
-    row.append(el("span", m.working ? "dot working" : m.listening ? "dot on" : "dot"), el("span", m.leftAt ? "name gone" : "name", m.name));
+    const periodic = isPeriodicActive(m, isEnded);
+    const dotCls = (!isEnded && m.working)
+      ? "dot working"
+      : (!isEnded && m.listening)
+        ? "dot on"
+        : periodic
+          ? "dot polling"
+          : "dot";
+    row.append(el("span", dotCls), el("span", m.leftAt ? "name gone" : "name", m.name));
     const st = el("span", "state");
     if (m.leftAt) st.textContent = "left " + ago(m.leftAt);
     else {
       const behind = m.unread ?? head - m.readSeq;
-      st.textContent = (m.working ? "working now" : m.listening ? "listening now" : "seen " + ago(m.lastSeenAt)) + " · " + (behind > 0 ? behind + " unread" : "read everything");
+      const statusText = (!isEnded && m.working)
+        ? "working now"
+        : (!isEnded && m.listening)
+          ? "listening now"
+          : periodic
+            ? "periodic check · " + ago(m.lastSeenAt)
+            : "seen " + ago(m.lastSeenAt);
+      st.textContent = statusText + " · " + (behind > 0 ? behind + " unread" : "read everything");
     }
     row.append(st);
     return row;
@@ -1208,16 +1237,20 @@
     if (isEnded) $("edit").hidden = true;
     updateHostMenuState(isEnded);
 
-    const active = [];
+    const live = [];
+    const polling = [];
     const offline = [];
     for (const m of data.members) {
-      if (!m.leftAt && (m.working || m.listening)) active.push(m);
+      if (!isEnded && !m.leftAt && (m.working || m.listening)) live.push(m);
+      else if (isPeriodicActive(m, isEnded)) polling.push(m);
       else offline.push(m);
     }
-    active.sort((a, b) => (b.working ? 1 : 0) - (a.working ? 1 : 0) || a.name.localeCompare(b.name));
+    live.sort((a, b) => (b.working ? 1 : 0) - (a.working ? 1 : 0) || a.name.localeCompare(b.name));
+    polling.sort((a, b) => (Date.parse(b.lastSeenAt || 0) || 0) - (Date.parse(a.lastSeenAt || 0) || 0) || a.name.localeCompare(b.name));
     offline.sort((a, b) => (Date.parse(b.lastSeenAt || b.leftAt || 0) || 0) - (Date.parse(a.lastSeenAt || a.leftAt || 0) || 0));
+    const active = [...live, ...polling];
 
-    // If nobody is online, keep the 3 most recently seen visible so the section stays informative
+    // If nobody is live or polling, keep the 3 most recently seen visible so the section stays informative
     let visible = active;
     let collapsed = offline;
     if (!active.length && offline.length > 3) {
@@ -1229,16 +1262,19 @@
     }
 
     const totalActive = data.members.filter((m) => !m.leftAt).length;
-    const onlineCount = active.length;
-    const workingCount = active.filter((m) => m.working).length;
-    $("members-summary").textContent = onlineCount + " listening · " + totalActive + " total";
+    const onlineCount = live.length;
+    const pollingCount = polling.length;
+    const workingCount = live.filter((m) => m.working).length;
+    $("members-summary").textContent = pollingCount > 0
+      ? onlineCount + " listening · " + pollingCount + " polling · " + totalActive + " total"
+      : onlineCount + " listening · " + totalActive + " total";
 
     const box = $("members");
     box.replaceChildren();
     if (!visible.length && !collapsed.length) {
       box.append(el("div", "r-empty", "No agents yet — copy the invite link below to add your first agent."));
     }
-    for (const m of visible) box.append(memberRow(m, data.head));
+    for (const m of visible) box.append(memberRow(m, data.head, isEnded));
 
     if (collapsed.length) {
       const key = current.key;
@@ -1247,7 +1283,7 @@
       toggle.type = "button";
       const list = el("div", "offline-list");
       list.hidden = !expanded;
-      for (const m of collapsed) list.append(memberRow(m, data.head));
+      for (const m of collapsed) list.append(memberRow(m, data.head, isEnded));
       toggle.addEventListener("click", () => {
         offlineExpanded[key] = !offlineExpanded[key];
         const open = !!offlineExpanded[key];
@@ -1266,6 +1302,7 @@
         path: current.path,
         title: data.room.title,
         online: isEnded ? 0 : onlineCount,
+        polling: isEnded ? 0 : pollingCount,
         working: isEnded ? 0 : workingCount,
         ended: isEnded,
         expired: false,
@@ -1765,12 +1802,14 @@
           const isNowActive = Boolean(current && current.key === r.key);
           const isEnded = Boolean(data.room.ended);
           const online = isEnded ? 0 : data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+          const polling = isEnded ? 0 : data.members.filter((m) => isPeriodicActive(m, isEnded)).length;
           const working = isEnded ? 0 : data.members.filter((m) => !m.leftAt && m.working).length;
           upsertRoom({
             key: r.key,
             title: data.room.title,
             number: data.room.number || r.number,
             online,
+            polling,
             working,
             ended: isEnded,
             expired: false,
