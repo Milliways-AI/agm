@@ -386,5 +386,6 @@ test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, clea
   assert.ok(roomHtml.includes('id="lock-card"') && roomHtml.includes('id="lock-form"'), "locked room card with invite paste input must exist");
   assert.ok(roomHtml.includes('id="btn-copy-share"'), "one-click Copy share URL button must exist");
   assert.ok(!/history\.(pushState|replaceState)\([^)]*\.path\)/.test(roomHtml), "history navigation must never push ?pwd= paths to address bar");
+  assert.ok(!roomHtml.includes("btn-export") && !roomHtml.includes("Backup links") && !roomHtml.includes("Saved locally"), "obsolete Saved locally / Backup links sidebar footer must stay removed");
   assert.ok(!roomHtml.includes("btn-cloud-menu"), "duplicate Connect cloud agent menu item must stay removed");
 });

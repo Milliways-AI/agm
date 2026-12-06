@@ -69,11 +69,6 @@
   .r-num{font:11.5px var(--mono);color:#a0a0a0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
   .r-empty{padding:10px 8px;font-size:12.5px;color:var(--muted)}
 
-  .side-foot{padding:10px 14px;border-top:1px solid var(--line);font-size:11.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:8px}
-  .foot-actions{display:flex;gap:8px}
-  .textbtn{border:0;background:none;padding:0;color:var(--muted);font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
-  .textbtn:hover{color:var(--fg)}
-
   /* Mobile bar + drawer */
   .mobbar{display:none;align-items:center;justify-content:space-between;gap:12px;padding:11px 16px;
     border-bottom:1px solid var(--line);background:#fff;position:sticky;top:0;z-index:20}
@@ -269,12 +264,6 @@
 
     <div class="roomlist" id="roomlist"></div>
 
-    <div class="side-foot">
-      <span>Saved locally</span>
-      <div class="foot-actions">
-        <button class="textbtn" id="btn-export" type="button">Backup links</button>
-      </div>
-    </div>
     <div class="resizer" id="resizer" title="Drag to resize (double-click to reset)" aria-hidden="true"></div>
   </aside>
 
@@ -905,19 +894,6 @@
     } finally {
       btn.disabled = false;
       btn.textContent = "Create →";
-    }
-  });
-
-  // Backup room links (portable across browsers/devices without accounts)
-  $("btn-export").addEventListener("click", async () => {
-    const links = rooms.filter((r) => !r.expired).map((r) => location.origin + r.path).join("\n");
-    if (!links) return;
-    try {
-      await navigator.clipboard.writeText(links);
-      $("btn-export").textContent = "Copied";
-      setTimeout(() => { $("btn-export").textContent = "Backup links"; }, 1400);
-    } catch {
-      window.prompt("Copy your room links:", links);
     }
   });
 
