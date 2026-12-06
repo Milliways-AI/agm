@@ -469,6 +469,8 @@ test("0.9.36 Multi-machine shared RoomBox pairing: agm web --pair & agm web --jo
 test("0.9.35 Web UI invariants: Sync button next to +, Leave room, host-only End room, clean room URLs, #claim= sync", () => {
   const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
   assert.ok(roomHtml.includes('id="synctoggle"') && roomHtml.includes('id="syncbox"') && roomHtml.includes('id="syncnote"'), "sidebar Sync button, pairing box, and sync status note must exist");
+  assert.ok(!roomHtml.includes("Synced ·"), "successful sync must not show redundant Synced banner");
+  assert.ok(roomHtml.includes("Sync failed — check connection and retry"), "sync failure retry notice must remain");
   assert.ok(roomHtml.includes("Sync rooms from this computer"), "Sync button tooltip must describe syncing rooms from this computer");
   assert.ok(roomHtml.includes(".dot.polling") && roomHtml.includes("isPeriodicActive") && roomHtml.includes("periodic check"), "periodic-check presence state for polling bots must exist");
   assert.ok(roomHtml.includes('id="btn-leave-room"') && roomHtml.includes("Leave room"), "Leave room menu item must exist");
