@@ -482,7 +482,7 @@ test("0.9.35 Web UI invariants: Sync button next to +, Leave room, host-only End
   assert.ok(roomHtml.includes("/v1/box/claim"), "room.html must redeem one-time #claim= tickets");
   assert.ok(roomHtml.includes("cleanRoomPath") && roomHtml.includes("resolveRoomLocation"), "room.html must strip ?pwd= from address bar and resolve clean /<number> URLs");
   assert.ok(roomHtml.includes('id="lock-card"') && roomHtml.includes('id="lock-form"'), "locked room card with invite paste input must exist");
-  assert.ok(roomHtml.includes('id="btn-copy-share"'), "one-click Copy share URL button must exist");
+  assert.ok(!roomHtml.includes('id="btn-copy-share"') && !roomHtml.includes('id="btn-cloud"') && !roomHtml.includes('id="rotate"') && !roomHtml.includes('id="cloud-box"'), "removed Copy share URL / Cloud agent (MCP) / Rotate link controls must stay removed");
   assert.ok(!/history\.(pushState|replaceState)\([^)]*\.path\)/.test(roomHtml), "history navigation must never push ?pwd= paths to address bar");
   assert.ok(!roomHtml.includes("btn-export") && !roomHtml.includes("Backup links") && !roomHtml.includes("Saved locally"), "obsolete Saved locally / Backup links sidebar footer must stay removed");
   assert.ok(!roomHtml.includes("btn-cloud-menu"), "duplicate Connect cloud agent menu item must stay removed");
