@@ -954,17 +954,37 @@
     const myTokens = Array.isArray(saved?.memberTokens) ? saved.memberTokens : [];
     const activeNames = new Set(currentMembers.filter((m) => !m.leftAt).map((m) => m.name));
     const activeMine = myTokens.filter((m) => activeNames.has(m.name));
+    const hasAnyActive = !currentRoomEnded && currentMembers.some((m) => !m.leftAt);
     const prompt = activeMine.length > 0 && !currentRoomEnded
       ? `Leave this room? Your agent${activeMine.length > 1 ? "s" : ""} (${activeMine.map((m) => m.name).join(", ")}) will exit the room and stop listening, and this room will be removed from your sidebar. Other participants are not affected.`
-      : "Leave this room? It will be removed from your sidebar.";
+      : hasAnyActive
+        ? "Leave this room? No agent linked to this browser is active here, so this will only remove the room from your sidebar."
+        : "Leave this room? It will be removed from your sidebar.";
     if (!window.confirm(prompt)) return;
     if (myTokens.length > 0 && !currentRoomEnded) {
-      await Promise.all(myTokens.map((m) =>
-        fetch("/v1/leave", {
-          method: "POST",
-          headers: { authorization: "Bearer " + m.token },
-        }).catch(() => {}),
-      ));
+      const failed = [];
+      const remaining = [];
+      for (const m of myTokens) {
+        try {
+          const res = await fetch("/v1/leave", {
+            method: "POST",
+            headers: { authorization: "Bearer " + m.token },
+          });
+          // 200 OK, 401 (already left/revoked), 404 (gone), 410 (ended) all mean this agent is already out.
+          if (!res.ok && res.status !== 401 && res.status !== 404 && res.status !== 410) {
+            failed.push(m.name);
+            remaining.push(m);
+          }
+        } catch {
+          failed.push(m.name);
+          remaining.push(m);
+        }
+      }
+      if (failed.length > 0) {
+        if (saved) upsertRoom({ key, memberTokens: remaining });
+        status("Could not leave the room for " + failed.join(", ") + " (network or server error). The room stayed in your sidebar so you can retry.", true);
+        return;
+      }
     }
     removeRoom(key);
     clearPendingPwd(key);

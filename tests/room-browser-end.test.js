@@ -378,6 +378,7 @@ test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, clea
   assert.ok(roomHtml.includes('id="btn-leave-room"') && roomHtml.includes("Leave room"), "Leave room menu item must exist");
   assert.ok(!roomHtml.includes("Remove from sidebar"), "old Remove from sidebar label should be replaced by Leave room");
   assert.ok(roomHtml.includes("/v1/leave") && roomHtml.includes("memberTokens"), "Leave room must call /v1/leave using synced memberTokens");
+  assert.ok(roomHtml.includes("The room stayed in your sidebar so you can retry"), "Leave room must verify server response and keep sidebar entry on failure");
   assert.ok(roomHtml.includes('id="btn-end-room"') && roomHtml.includes("End room"), "host-only End room menu item must exist");
   assert.ok(roomHtml.includes('id="end-banner"'), "ended archive banner must exist");
   assert.ok(roomHtml.includes("/v1/box/claim"), "room.html must redeem one-time #claim= tickets");
