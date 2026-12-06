@@ -1,10 +1,17 @@
 // Durable Object storing OAuth 2.1 clients, authorization codes, grants, tokens, and per-grant authorized rooms.
 import { DurableObject } from "cloudflare:workers";
 
+const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const UNUSED_CLIENT_TTL_MS = 24 * 60 * 60 * 1000;
+const ORPHAN_GRANT_GRACE_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_OAUTH_CLIENTS = 10_000;
+
 export class McpAuth extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.env = env;
+    this.lastPruneAt = 0;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS oauth_clients (
         client_id TEXT PRIMARY KEY,
@@ -14,6 +21,7 @@ export class McpAuth extends DurableObject {
         client_secret_hash TEXT,
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS oauth_clients_created ON oauth_clients (created_at);
       CREATE TABLE IF NOT EXISTS oauth_codes (
         code_hash TEXT PRIMARY KEY,
         client_id TEXT NOT NULL,
@@ -34,6 +42,7 @@ export class McpAuth extends DurableObject {
         created_at INTEGER NOT NULL,
         revoked_at INTEGER
       );
+      CREATE INDEX IF NOT EXISTS oauth_grants_client ON oauth_grants (client_id);
       CREATE TABLE IF NOT EXISTS oauth_tokens (
         token_hash TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -60,14 +69,75 @@ export class McpAuth extends DurableObject {
     return this.sql.exec(query, ...args).toArray()[0] || null;
   }
 
-  pruneExpired() {
+  schedulePrune() {
+    const now = Date.now();
+    if (now - this.lastPruneAt < PRUNE_INTERVAL_MS / 2) return;
+    this.lastPruneAt = now;
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(now + PRUNE_INTERVAL_MS));
+  }
+
+  pruneExpired({ deep = false } = {}) {
     const now = Date.now();
     this.sql.exec("DELETE FROM oauth_codes WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM oauth_tokens WHERE expires_at <= ?", now);
+    if (deep) {
+      // Remove grants that have been revoked or have no remaining unexpired tokens.
+      this.sql.exec(
+        `DELETE FROM grant_rooms WHERE grant_id IN (
+          SELECT g.grant_id FROM oauth_grants g
+          WHERE g.revoked_at IS NOT NULL
+             OR (g.created_at <= ? AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.grant_id))
+        )`,
+        now - ORPHAN_GRANT_GRACE_MS,
+      );
+      this.sql.exec(
+        `DELETE FROM oauth_grants
+         WHERE revoked_at IS NOT NULL
+            OR (created_at <= ? AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = oauth_grants.grant_id))`,
+        now - ORPHAN_GRANT_GRACE_MS,
+      );
+      // Remove unused registered clients older than 24h that have no active grants or pending auth codes.
+      this.sql.exec(
+        `DELETE FROM oauth_clients
+         WHERE created_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = oauth_clients.client_id)
+           AND NOT EXISTS (SELECT 1 FROM oauth_codes c WHERE c.client_id = oauth_clients.client_id)`,
+        now - UNUSED_CLIENT_TTL_MS,
+      );
+    }
+  }
+
+  async alarm() {
+    this.pruneExpired({ deep: true });
+    const hasRows = this.one("SELECT 1 AS x FROM oauth_clients UNION ALL SELECT 1 FROM oauth_grants UNION ALL SELECT 1 FROM oauth_codes LIMIT 1");
+    if (hasRows) {
+      await this.ctx.storage.setAlarm(Date.now() + PRUNE_INTERVAL_MS);
+    }
   }
 
   registerClient({ clientId, clientName, redirectUris, authMethod, clientSecretHash }) {
     const now = Date.now();
+    const maxClients = Math.max(10, Number(this.env?.MAX_OAUTH_CLIENTS) || DEFAULT_MAX_OAUTH_CLIENTS);
+    this.pruneExpired({ deep: true });
+    const count = this.one("SELECT COUNT(*) AS n FROM oauth_clients").n;
+    if (count >= maxClients) {
+      const toEvict = count - maxClients + 1;
+      // Evict oldest unused clients first so active OAuth grants are never disrupted.
+      this.sql.exec(
+        `DELETE FROM oauth_clients WHERE client_id IN (
+          SELECT c.client_id FROM oauth_clients c
+          WHERE NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id)
+            AND NOT EXISTS (SELECT 1 FROM oauth_codes k WHERE k.client_id = c.client_id)
+          ORDER BY c.created_at ASC
+          LIMIT ?
+        )`,
+        toEvict,
+      );
+      const after = this.one("SELECT COUNT(*) AS n FROM oauth_clients").n;
+      if (after >= maxClients) {
+        return { error: "capacity_exceeded" };
+      }
+    }
     this.sql.exec(
       `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, token_endpoint_auth_method, client_secret_hash, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -78,6 +148,7 @@ export class McpAuth extends DurableObject {
       clientSecretHash || null,
       now,
     );
+    this.schedulePrune();
     return {
       clientId,
       clientName: clientName || "",

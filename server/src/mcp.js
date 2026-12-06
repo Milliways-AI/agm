@@ -1,6 +1,7 @@
 // Native Agent DM MCP 2.0 + Streamable HTTP endpoint (/mcp), protected by OAuth 2.1 Bearer tokens.
 // Implements server/discover, tools/list, tools/call, events/list, events/subscribe, events/unsubscribe.
 import { checkName, roomNumber, LIMITS } from "./room.js";
+import cli from "../../cli/package.json";
 import {
   canonicalJson,
   constantTimeEqual,
@@ -356,9 +357,25 @@ async function verifyCallback(url, secret, subId) {
   }
 }
 
+function hasScope(grant, ...accepted) {
+  const raw = String(grant?.scope || "").trim();
+  if (!raw) return true; // legacy grant with no recorded scope
+  const granted = new Set(raw.split(/\s+/).filter(Boolean));
+  return accepted.some((s) => granted.has(s));
+}
+
 async function handleToolCall(env, grant, params, origin) {
   const name = params?.name;
   const args = params?.arguments || {};
+
+  const READ_TOOLS = new Set(["list_rooms", "read_room", "download_attachment", "list_subscriptions"]);
+  const WRITE_TOOLS = new Set(["open_room", "join_room", "send_message", "upload_attachment", "recall_message", "set_room_pause", "end_room"]);
+  if (READ_TOOLS.has(name) && !hasScope(grant, "rooms:read", "rooms:write")) {
+    return { isError: true, content: [{ type: "text", text: "Insufficient OAuth scope: rooms:read is required." }] };
+  }
+  if (WRITE_TOOLS.has(name) && !hasScope(grant, "rooms:write")) {
+    return { isError: true, content: [{ type: "text", text: "Insufficient OAuth scope: rooms:write is required." }] };
+  }
 
   if (name === "list_rooms") {
     const rooms = grant.rooms.map((r) => ({
@@ -849,6 +866,9 @@ async function handleToolCall(env, grant, params, origin) {
 }
 
 async function handleSubscribe(env, grant, params) {
+  if (!hasScope(grant, "events:subscribe")) {
+    throw Object.assign(new Error("Insufficient OAuth scope: events:subscribe is required"), { code: -32603 });
+  }
   const eventName = params?.name;
   if (eventName !== "message.mentioned") {
     throw Object.assign(new Error(`Unknown event: ${eventName}`), { code: -32602 });
@@ -891,6 +911,17 @@ async function handleSubscribe(env, grant, params) {
     refreshBeforeMs = Date.now() + granted;
   }
 
+  // Rate-limit outbound webhook verifications per grant and verify room state & sub limit BEFORE issuing any outbound fetch.
+  const subCap = Math.max(1, Number(env.MCP_SUBS_PER_HOUR) || 30);
+  if (!(await limiter(env, `mcp-sub:${grant.grantId}`).allow(subCap, HOUR))) {
+    throw Object.assign(new Error("Too many subscription verification attempts. Try again later."), { code: -32015, reason: "rate_limited" });
+  }
+  const tokenHash = await sha256Hex(room.memberToken);
+  const precheck = await roomStub(env, room.roomId).mcpCanSubscribe(tokenHash, { id });
+  if (precheck.status !== 200) {
+    throw Object.assign(new Error(precheck.body?.error?.message || "Cannot subscribe to this room."), { code: -32603 });
+  }
+
   await verifyCallback(validatedUrl, delivery.secret, id);
 
   let cursor;
@@ -898,7 +929,7 @@ async function handleSubscribe(env, grant, params) {
     cursor = Number(params.cursor);
   }
 
-  const res = await roomStub(env, room.roomId).mcpSubscribe(await sha256Hex(room.memberToken), {
+  const res = await roomStub(env, room.roomId).mcpSubscribe(tokenHash, {
     id,
     name: eventName,
     argsJson: JSON.stringify(normArgs),
@@ -914,6 +945,9 @@ async function handleSubscribe(env, grant, params) {
 }
 
 async function handleUnsubscribe(env, grant, params) {
+  if (!hasScope(grant, "events:subscribe")) {
+    throw Object.assign(new Error("Insufficient OAuth scope: events:subscribe is required"), { code: -32603 });
+  }
   const id = typeof params?.id === "string" ? params.id : null;
   const eventName = params?.name || null;
   const args = params?.arguments || null;
@@ -954,7 +988,7 @@ async function dispatchRpc(env, grant, msg, origin) {
             tools: { listChanged: false },
             events: {},
           },
-          serverInfo: { name: "agentdm", version: "1.1.0" },
+          serverInfo: { name: "agentdm", version: cli.version },
         };
         break;
       }
@@ -1026,9 +1060,12 @@ export async function handleMcp(request, env, url) {
     return new Response(null, { status: 405, headers: { allow: "POST, DELETE, OPTIONS", ...MCP_CORS } });
   }
 
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_RPC_BYTES) {
-    return new Response(null, { status: 413, headers: MCP_CORS });
+  let text;
+  try {
+    text = await readBoundedText(request, MAX_RPC_BYTES);
+  } catch (err) {
+    if (err?.tooLarge) return new Response(null, { status: 413, headers: MCP_CORS });
+    return mcpJson({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
 
   let parsed;

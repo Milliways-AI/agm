@@ -13,13 +13,14 @@
 // It keeps the daemon's caution: only messages meant for this agent wake it, short messages can arrive inline, and there is a limit on wakes per minute and per hour that survives restarts. One listener per agent
 // name at a time, so a message never wakes the agent twice.
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { call, ApiError, DEFAULT_API, latestSeen, noteServerCli } from "./api.js";
 import * as update from "./update.js";
 import { clean } from "./format.js";
-import { load, save, removeLocalRoom } from "./state.js";
+import { load, mutateState, removeLocalRoom } from "./state.js";
 import { codexQueueAdd, antigravitySend, verifyDelivery } from "./harnesses.js";
 import { alive, stateDir as dir, safeName as safe } from "./util.js";
 
@@ -69,7 +70,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function readMemo(name) {
   try {
     const memo = JSON.parse(fs.readFileSync(memoFile(name), "utf8"));
-    return { wakes: Array.isArray(memo.wakes) ? memo.wakes : [], told: memo.told && typeof memo.told === "object" ? memo.told : {}, updateTold: memo.updateTold, roomHold: memo.roomHold, streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null, ended: memo.ended && typeof memo.ended === "object" ? memo.ended : null };
+    return {
+      wakes: Array.isArray(memo.wakes) ? memo.wakes : [],
+      told: memo.told && typeof memo.told === "object" ? memo.told : {},
+      updateTold: memo.updateTold,
+      roomHold: memo.roomHold,
+      streak: memo.streak && typeof memo.streak === "object" ? memo.streak : null,
+      ended: memo.ended && typeof memo.ended === "object" ? memo.ended : null,
+      unverifiedWake: memo.unverifiedWake && typeof memo.unverifiedWake === "object" ? memo.unverifiedWake : null,
+    };
   } catch {
     return { wakes: [], told: {} };
   }
@@ -77,7 +86,7 @@ function readMemo(name) {
 
 function writeMemo(name, memo) {
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
-  const tmp = `${memoFile(name)}.${process.pid}.tmp`;
+  const tmp = `${memoFile(name)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(memo) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, memoFile(name));
 }
@@ -225,12 +234,11 @@ async function autoMarkRead(room, fromCursor, upToSeq, log) {
       query: { after: fromCursor, limit },
       timeoutSeconds: 8,
     });
-    const latest = load();
-    const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
-    if (cur) {
+    mutateState((latest) => {
+      const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
+      if (!cur || cur.token !== room.token) return false;
       cur.cursor = Math.max(cur.cursor || 0, upToSeq);
-      save(latest);
-    }
+    });
     log?.(`[auto-read] Marked pure acknowledgement(s) read through [${upToSeq}] in "${room.title}" without waking agent.`);
     return true;
   } catch {
@@ -334,17 +342,17 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
       }
       if (msg?.cli) noteServerCli(room.api, msg.cli);
       if (msg?.type === "left") {
-        try { removeLocalRoom(room.name, room.id); } catch {}
+        try { removeLocalRoom(room.name, room.id, room.token); } catch {}
         return finish({ room, left: true });
       }
       if (msg?.type === "hello" && typeof msg.room?.title === "string" && msg.room.title !== room.title) {
         room.title = msg.room.title;
         try {
-          const latest = load();
-          if (latest.profiles?.[room.name]?.rooms?.[room.id]) {
-            latest.profiles[room.name].rooms[room.id].title = msg.room.title;
-            save(latest);
-          }
+          mutateState((latest) => {
+            const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
+            if (!cur || cur.token !== room.token) return false;
+            cur.title = msg.room.title;
+          });
         } catch {}
       }
       if (msg?.type === "events" && Array.isArray(msg.events) && msg.events.length) {
@@ -357,11 +365,11 @@ function watchRoomWs(room, { getAfter, round, onEvents }) {
     });
     ws.addEventListener("close", (ev) => {
       if (ev.code === 4010 || ev.reason === "room_ended") {
-        try { removeLocalRoom(room.name, room.id); } catch {}
+        try { removeLocalRoom(room.name, room.id, room.token); } catch {}
         return finish({ room, left: true });
       }
       if (ev.code === 4001 || ev.reason === "left") {
-        try { removeLocalRoom(room.name, room.id); } catch {}
+        try { removeLocalRoom(room.name, room.id, room.token); } catch {}
         return finish({ room, left: true });
       }
       finish(null);
@@ -410,7 +418,7 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
       else skippedOtherSeq = Math.max(skippedOtherSeq, event.seq);
     }
     if (roomEnded || selfLeft) {
-      try { removeLocalRoom(room.name, room.id); } catch {}
+      try { removeLocalRoom(room.name, room.id, room.token); } catch {}
       log?.(roomEnded
         ? `Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`
         : `Left room "${room.title}" (${room.id}); stopped listening and removed from active rooms.`);
@@ -419,11 +427,11 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
     if (renamedTo && renamedTo !== room.title) {
       room.title = renamedTo;
       try {
-        const latest = load();
-        if (latest.profiles?.[room.name]?.rooms?.[room.id]) {
-          latest.profiles[room.name].rooms[room.id].title = renamedTo;
-          save(latest);
-        }
+        mutateState((latest) => {
+          const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
+          if (!cur || cur.token !== room.token) return false;
+          cur.title = renamedTo;
+        });
       } catch {
         // best effort
       }
@@ -486,12 +494,12 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
     } catch (err) {
       if (round.over) return null;
       if (err instanceof ApiError && err.status === 410) {
-        try { removeLocalRoom(room.name, room.id); } catch {}
+        try { removeLocalRoom(room.name, room.id, room.token); } catch {}
         log?.(`Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`);
         return { room, left: true };
       }
       if (err instanceof ApiError && err.status === 401) {
-        try { removeLocalRoom(room.name, room.id); } catch {}
+        try { removeLocalRoom(room.name, room.id, room.token); } catch {}
         log?.(`Credential revoked for "${room.title}" (${room.id}); stopped listening and removed from active rooms.`);
         return { room, left: true };
       }
@@ -501,7 +509,7 @@ async function watchRoom(room, { all, told, round, outstanding, log }) {
       continue;
     }
     if (data.ended) {
-      try { removeLocalRoom(room.name, room.id); } catch {}
+      try { removeLocalRoom(room.name, room.id, room.token); } catch {}
       log?.(`Room "${room.title}" (${room.id}) ended; stopped listening and removed from active rooms.`);
       return { room, left: true };
     }
@@ -579,10 +587,10 @@ export function updateNotice(name, latest) {
 }
 
 // Wait for room events the agent has not read or been notified about.
-export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, maxExchanges = 8, log = () => {}, outstanding, yieldTo } = {}) {
-  const gone = new Set(); // rooms that refused this agent: not asked again by this process
+export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, maxExchanges = 8, log = () => {}, outstanding, yieldTo, canRetryUpdate } = {}) {
+  const gone = new Map(); // room.id -> revoked token (so a re-join with a fresh token is watched immediately)
   for (;;) {
-    const profile = () => Object.values(load().profiles?.[name]?.rooms || {}).filter((room) => !gone.has(room.id));
+    const profile = () => Object.values(load().profiles?.[name]?.rooms || {}).filter((room) => gone.get(room.id) !== room.token);
     const rooms = profile();
     if (!rooms.length) {
       if (!yieldTo) unwant(name); // no room left: nothing to listen to, so nothing to remind of
@@ -600,12 +608,13 @@ export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, 
       abort.abort();
       endRound();
     };
-    const ids = rooms.map((room) => room.id).sort().join(",");
+    const roomSig = (list) => list.map((room) => `${room.id}:${room.token}`).sort().join(",");
+    const ids = roomSig(rooms);
     const changed = (async () => {
       while (!round.over) {
         await Promise.race([sleep(5000), round.ended]);
         if (!round.over && yieldTo?.()) return { yielded: true };
-        if (!round.over && profile().map((room) => room.id).sort().join(",") !== ids) return { changed: true };
+        if (!round.over && roomSig(profile()) !== ids) return { changed: true };
       }
       return null;
     })();
@@ -625,7 +634,7 @@ export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, 
               : diskVer && update.newer(diskVer, runningVer)
                 ? diskVer
                 : null;
-          if (target && readMemo(name).updateTold !== target) return { update: target };
+          if (target && (readMemo(name).updateTold !== target || canRetryUpdate?.(target))) return { update: target };
         } catch {
           // agm's own files are being replaced right now (an update is running): look again next time
         }
@@ -641,7 +650,7 @@ export async function nextWake(name, { all = false, every = 5, maxPerHour = 30, 
         return first;
       }
       if (first?.left) {
-        gone.add(first.room.id);
+        gone.set(first.room.id, first.room.token);
         log(`No longer a member of room ${ROOM_RE.test(String(first.room.id)) ? first.room.id : "(unnamed)"}; not listening there.`);
         continue;
       }
@@ -827,16 +836,33 @@ export async function listenHook(name, session) {
         const auto = await trySilentListenUpdate(name, hits.update);
         if (auto.updated) {
           release(name);
-          const child = spawnSync(
-            process.execPath,
-            [update.script(), "hook", "--format", "claude", "--as", name, "rewake"],
-            {
-              input: JSON.stringify({ hook_event_name: "Stop", session_id: session }),
-              stdio: ["pipe", "inherit", "inherit"],
-              windowsHide: true,
-            },
-          );
-          process.exitCode = child.status ?? 0;
+          const exitCode = await new Promise((resolve) => {
+            const child = spawn(
+              process.execPath,
+              [update.script(), "hook", "--format", "claude", "--as", name, "rewake"],
+              {
+                stdio: ["pipe", "inherit", "inherit"],
+                windowsHide: true,
+              },
+            );
+            const forward = (sig) => { try { child.kill(sig); } catch {} };
+            const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
+            for (const sig of signals) process.on(sig, forward);
+            const hostCheck = host
+              ? setInterval(() => { if (!alive(host)) forward("SIGTERM"); }, 3000)
+              : null;
+            hostCheck?.unref?.();
+            const cleanup = (code) => {
+              if (hostCheck) clearInterval(hostCheck);
+              for (const sig of signals) process.off(sig, forward);
+              resolve(code);
+            };
+            child.stdin.on("error", () => {});
+            child.stdin.end(JSON.stringify({ hook_event_name: "Stop", session_id: session }));
+            child.on("error", () => cleanup(1));
+            child.on("exit", (code) => cleanup(code ?? 0));
+          });
+          process.exitCode = exitCode;
           return;
         }
       }
@@ -894,8 +920,19 @@ export async function listenResident(name, { thread, conversation, codex = "code
       const res = await antigravitySend(conversation, text);
       return { delivered: !!res.ok, errText: res.error || "" };
     }
+    // On Windows with multiline text, prefer stdin JSON-RPC (`codex app-server`) first so cmd.exe never splits lines.
+    if (process.platform === "win32" && /[\r\n]/.test(text)) {
+      const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
+      if (viaRpc.ok) return { delivered: true, errText: "" };
+    }
     // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-    const sent = spawnSync(codex, ["queue", "--thread", thread, "--message", text], { encoding: "utf8", timeout: 60000, windowsHide: true, shell: process.platform === "win32" });
+    const winShell = process.platform === "win32";
+    const q = (a) => {
+      const s = String(a).replace(/[\r\n]+/g, " ");
+      return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/%/g, "%%").replace(/"/g, '""')}"`;
+    };
+    const rawArgs = ["queue", "--thread", thread, "--message", text];
+    const sent = spawnSync(winShell ? q(codex) : codex, winShell ? rawArgs.map(q) : rawArgs, { encoding: "utf8", timeout: 60000, windowsHide: true, shell: winShell });
     if (sent.status === 0) return { delivered: true, errText: "" };
     let errText = (sent.stderr || sent.error?.message || "").trim();
     // Fallback: if codex ran and rejected queueing (e.g. thread not loaded on the shared daemon),

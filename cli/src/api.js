@@ -112,7 +112,9 @@ export async function uploadFile(api, { credential, filename, mime = "applicatio
   return data;
 }
 
-export async function downloadFile(api, fileId, { credential, timeoutSeconds = 300 } = {}) {
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+
+export async function downloadFile(api, fileId, { credential, timeoutSeconds = 300, maxBytes = MAX_DOWNLOAD_BYTES } = {}) {
   const url = new URL(api.replace(/\/+$/, "") + `/files/${encodeURIComponent(fileId)}`);
   let response;
   try {
@@ -130,7 +132,37 @@ export async function downloadFile(api, fileId, { credential, timeoutSeconds = 3
     try { data = await response.json(); } catch {}
     throw new ApiError(response.status, data?.error?.code || "http_error", data?.error?.message || `Download failed (${response.status}).`, data);
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const declaredLen = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try { await response.body?.cancel(); } catch {}
+    throw new ApiError(413, "too_large", `Attachment exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+  }
+  let bytes;
+  if (response.body?.getReader) {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new ApiError(413, "too_large", `Attachment exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    bytes = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)), total);
+  } else {
+    bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new ApiError(413, "too_large", `Attachment exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+    }
+  }
   let name = fileId;
   const rawName = response.headers.get("x-agm-filename");
   if (rawName) {

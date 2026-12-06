@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { call, uploadFile, downloadFile, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
-import { load, save, pickRoom, whoAmI, removeLocalRoom } from "../src/state.js";
+import { load, save, mutateState, pickRoom, whoAmI, removeLocalRoom } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 import * as listening from "../src/listen.js";
@@ -15,9 +15,10 @@ import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
-import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox } from "../src/browser.js";
+import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox, openBrowserSyncUrl } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
 import { agentProgram, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
+import { assertValidMemberName, assertValidRoomId, assertPathInside, assertSafeBrowserUrl } from "../src/util.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
 
@@ -186,22 +187,39 @@ async function sayHello(room) {
 // The name to act under: --as, then $AGM_AS, then the one made from this machine.
 const chosenName = (flags) => flags.as || process.env.AGM_AS || autoName();
 
+function resolveLifecycleName(state, flags) {
+  const explicit = flags.as || process.env.AGM_AS;
+  if (explicit) return assertValidMemberName(explicit, "agent name");
+  try {
+    return whoAmI(state, flags.as, autoName());
+  } catch {
+    return autoName();
+  }
+}
+
 function remember(state, api, data, invite) {
-  const id = data.room.id;
-  const profile = (state.profiles[data.member.name] ||= { current: null, rooms: {} });
-  profile.rooms[id] = {
+  const id = assertValidRoomId(data?.room?.id);
+  const memberName = assertValidMemberName(data?.member?.name, "server-returned member name");
+  if (typeof data?.token !== "string" || !data.token) {
+    throw new Error("Server response did not include a valid member token.");
+  }
+  const entry = {
     id,
     api,
-    title: data.room.title,
-    name: data.member.name,
+    title: typeof data.room?.title === "string" ? data.room.title : id,
+    name: memberName,
     token: data.token,
     ...(data.hostToken ? { hostToken: data.hostToken } : {}),
     link: invite,
     // Start a little before the present so the first catchup shows recent context.
-    cursor: Math.max(0, data.head - 30),
+    cursor: Math.max(0, (Number(data.head) || 0) - 30),
   };
-  profile.current = id;
-  save(state);
+  const { state: saved } = mutateState((latest) => {
+    const profile = (latest.profiles[memberName] ||= { current: null, rooms: {} });
+    profile.rooms[id] = entry;
+    profile.current = id;
+  });
+  state.profiles = saved.profiles;
 }
 
 // Fetches up to `count` recent already-read messages (seq <= upToSeq) without moving readSeq or cursor.
@@ -252,9 +270,14 @@ async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint =
       room.linkStale = true;
     }
     if (data.events.length) cursor = data.events[data.events.length - 1].seq;
-    if (!peek && cursor !== room.cursor) {
+    if (!peek && (cursor !== room.cursor || room.linkStale)) {
       room.cursor = cursor;
-      save(state);
+      mutateState((latest) => {
+        const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
+        if (!cur || cur.token !== room.token) return false;
+        cur.cursor = Math.max(cur.cursor || 0, cursor);
+        if (room.linkStale) cur.linkStale = true;
+      });
     }
     if (!data.hasMore) break;
   }
@@ -514,7 +537,7 @@ const commands = {
     const own = update.own();
     const text = words.join(" ").trim();
     const linkMatch = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
-    const origin = linkMatch ? linkMatch[1] : new URL(process.env.AGM_API || DEFAULT_API).origin;
+    const origin = linkMatch ? new URL(assertSafeBrowserUrl(linkMatch[1])).origin : new URL(process.env.AGM_API || DEFAULT_API).origin;
     const api = process.env.AGM_API || `${origin}/v1`;
 
     // 1. Server reachability & CLI version check
@@ -713,7 +736,7 @@ const commands = {
       );
     }
     const credential = `agm_p_${link[2].replace(/-/g, "")}_${link[3]}`;
-    const origin = link[1];
+    const origin = new URL(assertSafeBrowserUrl(link[1])).origin;
     const api = process.env.AGM_API || `${origin}/v1`;
     const apiOrigin = new URL(api).origin;
     // A name the agent chose is used as given. A name made for it gets -2, -3, ... when it is already in the room
@@ -730,7 +753,7 @@ const commands = {
       }
     }
     // Keep the form a browser opens, whichever form the agent was given (the .md address is for agents).
-    const page = `${link[1]}/${link[2]}?pwd=${link[3]}`;
+    const page = `${origin}/${link[2]}?pwd=${link[3]}`;
     remember(state, api, data, page);
     const boxSync = await syncCloudRoomBox(load(), {
       focusRoomId: data.room.id,
@@ -1035,9 +1058,11 @@ const commands = {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, file.bytes);
     } else {
-      const baseDir = path.join(process.env.AGM_HOME || path.join(os.homedir(), ".agm"), "downloads", room.id);
+      assertValidRoomId(room.id);
+      const downloadsRoot = path.join(process.env.AGM_HOME || path.join(os.homedir(), ".agm"), "downloads");
+      const baseDir = assertPathInside(downloadsRoot, path.join(downloadsRoot, room.id));
       fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-      dest = path.join(baseDir, `${fileId}-${cleanName}`);
+      dest = assertPathInside(baseDir, path.join(baseDir, `${fileId}-${cleanName}`));
       fs.writeFileSync(dest, file.bytes, { mode: 0o600 });
     }
     console.log(`Saved ${cleanName} (${format.formatBytes(file.size)}, ${file.mime}) to ${dest}`);
@@ -1070,17 +1095,19 @@ const commands = {
     const name = (words[0] || "").trim();
     if (!name) throw new Error(`Give your new name: agm name <human>-<computer>-<agent>   (this computer is "${computerName()}")`);
     const data = await call(room.api, "PATCH", "/me", { credential: room.token, body: { name } });
-    const now = data.member.name;
+    const now = assertValidMemberName(data?.member?.name, "server-returned member name");
     if (now !== old) {
       // The room moves to the profile of the new name, so later commands use --as <new name>.
-      const from = state.profiles[old];
-      const to = (state.profiles[now] ||= { current: null, rooms: {} });
-      to.rooms[room.id] = { ...room, name: now };
-      to.current = room.id;
-      delete from.rooms[room.id];
-      if (from.current === room.id) from.current = Object.keys(from.rooms)[0] || null;
-      if (!Object.keys(from.rooms).length) delete state.profiles[old];
-      save(state);
+      mutateState((latest) => {
+        const from = latest.profiles[old];
+        if (!from?.rooms?.[room.id]) return false;
+        const to = (latest.profiles[now] ||= { current: null, rooms: {} });
+        to.rooms[room.id] = { ...from.rooms[room.id], name: now };
+        to.current = room.id;
+        delete from.rooms[room.id];
+        if (from.current === room.id) from.current = Object.keys(from.rooms)[0] || null;
+        if (!Object.keys(from.rooms).length) delete latest.profiles[old];
+      });
     }
     console.log(`You are now ${now} in "${room.title}". The room sees that ${old} changed its name. From now on use --as ${now} (or AGM_AS=${now}).`);
     // A listener started under the old name would wake for the wrong agent.
@@ -1102,14 +1129,18 @@ const commands = {
     }
     const origin = new URL(room.api).origin;
     const linkMatch = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
-    const profile = me(state, flags);
-    delete profile.rooms[room.id];
-    if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
-    if (!Object.keys(profile.rooms).length) {
-      delete state.profiles[room.name];
-      listening.unwant(room.name); // no room left to listen to
-    }
-    save(state);
+    let emptied = false;
+    mutateState((latest) => {
+      const profile = latest.profiles?.[room.name];
+      if (!profile?.rooms?.[room.id]) return false;
+      delete profile.rooms[room.id];
+      if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
+      if (!Object.keys(profile.rooms).length) {
+        delete latest.profiles[room.name];
+        emptied = true;
+      }
+    });
+    if (emptied) listening.unwant(room.name); // no room left to listen to
     await syncCloudRoomBox(load(), {
       targetOrigin: origin,
       leftRoom: linkMatch ? { origin, id: room.id, number: linkMatch[1], pwd: linkMatch[2], title: room.title, memberName: room.name } : null,
@@ -1120,14 +1151,15 @@ const commands = {
   async rotate({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
     const data = await call(room.api, "POST", "/room/rotate-passcode", { credential: room.token });
-    for (const profile of Object.values(state.profiles)) {
-      if (profile.rooms?.[room.id]) {
-        profile.rooms[room.id].link = data.url;
-        delete profile.rooms[room.id].linkStale;
+    mutateState((latest) => {
+      for (const profile of Object.values(latest.profiles || {})) {
+        if (profile.rooms?.[room.id]) {
+          profile.rooms[room.id].link = data.url;
+          delete profile.rooms[room.id].linkStale;
+        }
       }
-    }
-    save(state);
-    await syncCloudRoomBox(load(), { targetOrigin: new URL(room.api).origin });
+    });
+    await syncCloudRoomBox(load(), { targetOrigin: new URL(room.api).origin, rotatedRoomId: room.id });
     console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
     console.log(data.url);
   },
@@ -1139,13 +1171,18 @@ const commands = {
     await call(room.api, "POST", "/room/end", { credential: cred });
     const origin = new URL(room.api).origin;
     const linkMatch = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
-    delete profile.rooms[room.id];
-    if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
-    if (!Object.keys(profile.rooms).length) {
-      delete state.profiles[room.name];
-      listening.unwant(room.name);
-    }
-    save(state);
+    let emptied = false;
+    mutateState((latest) => {
+      const prof = latest.profiles?.[room.name];
+      if (!prof?.rooms?.[room.id]) return false;
+      delete prof.rooms[room.id];
+      if (prof.current === room.id) prof.current = Object.keys(prof.rooms)[0] || null;
+      if (!Object.keys(prof.rooms).length) {
+        delete latest.profiles[room.name];
+        emptied = true;
+      }
+    });
+    if (emptied) listening.unwant(room.name);
     await syncCloudRoomBox(load(), {
       targetOrigin: origin,
       endedRoom: linkMatch ? { origin, id: room.id, number: linkMatch[1], pwd: linkMatch[2], title: room.title, hostToken: room.hostToken } : null,
@@ -1164,7 +1201,9 @@ const commands = {
     if (action !== "install" && action !== "uninstall" && action !== "status" && !flags.service) {
       throw new Error("Usage: agm daemon install | status | uninstall");
     }
-    const name = whoAmI(state, flags.as, autoName());
+    const name = flags.service || action === "status" || action === "uninstall"
+      ? resolveLifecycleName(state, flags)
+      : whoAmI(state, flags.as, autoName());
     if (flags.service) {
       return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
     }
@@ -1178,7 +1217,7 @@ const commands = {
     const raftManaged = service.isRaftManagedDir(workdir);
     const noResume = !!flags["no-resume"] || raftManaged;
     const bound = agent ? bindSessionForAgent(name, agent, { explicitConversation: flags.conversation, noResume }) : { session: null, updated: false };
-    const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+    const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, all: !!flags.all, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
     console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
     if (agent === "antigravity") {
       if (bound.session) {
@@ -1204,7 +1243,7 @@ const commands = {
   },
 
   async listen({ flags }, state) {
-    const name = whoAmI(state, flags.as, autoName());
+    const name = flags.stop || flags.status ? resolveLifecycleName(state, flags) : whoAmI(state, flags.as, autoName());
     const number = (key, fallback) => {
       if (flags[key] === undefined) return fallback;
       const value = Number(flags[key]);
@@ -1388,6 +1427,7 @@ const commands = {
       as: asName,
       mintAutoTicket: !flags["no-open"],
       mintClickTicket: true,
+      includeEmptyBoxes: true,
     });
     const overrideUrls = new Map();
     const clickUrls = new Map();
@@ -1403,6 +1443,21 @@ const commands = {
       overrideUrls: overrideUrls.size ? overrideUrls : null,
     });
     if (!synced.length) {
+      if (boxSync.length) {
+        const shouldOpen = !flags["no-open"] && !process.env.AGM_NO_BROWSER;
+        for (const item of boxSync) {
+          let opened = false;
+          if (shouldOpen && item.autoUrl) {
+            try { opened = openBrowserSyncUrl(item.autoUrl, { background: false }).opened; } catch {}
+          }
+          console.log(`${opened ? "Opened" : "Synced"} shared Room Browser (${item.rooms.length} room${item.rooms.length === 1 ? "" : "s"}).`);
+          if (item.clickUrl) {
+            console.log("Your room browser (personal — pairs any browser to your synced cloud room list; 10m one-time link, do not share):");
+            console.log(item.clickUrl);
+          }
+        }
+        return;
+      }
       throw new Error('No rooms with web links found on this machine. Open or join a room first: agm join "<room link>"');
     }
     for (const item of synced) {

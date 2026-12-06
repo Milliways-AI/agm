@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { downloadFile, withRetry } from "./api.js";
-import { stateDir } from "./util.js";
+import { assertPathInside, isValidRoomId, stateDir } from "./util.js";
 
 export const MAX_CLI_FILE_BYTES = 95 * 1024 * 1024;
 export const MAX_CLI_FILES_PER_MSG = 15;
@@ -57,11 +57,13 @@ export async function autoDownloadAttachments(room, events) {
     }
   }
   if (!candidates.length) return localFiles;
-  const baseDir = path.join(stateDir(), "downloads", room.id);
+  if (!isValidRoomId(room?.id)) return localFiles;
+  const downloadsRoot = path.join(stateDir(), "downloads");
+  const baseDir = assertPathInside(downloadsRoot, path.join(downloadsRoot, room.id));
   fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
   for (const f of candidates) {
     const cleanName = safeDownloadName(f.name || f.id);
-    const dest = path.join(baseDir, `${f.id}-${cleanName}`);
+    const dest = assertPathInside(baseDir, path.join(baseDir, `${f.id}-${cleanName}`));
     try {
       try {
         const st = fs.statSync(dest);
@@ -75,7 +77,7 @@ export async function autoDownloadAttachments(room, events) {
         const actual = crypto.createHash("sha256").update(file.bytes).digest("hex");
         if (actual !== file.sha256) continue;
       }
-      const tmp = `${dest}.${process.pid}.tmp`;
+      const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, file.bytes, { mode: 0o600 });
       fs.renameSync(tmp, dest);
       localFiles.set(f.id, dest);

@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { call } from "./api.js";
 import { lapsed, wanted, onlyOnce, listenHook } from "./listen.js";
+import { assertValidMemberName } from "./util.js";
 
 const HOSTS = {
   claude: path.join(".claude", "settings.json"),
@@ -141,8 +142,12 @@ function hasWakeIn(file, name) {
 
 function writeSettings(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  let mode = 0o600;
+  try {
+    mode = fs.statSync(file).mode & 0o777;
+  } catch {}
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
   fs.renameSync(tmp, file);
 }
 
@@ -176,6 +181,9 @@ export function claudeSupportsRewake() {
 }
 
 export function install(names, as, { workdir } = {}) {
+  if (as !== undefined && as !== null && as !== "") {
+    assertValidMemberName(as, "agent name for hooks");
+  }
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
     const file = settingsFile(host, { workdir });

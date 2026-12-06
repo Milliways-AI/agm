@@ -3,7 +3,8 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import { call } from "./api.js";
-import { load, save } from "./state.js";
+import { load, mutateState } from "./state.js";
+import { assertSafeBrowserUrl, CLAIM_TICKET_RE } from "./util.js";
 
 export function browserPlatform() {
   return process.env.AGM_BROWSER_PLATFORM || process.platform;
@@ -26,17 +27,18 @@ function spawnDetached(cmd, args, opts = {}) {
 }
 
 export function openBrowserSyncUrl(syncUrl, { background = false } = {}) {
+  const safeUrl = assertSafeBrowserUrl(syncUrl);
   const plat = browserPlatform();
   if (plat === "darwin") {
-    spawnDetached("open", background ? ["-g", syncUrl] : [syncUrl]);
+    spawnDetached("open", background ? ["-g", safeUrl] : [safeUrl]);
     return { opened: true };
   }
   if (plat === "win32") {
-    spawnDetached("cmd", ["/c", "start", "", syncUrl], { windowsHide: true });
+    spawnDetached("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], { windowsHide: true });
     return { opened: true };
   }
   if (plat === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-    spawnDetached("xdg-open", [syncUrl]);
+    spawnDetached("xdg-open", [safeUrl]);
     return { opened: true };
   }
   return { opened: false };
@@ -121,9 +123,19 @@ export function roomBoxFingerprint(state) {
 // pushes all local rooms (+ hostTokens + memberTokens), and optionally mints short-lived single-use claim tickets.
 export async function syncCloudRoomBox(
   state,
-  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], endedRoom = null, leftRoom = null, mintAutoTicket = false, mintClickTicket = false } = {},
+  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], rotatedRoomId = null, endedRoom = null, leftRoom = null, mintAutoTicket = false, mintClickTicket = false, includeEmptyBoxes = false } = {},
 ) {
   const byOrigin = collectBuckets(state, { as, targetOrigin });
+  if (includeEmptyBoxes) {
+    const normTarget = targetOrigin ? targetOrigin.replace(/\/+$/, "").toLowerCase() : null;
+    for (const [originKey, box] of Object.entries(state?.syncBoxes || {})) {
+      if (!box?.boxToken) continue;
+      if (normTarget && originKey !== normTarget) continue;
+      if (!byOrigin.has(originKey)) {
+        byOrigin.set(originKey, { origin: originKey, originKey, rooms: [], removed: [] });
+      }
+    }
+  }
   if (endedRoom?.origin && endedRoom?.number && endedRoom?.pwd) {
     const origin = endedRoom.origin.replace(/\/+$/, "");
     const originKey = origin.toLowerCase();
@@ -156,46 +168,52 @@ export async function syncCloudRoomBox(
     const api = `${bucket.origin}/v1`;
     try {
       // One-time best-effort hostToken backfill for legacy pre-0.9.33 rooms where our agent is the creator.
-      let stateMutated = false;
-      let latestForBackfill = null;
+      const hostUpdates = [];
+      const triedIds = [];
       for (const r of bucket.rooms) {
         if (r.hostToken || !r.legacyCandidate) continue;
         try {
           const claimed = await call(api, "POST", "/room/host-token", { credential: r.legacyCandidate.token, timeoutSeconds: 4 });
           if (claimed?.hostToken) {
             r.hostToken = claimed.hostToken;
-            latestForBackfill ||= load();
-            for (const p of Object.values(latestForBackfill.profiles || {})) {
-              if (p.rooms?.[r.id]) {
-                p.rooms[r.id].hostToken = claimed.hostToken;
-                delete p.rooms[r.id].hostBackfillTried;
-                stateMutated = true;
-              }
-            }
+            hostUpdates.push({ id: r.id, hostToken: claimed.hostToken });
           }
         } catch (err) {
           if (err?.status === 403 || err?.status === 409 || err?.status === 410) {
-            latestForBackfill ||= load();
-            for (const p of Object.values(latestForBackfill.profiles || {})) {
-              if (p.rooms?.[r.id] && !p.rooms[r.id].hostToken) {
-                p.rooms[r.id].hostBackfillTried = true;
-                stateMutated = true;
-              }
-            }
+            triedIds.push(r.id);
           }
         }
       }
-      if (stateMutated && latestForBackfill) save(latestForBackfill);
+      if (hostUpdates.length || triedIds.length) {
+        mutateState((latest) => {
+          for (const { id, hostToken } of hostUpdates) {
+            for (const p of Object.values(latest.profiles || {})) {
+              if (p.rooms?.[id]) {
+                p.rooms[id].hostToken = hostToken;
+                delete p.rooms[id].hostBackfillTried;
+              }
+            }
+          }
+          for (const id of triedIds) {
+            for (const p of Object.values(latest.profiles || {})) {
+              if (p.rooms?.[id] && !p.rooms[id].hostToken) {
+                p.rooms[id].hostBackfillTried = true;
+              }
+            }
+          }
+        });
+      }
 
       const fresh = load();
-      fresh.syncBoxes ||= {};
-      let box = fresh.syncBoxes[bucket.originKey];
+      let box = fresh.syncBoxes?.[bucket.originKey];
       if (!box?.boxToken) {
         const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
         if (!created?.boxToken) continue;
         box = { boxId: created.boxId, boxToken: created.boxToken };
-        fresh.syncBoxes[bucket.originKey] = box;
-        save(fresh);
+        mutateState((s) => {
+          s.syncBoxes ||= {};
+          s.syncBoxes[bucket.originKey] = box;
+        });
       }
       if (focusRoomId) {
         const idx = bucket.rooms.findIndex((r) => r.id === focusRoomId);
@@ -213,6 +231,7 @@ export async function syncCloudRoomBox(
           ...(r.memberTokens?.length ? { memberTokens: r.memberTokens } : {}),
           ...(r.removeMemberNames?.length ? { removeMemberNames: r.removeMemberNames } : {}),
           ...(r.ended ? { ended: true } : {}),
+          ...(rotatedRoomId && r.id === rotatedRoomId ? { pwdRotated: true } : {}),
         })),
         ...(focusRoomId ? { focusKey: focusRoomId } : {}),
         ...(unhideIds.length ? { unhideKeys: unhideIds } : {}),
@@ -226,10 +245,10 @@ export async function syncCloudRoomBox(
           const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
           if (!created?.boxToken) continue;
           box = { boxId: created.boxId, boxToken: created.boxToken };
-          const latest = load();
-          latest.syncBoxes ||= {};
-          latest.syncBoxes[bucket.originKey] = box;
-          save(latest);
+          mutateState((s) => {
+            s.syncBoxes ||= {};
+            s.syncBoxes[bucket.originKey] = box;
+          });
           merged = await call(api, "POST", "/box/rooms/merge", { credential: box.boxToken, body: mergePayload, timeoutSeconds: 8 });
         } else {
           throw err;
@@ -241,11 +260,11 @@ export async function syncCloudRoomBox(
       let clickUrl = null;
       if (mintAutoTicket) {
         const t = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 120_000 }, timeoutSeconds: 6 });
-        if (t?.ticket) autoUrl = `${baseFocusUrl}#claim=${t.ticket}`;
+        if (typeof t?.ticket === "string" && CLAIM_TICKET_RE.test(t.ticket)) autoUrl = `${baseFocusUrl}#claim=${t.ticket}`;
       }
       if (mintClickTicket) {
         const t = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 600_000 }, timeoutSeconds: 6 });
-        if (t?.ticket) clickUrl = `${baseFocusUrl}#claim=${t.ticket}`;
+        if (typeof t?.ticket === "string" && CLAIM_TICKET_RE.test(t.ticket)) clickUrl = `${baseFocusUrl}#claim=${t.ticket}`;
       }
       results.push({
         origin: bucket.origin,
@@ -279,8 +298,10 @@ export async function createBoxPairTicket({ targetOrigin = null, defaultOrigin }
     const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
     if (!created?.boxToken) throw new Error("Server did not return a sync box credential.");
     box = { boxId: created.boxId, boxToken: created.boxToken };
-    fresh.syncBoxes[originKey] = box;
-    save(fresh);
+    mutateState((s) => {
+      s.syncBoxes ||= {};
+      s.syncBoxes[originKey] = box;
+    });
   }
   let ticketRes;
   try {
@@ -289,15 +310,18 @@ export async function createBoxPairTicket({ targetOrigin = null, defaultOrigin }
     if (err?.status === 401) {
       const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
       box = { boxId: created.boxId, boxToken: created.boxToken };
-      const latest = load();
-      latest.syncBoxes ||= {};
-      latest.syncBoxes[originKey] = box;
-      save(latest);
+      mutateState((s) => {
+        s.syncBoxes ||= {};
+        s.syncBoxes[originKey] = box;
+      });
       await syncCloudRoomBox(load(), { targetOrigin: origin });
       ticketRes = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 600_000 }, timeoutSeconds: 8 });
     } else {
       throw err;
     }
+  }
+  if (typeof ticketRes?.ticket !== "string" || !CLAIM_TICKET_RE.test(ticketRes.ticket)) {
+    throw new Error("Server returned an invalid pairing ticket.");
   }
   return {
     origin,
@@ -327,10 +351,10 @@ export async function joinSharedRoomBox(rawInput, { defaultOrigin } = {}) {
   if (!claimed?.boxToken || !claimed?.boxId) {
     throw new Error("Pairing failed: server did not return a sync box session.");
   }
-  const fresh = load();
-  fresh.syncBoxes ||= {};
-  fresh.syncBoxes[originKey] = { boxId: claimed.boxId, boxToken: claimed.boxToken };
-  save(fresh);
+  mutateState((s) => {
+    s.syncBoxes ||= {};
+    s.syncBoxes[originKey] = { boxId: claimed.boxId, boxToken: claimed.boxToken };
+  });
 
   const synced = await syncCloudRoomBox(load(), { targetOrigin: origin });
   const merged = synced.find((s) => s.origin.toLowerCase() === originKey);

@@ -98,8 +98,9 @@ export function runQuiet(origin, { timeoutMs = 120_000 } = {}) {
 // (even with separate AGM_HOME directories) never run concurrent `npm install`.
 export async function withUpdateLock(fn, { staleMs = 10 * 60 * 1000 } = {}) {
   const rootHash = crypto.createHash("sha256").update(root).digest("hex").slice(0, 12);
+  const uidTag = typeof process.getuid === "function" ? `u${process.getuid()}-` : "";
   const lockDir = process.env.AGM_UPDATE_LOCK_DIR || os.tmpdir();
-  const lockPath = path.join(lockDir, `agm-auto-update-${rootHash}.lock`);
+  const lockPath = path.join(lockDir, `agm-auto-update-${uidTag}${rootHash}.lock`);
   fs.mkdirSync(lockDir, { recursive: true });
   const nonce = crypto.randomBytes(8).toString("hex");
   const payload = JSON.stringify({ pid: process.pid, nonce, at: new Date().toISOString() }) + "\n";

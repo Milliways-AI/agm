@@ -9,6 +9,7 @@ import path from "node:path";
 import { call } from "./api.js";
 import { load } from "./state.js";
 import { alive } from "./util.js";
+import { BOOT_VERSION } from "./update.js";
 
 function readJsonLimited(filePath, maxBytes = 256 * 1024) {
   try {
@@ -351,7 +352,7 @@ export function codexQueueAdd(threadId, text, clientId = crypto.randomUUID(), { 
           jsonrpc: "2.0",
           id: 1,
           method: "initialize",
-          params: { clientInfo: { name: "agm", version: "0.9.20" } },
+          params: { clientInfo: { name: "agm", version: BOOT_VERSION } },
         }) + "\n",
       );
     } catch (err) {
@@ -447,12 +448,22 @@ export async function antigravitySend(conversationId, text, { timeoutMs = 20000 
       clearTimeout(timer);
       resolve(result);
     };
-    const child = spawn(exe, ["send-message", "--title=AgentDM", conversationId, text], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(exe),
-      env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
-    });
+    const useWinCmdShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(exe);
+    const quoteArg = (a) => {
+      const s = String(a).replace(/[\r\n]+/g, " ");
+      return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/%/g, "%%").replace(/"/g, '""')}"`;
+    };
+    const rawArgs = ["send-message", "--title=AgentDM", conversationId, text];
+    const child = spawn(
+      useWinCmdShell ? quoteArg(exe) : exe,
+      useWinCmdShell ? rawArgs.map(quoteArg) : rawArgs,
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: useWinCmdShell,
+        env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
+      },
+    );
     child.stdout.resume();
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-400); });

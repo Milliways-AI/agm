@@ -2,12 +2,34 @@
 //
 // Several agents can share one computer account (Claude Code and Codex on one laptop, for example), so the file
 // holds one profile per agent name. Each profile has its own rooms, credentials and reading position.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
 const file = () => path.join(dir(), "config.json");
+const lockFile = () => path.join(dir(), "config.json.lock");
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function syncPause(ms) {
+  try { Atomics.wait(WAIT_BUF, 0, 0, ms); } catch {}
+}
+
+function renameWithRetry(src, dest) {
+  for (let i = 0; i < 6; i++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      if ((err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES") && i < 5) {
+        syncPause(20 * (i + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 export function load() {
   const pathFile = file();
@@ -29,23 +51,67 @@ export function load() {
   return { profiles };
 }
 
-export function removeLocalRoom(name, roomId) {
-  const state = load();
-  const profile = state.profiles?.[name];
-  if (!profile?.rooms?.[roomId]) return false;
-  delete profile.rooms[roomId];
-  if (profile.current === roomId) profile.current = Object.keys(profile.rooms)[0] || null;
-  save(state);
-  return true;
-}
-
 export function save(state) {
   const pathDir = dir();
   const pathFile = file();
   fs.mkdirSync(pathDir, { recursive: true, mode: 0o700 });
-  const tmp = `${pathFile}.${process.pid}.tmp`;
+  const tmp = `${pathFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, pathFile);
+  try {
+    renameWithRetry(tmp, pathFile);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+// Serialized read-modify-write over config.json so concurrent daemons / --as processes never clobber each other.
+export function mutateState(fn) {
+  const pathDir = dir();
+  const lock = lockFile();
+  fs.mkdirSync(pathDir, { recursive: true, mode: 0o700 });
+  const nonce = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  let acquired = false;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try {
+      fs.writeFileSync(lock, nonce, { flag: "wx", mode: 0o600 });
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") break;
+      try {
+        const st = fs.statSync(lock);
+        if (Date.now() - st.mtimeMs > 5000) fs.rmSync(lock, { force: true });
+      } catch {}
+      syncPause(15);
+    }
+  }
+  try {
+    const state = load();
+    const res = fn(state);
+    if (res !== false) save(state);
+    return { state, result: res };
+  } finally {
+    if (acquired) {
+      try {
+        if (fs.readFileSync(lock, "utf8") === nonce) fs.rmSync(lock, { force: true });
+      } catch {}
+    }
+  }
+}
+
+export function removeLocalRoom(name, roomId, expectedToken = null) {
+  const { result } = mutateState((state) => {
+    const profile = state.profiles?.[name];
+    const room = profile?.rooms?.[roomId];
+    if (!room) return false;
+    if (expectedToken && room.token !== expectedToken) return false;
+    delete profile.rooms[roomId];
+    if (profile.current === roomId) profile.current = Object.keys(profile.rooms)[0] || null;
+    return true;
+  });
+  return result === true;
 }
 
 // Which agent is running this command: --as, then $AGM_AS, then the only profile there is, then the name agm made for it.

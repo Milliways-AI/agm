@@ -1135,7 +1135,7 @@ test("Windows agm daemon install creates Startup VBS + CMD supervisor and respec
   assert.match(vbs, /service-amy-win-codex\.cmd/);
   assert.match(cmd, /daemon" "--service" "--as" "amy-win-codex" "--agent" "codex"/);
   assert.match(cmd, /--no-resume/);
-  assert.match(cmd, /timeout \/t 10/);
+  assert.match(cmd, /ping -n 11 127\.0\.0\.1 >nul/);
   assert.ok(readFileSync(genPath, "utf8").trim().length > 0);
   assert.match((await amy.run("daemon", "status", "--as", "amy-win-codex")).out, /installed .*agm-amy-win-codex\.vbs/);
 

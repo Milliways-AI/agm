@@ -7,6 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 const DAY = 24 * 60 * 60 * 1000;
 const BOX_IDLE_DAYS = 180;
 const MAX_ROOMS_PER_BOX = 200;
+const MAX_HIDDEN_TOMBSTONES = 500;
 const MAX_ACTIVE_CLAIMS = 30;
 const MAX_SESSIONS = 100;
 const DEFAULT_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -72,6 +73,9 @@ export class RoomBox extends DurableObject {
     if (!cols.includes("member_tokens")) {
       this.sql.exec("ALTER TABLE box_rooms ADD COLUMN member_tokens TEXT");
     }
+    if (!cols.includes("pwd_updated_at")) {
+      this.sql.exec("ALTER TABLE box_rooms ADD COLUMN pwd_updated_at INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   one(query, ...args) {
@@ -110,7 +114,7 @@ export class RoomBox extends DurableObject {
   snapshot() {
     const meta = this.one("SELECT box_id, version, updated_at FROM box_meta WHERE id = 1");
     const activeRows = this.sql
-      .exec("SELECT room_key, number, pwd, title, host_token, member_tokens, ended, sort_order, updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
+      .exec("SELECT room_key, number, pwd, title, host_token, member_tokens, ended, sort_order, updated_at, pwd_updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
       .toArray();
     const hiddenRows = this.sql
       .exec("SELECT room_key FROM box_rooms WHERE hidden = 1")
@@ -130,6 +134,7 @@ export class RoomBox extends DurableObject {
           ...(memberTokens.length ? { memberTokens } : {}),
           ...(r.ended ? { ended: true } : {}),
           updatedAt: r.updated_at,
+          ...(r.pwd_updated_at ? { pwdUpdatedAt: r.pwd_updated_at } : {}),
         };
       }),
       hiddenKeys: hiddenRows.map((r) => r.room_key),
@@ -164,7 +169,8 @@ export class RoomBox extends DurableObject {
         ended INTEGER NOT NULL DEFAULT 0,
         hidden INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 1000,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        pwd_updated_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE box_claims (
         code_hash TEXT PRIMARY KEY,
@@ -208,7 +214,7 @@ export class RoomBox extends DurableObject {
           : null;
         const ended = item.ended ? 1 : 0;
 
-        const existing = this.one("SELECT room_key, pwd, title, host_token, member_tokens, ended, hidden, sort_order FROM box_rooms WHERE room_key = ?", key);
+        const existing = this.one("SELECT room_key, pwd, title, host_token, member_tokens, ended, hidden, sort_order, pwd_updated_at FROM box_rooms WHERE room_key = ?", key);
         if (existing) {
           // Respect user's explicit hide tombstone unless explicitly unhidden (e.g. re-joined/re-opened/added).
           const nextHidden = existing.hidden && !unhide.has(key) ? 1 : 0;
@@ -219,10 +225,28 @@ export class RoomBox extends DurableObject {
             ? mergeMemberTokens(existing.member_tokens, item.memberTokens, item.removeMemberNames, key)
             : (existing.member_tokens || null);
           const nextSort = focusNorm === key ? 0 : (existing.sort_order > 0 ? existing.sort_order : i + 10);
+          // Prevent stale devices/tabs from rolling back a rotated passcode.
+          const existingPwdAt = Number(existing.pwd_updated_at || 0);
+          const incomingPwdAt = Number.isFinite(Number(item.pwdUpdatedAt)) ? Number(item.pwdUpdatedAt) : 0;
+          const allowPwdUpdate =
+            !existing.pwd ||
+            existing.pwd === pwd ||
+            item.pwdRotated === true ||
+            (incomingPwdAt > 0 && incomingPwdAt >= existingPwdAt) ||
+            (existingPwdAt === 0) ||
+            focusNorm === key ||
+            unhide.has(key);
+          const nextPwd = allowPwdUpdate ? pwd : existing.pwd;
+          const nextPwdAt =
+            item.pwdRotated === true
+              ? now
+              : allowPwdUpdate && pwd !== existing.pwd
+                ? Math.max(incomingPwdAt, existingPwdAt)
+                : existingPwdAt;
           this.sql.exec(
-            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, member_tokens = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ? WHERE room_key = ?",
+            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, member_tokens = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ?, pwd_updated_at = ? WHERE room_key = ?",
             number,
-            pwd,
+            nextPwd,
             nextTitle,
             nextHost,
             nextMembers,
@@ -230,17 +254,19 @@ export class RoomBox extends DurableObject {
             nextHidden,
             nextSort,
             now,
+            nextPwdAt,
             key,
           );
         } else {
-          const total = this.one("SELECT COUNT(*) AS n FROM box_rooms").n;
+          const total = this.one("SELECT COUNT(*) AS n FROM box_rooms WHERE hidden = 0").n;
           if (total >= MAX_ROOMS_PER_BOX) continue;
           const sortOrder = focusNorm === key ? 0 : i + 10;
           const nextMembers = Array.isArray(item.memberTokens)
             ? mergeMemberTokens(null, item.memberTokens, item.removeMemberNames, key)
             : null;
+          const initPwdAt = item.pwdRotated === true ? now : (Number.isFinite(Number(item.pwdUpdatedAt)) ? Number(item.pwdUpdatedAt) : 0);
           this.sql.exec(
-            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
             key,
             number,
             pwd,
@@ -250,6 +276,7 @@ export class RoomBox extends DurableObject {
             ended,
             sortOrder,
             now,
+            initPwdAt,
           );
         }
       }
@@ -275,10 +302,18 @@ export class RoomBox extends DurableObject {
       } else {
         const number = `${key.slice(0, 3)}-${key.slice(3, 6)}-${key.slice(6)}`;
         this.sql.exec(
-          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at) VALUES (?, ?, '', '', NULL, NULL, 0, 1, 9999, ?)",
+          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at) VALUES (?, ?, '', '', NULL, NULL, 0, 1, 9999, ?, 0)",
           key,
           number,
           now,
+        );
+      }
+      // Cap hidden tombstones so long-lived boxes do not accumulate unbounded SQLite rows.
+      const hiddenTotal = this.one("SELECT COUNT(*) AS n FROM box_rooms WHERE hidden = 1").n;
+      if (hiddenTotal > MAX_HIDDEN_TOMBSTONES) {
+        this.sql.exec(
+          "DELETE FROM box_rooms WHERE room_key IN (SELECT room_key FROM box_rooms WHERE hidden = 1 ORDER BY updated_at ASC LIMIT ?)",
+          hiddenTotal - MAX_HIDDEN_TOMBSTONES,
         );
       }
       this.sql.exec("UPDATE box_meta SET version = version + 1, updated_at = ? WHERE id = 1", now);

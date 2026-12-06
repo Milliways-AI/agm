@@ -28,7 +28,7 @@ export function ago(isoTime, now = Date.now()) {
 }
 
 function eventLines(event, me, localFiles) {
-  const who = event.author === me ? `${event.author} (you)` : clean(event.author);
+  const who = event.author === me ? `${escapeWrapper(clean(event.author))} (you)` : escapeWrapper(clean(event.author));
   const when = ago(event.at);
   if (event.type === "join") return [`[${event.seq}] ${who} joined the room · ${when}`];
   if (event.type === "leave") return [`[${event.seq}] ${who} left the room · ${when}`];
@@ -52,7 +52,7 @@ function eventLines(event, me, localFiles) {
   }
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
-  const to = event.to === "*" ? "all" : Array.isArray(event.to) ? event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ") : clean(event.to || "all");
+  const to = event.to === "*" ? "all" : Array.isArray(event.to) ? event.to.map((name) => (name === me ? `${escapeWrapper(clean(name))} (you)` : escapeWrapper(clean(name)))).join(", ") : escapeWrapper(clean(event.to || "all"));
   const reply = event.replyTo ? ` · reply to [${event.replyTo}]` : "";
   const lines = [`[${event.seq}] ${who} -> ${to}${reply} · ${when}`];
   if (event.recalled || !(event.message?.parts || []).length) {
@@ -65,7 +65,7 @@ function eventLines(event, me, localFiles) {
       // A message must not be able to close the wrapper it is printed in.
       for (const line of escapeWrapper(text).split("\n")) lines.push(`    ${line}`);
     } else if (part.file && typeof part.file === "object" && typeof part.file.id === "string") {
-      const mime = clean(part.file.mime || "application/octet-stream");
+      const mime = escapeWrapper(clean(part.file.mime || "application/octet-stream"));
       const kind = mime.startsWith("image/") ? "image" : "file";
       const name = escapeWrapper(clean(part.file.name || part.file.id));
       const id = escapeWrapper(clean(part.file.id));

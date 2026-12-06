@@ -16,6 +16,11 @@ const CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TTL_SEC = 24 * 60 * 60; // 24 hours
 const REFRESH_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 const HOUR = 60 * 60 * 1000;
+const MAX_OAUTH_BODY_BYTES = 32 * 1024;
+const MAX_REDIRECT_URI_BYTES = 2048;
+const CIMD_CACHE_TTL_MS = 5 * 60 * 1000;
+const CIMD_CACHE_MAX = 200;
+const cimdCache = new Map(); // clientId -> { doc, expiresAt }
 
 const OAUTH_CORS = {
   "access-control-allow-origin": "*",
@@ -64,6 +69,7 @@ function escHtml(s) {
 }
 
 function isValidRedirectUri(uriStr) {
+  if (typeof uriStr !== "string" || uriStr.length === 0 || uriStr.length > MAX_REDIRECT_URI_BYTES) return false;
   try {
     const u = new URL(uriStr);
     if (u.hash) return false;
@@ -78,13 +84,21 @@ function isValidRedirectUri(uriStr) {
   }
 }
 
-async function resolveClient(env, clientId) {
+async function resolveClient(env, clientId, ip = "unknown") {
   if (!clientId || typeof clientId !== "string" || clientId.length > 512) return null;
   const stored = await authStore(env).getClient(clientId);
   if (stored) return stored;
 
   // Client ID Metadata Document (CIMD): https:// URL pointing to client JSON metadata
   if (clientId.startsWith("https://")) {
+    const now = Date.now();
+    const cached = cimdCache.get(clientId);
+    if (cached && cached.expiresAt > now) return cached.doc;
+    if (cached) cimdCache.delete(clientId);
+    // Rate-limit outbound CIMD fetches per IP to prevent unauthenticated SSRF amplification.
+    if (!(await limiter(env, `oauth_cimd:${ip}`).allow(30, HOUR))) {
+      return null;
+    }
     try {
       const safeUrl = validateCallbackUrl(clientId, { allowLocal: false });
       const u = new URL(safeUrl);
@@ -100,15 +114,21 @@ async function resolveClient(env, clientId) {
       }
       const doc = JSON.parse(await readBoundedText(res, 64 * 1024));
       if (!doc || doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
-      const redirectUris = doc.redirect_uris.filter(isValidRedirectUri);
+      const redirectUris = doc.redirect_uris.filter(isValidRedirectUri).slice(0, 20);
       if (!redirectUris.length) return null;
-      return {
+      const resolved = {
         clientId,
-        clientName: typeof doc.client_name === "string" ? doc.client_name : u.hostname,
+        clientName: typeof doc.client_name === "string" ? doc.client_name.slice(0, 120) : u.hostname,
         redirectUris,
         authMethod: "none",
         clientSecretHash: null,
       };
+      if (cimdCache.size >= CIMD_CACHE_MAX) {
+        const oldestKey = cimdCache.keys().next().value;
+        if (oldestKey) cimdCache.delete(oldestKey);
+      }
+      cimdCache.set(clientId, { doc: resolved, expiresAt: now + CIMD_CACHE_TTL_MS });
+      return resolved;
     } catch {
       return null;
     }
@@ -157,16 +177,22 @@ export async function handleRegister(request, env) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: OAUTH_CORS });
   if (request.method !== "POST") return oauthError("invalid_request", "Use POST to register a client.", 405);
 
-  // Cloud MCP platforms (ChatGPT/Claude.ai/WorkBuddy) call DCR per new user from shared egress IPs;
-  // keep a generous ceiling so real onboarding traffic is never throttled while still bounding abuse.
-  const regCap = Math.max(1, Number(env.OAUTH_REG_PER_HOUR) || 3000);
+  const regCap = Math.max(1, Number(env.OAUTH_REG_PER_HOUR) || 120);
   if (!(await limiter(env, `oauth_reg:${clientIp(request)}`).allow(regCap, HOUR))) {
     return oauthError("invalid_client_metadata", "Too many client registrations from this address.", 429);
   }
 
+  let rawText;
+  try {
+    rawText = await readBoundedText(request, MAX_OAUTH_BODY_BYTES);
+  } catch (err) {
+    if (err?.tooLarge) return oauthError("invalid_client_metadata", "Registration payload is too large.", 413);
+    return oauthError("invalid_client_metadata", "Failed to read request body.", 400);
+  }
+
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(rawText);
   } catch {
     return oauthError("invalid_client_metadata", "Request body must be valid JSON.");
   }
@@ -175,6 +201,9 @@ export async function handleRegister(request, env) {
   }
 
   const rawUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+  if (rawUris.length > 20) {
+    return oauthError("invalid_redirect_uri", "Provide 1 to 20 valid https (or localhost) redirect_uris.");
+  }
   const redirectUris = [...new Set(rawUris.filter((u) => typeof u === "string" && isValidRedirectUri(u)))];
   if (!redirectUris.length || redirectUris.length > 20) {
     return oauthError("invalid_redirect_uri", "Provide 1 to 20 valid https (or localhost) redirect_uris.");
@@ -188,13 +217,16 @@ export async function handleRegister(request, env) {
   const clientSecret = authMethod === "none" ? null : `agm_sec_${randomBase64Url(24)}`;
   const clientSecretHash = clientSecret ? await sha256Hex(clientSecret) : null;
 
-  await authStore(env).registerClient({
+  const regRes = await authStore(env).registerClient({
     clientId,
     clientName,
     redirectUris,
     authMethod,
     clientSecretHash,
   });
+  if (regRes?.error === "capacity_exceeded") {
+    return oauthError("temporarily_unavailable", "OAuth client registry is temporarily at capacity. Try again later.", 503);
+  }
 
   const resp = {
     client_id: clientId,
@@ -322,10 +354,26 @@ export async function handleAuthorize(request, env, url) {
   if (request.method === "GET") {
     params = Object.fromEntries(url.searchParams.entries());
   } else if (request.method === "POST") {
+    const reqOrigin = request.headers.get("origin");
+    const expectedOrigin = requestOrigin(request, url);
+    if (reqOrigin && reqOrigin !== "null" && reqOrigin !== expectedOrigin) {
+      return oauthError("invalid_request", "Cross-origin authorization form submission is not allowed.", 403);
+    }
+    const declaredLen = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_OAUTH_BODY_BYTES) {
+      return oauthError("invalid_request", "Authorization request body is too large.", 413);
+    }
+    const ct = (request.headers.get("content-type") || "").toLowerCase();
     try {
-      const form = await request.formData();
-      params = Object.fromEntries([...form.entries()].map(([k, v]) => [k, typeof v === "string" ? v : ""]));
-    } catch {
+      if (ct.includes("application/x-www-form-urlencoded")) {
+        const raw = await readBoundedText(request, MAX_OAUTH_BODY_BYTES);
+        params = Object.fromEntries(new URLSearchParams(raw).entries());
+      } else {
+        const form = await request.formData();
+        params = Object.fromEntries([...form.entries()].map(([k, v]) => [k, typeof v === "string" ? v : ""]));
+      }
+    } catch (err) {
+      if (err?.tooLarge) return oauthError("invalid_request", "Authorization request body is too large.", 413);
       return oauthError("invalid_request", "Expected application/x-www-form-urlencoded or multipart/form-data body.", 400);
     }
   } else {
@@ -334,7 +382,7 @@ export async function handleAuthorize(request, env, url) {
 
   const clientId = params.client_id || "";
   const redirectUri = params.redirect_uri || "";
-  const client = await resolveClient(env, clientId);
+  const client = await resolveClient(env, clientId, clientIp(request));
   if (!client) {
     return oauthError("invalid_client", "Unknown client_id. Register via /oauth/register first.", 400);
   }
@@ -343,13 +391,28 @@ export async function handleAuthorize(request, env, url) {
   }
 
   if (params.response_type !== "code") {
-    return redirectWithParams(redirectUri, { error: "unsupported_response_type", state: params.state });
+    return redirectWithParams(redirectUri, { error: "unsupported_response_type", state: (params.state || "").slice(0, 512) });
   }
-  if (!params.code_challenge || params.code_challenge_method !== "S256") {
+  if (
+    !params.code_challenge ||
+    params.code_challenge_method !== "S256" ||
+    !/^[A-Za-z0-9_-]{43,128}$/.test(params.code_challenge)
+  ) {
     return redirectWithParams(redirectUri, {
       error: "invalid_request",
-      error_description: "PKCE with code_challenge_method=S256 is required.",
-      state: params.state,
+      error_description: "PKCE with valid S256 code_challenge is required.",
+      state: (params.state || "").slice(0, 512),
+    });
+  }
+  if (
+    (params.state && params.state.length > 512) ||
+    (params.scope && params.scope.length > 256) ||
+    (params.resource && params.resource.length > 512)
+  ) {
+    return redirectWithParams(redirectUri, {
+      error: "invalid_request",
+      error_description: "OAuth parameter exceeds maximum length.",
+      state: (params.state || "").slice(0, 512),
     });
   }
 
@@ -362,8 +425,8 @@ export async function handleAuthorize(request, env, url) {
     });
   }
 
-  // POST form submission
-  if (params.decision === "deny") {
+  // POST form submission: require explicit decision === "allow"
+  if (params.decision !== "allow") {
     return redirectWithParams(redirectUri, {
       error: "access_denied",
       error_description: "The user declined authorization.",
@@ -505,16 +568,22 @@ export async function handleAuthorize(request, env, url) {
 }
 
 async function parseTokenRequest(request) {
+  let text;
+  try {
+    text = await readBoundedText(request, MAX_OAUTH_BODY_BYTES);
+  } catch (err) {
+    if (err?.tooLarge) return { __tooLarge: true };
+    return {};
+  }
   const ct = (request.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json")) {
     try {
-      const obj = await request.json();
-      return obj && typeof obj === "object" ? obj : {};
+      const obj = JSON.parse(text);
+      return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
     } catch {
       return {};
     }
   }
-  const text = await request.text();
   return Object.fromEntries(new URLSearchParams(text).entries());
 }
 
@@ -540,23 +609,26 @@ export async function handleToken(request, env) {
   if (request.method !== "POST") return oauthError("invalid_request", "Use POST.", 405);
 
   const body = await parseTokenRequest(request);
+  if (body.__tooLarge) return oauthError("invalid_request", "Token request body is too large.", 413);
   const basic = parseBasicAuth(request);
   const clientId = basic?.clientId || body.client_id || "";
   const clientSecret = basic?.clientSecret || body.client_secret || "";
   const grantType = body.grant_type || "";
   // Never put a tight per-IP cap in front of valid cloud OAuth exchanges (ChatGPT/Claude.ai/WorkBuddy
-  // share egress IPs and client_ids across many users). Rate-limit per auth code / refresh token,
-  // and only charge an IP failure bucket on invalid client auth.
-  const badKey = `oauth_tok_bad:${clientIp(request)}`;
-  const failBadClient = async (desc) => {
+  // share egress IPs and client_ids across many users). Rate-limit only invalid attempts per IP,
+  // avoiding per-code/per-token Limiter DO creation (which would leak DOs on every login/refresh).
+  const ip = clientIp(request);
+  const badKey = `oauth_tok_bad:${ip}`;
+  const failBad = async (errCode, desc, status = 400) => {
     if (!(await limiter(env, badKey).allow(600, HOUR))) {
       return oauthError("invalid_request", "Too many invalid token requests. Try again later.", 429);
     }
-    return oauthError("invalid_client", desc, 401);
+    return oauthError(errCode, desc, status);
   };
+  const failBadClient = (desc) => failBad("invalid_client", desc, 401);
 
   if (!clientId) return failBadClient("client_id is required.");
-  const client = await resolveClient(env, clientId);
+  const client = await resolveClient(env, clientId, ip);
   if (!client) return failBadClient("Unknown client_id.");
 
   if (client.authMethod !== "none") {
@@ -576,21 +648,18 @@ export async function handleToken(request, env) {
     if (!code || !redirectUri || !codeVerifier) {
       return oauthError("invalid_request", "code, redirect_uri, and code_verifier are required.");
     }
-    if (!(await limiter(env, `oauth_code:${await sha256Hex(code)}`).allow(20, HOUR))) {
-      return oauthError("invalid_request", "Too many token attempts for this authorization code.", 429);
-    }
 
     const record = await authStore(env).consumeCode(await sha256Hex(code));
     if (!record) {
-      return oauthError("invalid_grant", "Authorization code is invalid or expired.");
+      return failBad("invalid_grant", "Authorization code is invalid or expired.");
     }
     if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
-      return oauthError("invalid_grant", "Authorization code does not match client_id or redirect_uri.");
+      return failBad("invalid_grant", "Authorization code does not match client_id or redirect_uri.");
     }
 
     const expectedChallenge = await sha256Base64Url(codeVerifier);
     if (!constantTimeEqual(expectedChallenge, record.codeChallenge)) {
-      return oauthError("invalid_grant", "PKCE code_verifier mismatch.");
+      return failBad("invalid_grant", "PKCE code_verifier mismatch.");
     }
 
     const grantId = `agm_grant_${randomBase64Url(18)}`;
@@ -623,9 +692,6 @@ export async function handleToken(request, env) {
   if (grantType === "refresh_token") {
     const refreshToken = body.refresh_token || "";
     if (!refreshToken) return oauthError("invalid_request", "refresh_token is required.");
-    if (!(await limiter(env, `oauth_rt:${await sha256Hex(refreshToken)}`).allow(60, HOUR))) {
-      return oauthError("invalid_request", "Too many refresh attempts for this token. Try again later.", 429);
-    }
 
     const newAccessToken = `agm_mcp_${randomBase64Url(32)}`;
     const newRefreshToken = `agm_rt_${randomBase64Url(32)}`;
@@ -640,7 +706,7 @@ export async function handleToken(request, env) {
       refreshExpiresAt: now + REFRESH_TTL_MS,
     });
     if (!rotated.ok) {
-      return oauthError(rotated.error || "invalid_grant", "Refresh token is invalid or expired.");
+      return failBad(rotated.error || "invalid_grant", "Refresh token is invalid or expired.");
     }
 
     return oauthJson({

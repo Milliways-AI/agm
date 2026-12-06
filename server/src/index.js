@@ -7,6 +7,7 @@ import { McpAuth } from "./mcp-auth-do.js";
 import { RoomBox } from "./room-box.js";
 import { handleWellKnown, handleRegister, handleAuthorize, handleToken } from "./oauth.js";
 import { handleMcp } from "./mcp.js";
+import { readBoundedText } from "./mcp-crypto.js";
 // The version of agm this server hands out at /agm.tgz. Every answer carries it, so an older agm can say it is out of date.
 import cli from "../../cli/package.json";
 
@@ -93,8 +94,13 @@ function parseWsSubprotocolCredential(request, kinds) {
 }
 
 async function readJson(request) {
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return { tooLarge: true };
+  let text;
+  try {
+    text = await readBoundedText(request, MAX_BODY_BYTES);
+  } catch (err) {
+    if (err?.tooLarge) return { tooLarge: true };
+    return {};
+  }
   try {
     const value = JSON.parse(text);
     return value && typeof value === "object" && !Array.isArray(value) ? { value } : {};

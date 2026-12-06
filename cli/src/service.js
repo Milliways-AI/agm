@@ -24,7 +24,7 @@ import * as hooks from "./hooks.js";
 import * as codexRules from "./codex.js";
 import * as update from "./update.js";
 import { roomBoxFingerprint, syncCloudRoomBox } from "./browser.js";
-import { alive, stateDir as dir, safeName as safe, sleep } from "./util.js";
+import { alive, assertValidMemberName, stateDir as dir, safeName as safe, sleep } from "./util.js";
 
 const statusFile = (name) => path.join(dir(), `service-${safe(name)}.json`);
 const envFile = (name) => path.join(dir(), `service-${safe(name)}.env.json`);
@@ -182,6 +182,7 @@ function runOnce(spec, notice, env, logStream) {
     if (useStdin) {
       if (spec.agent === "claude") args = spec.args.at(-1) === "--" ? spec.args.slice(0, -1) : [...spec.args];
       else if (spec.agent === "codex") args = [...spec.args, "-"];
+      else if (spec.agent === "gemini") args = spec.args.at(-1) === "-p" ? [...spec.args.slice(0, -1), "-p", ""] : [...spec.args];
       else args = [...spec.args];
     } else {
       args = spec.notice === "last" ? [...spec.args, notice] : spec.args;
@@ -287,6 +288,7 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
     if (!activeListener && intent) {
       const deadHost = Number.isInteger(intent.hostPid) && !listening.alive(intent.hostPid);
       const deadSession =
+        !isRaftManagedDir(effectiveWorkdir) &&
         (intent.program === "claude" || intent.program === "codex") &&
         !!intent.session &&
         !ownSession(name, intent.program);
@@ -400,6 +402,12 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
       } else if (plat === "darwin") {
         const done = sh("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${label(name)}`]);
         restarted = done.status === 0;
+      } else if (plat === "win32") {
+        if (running) {
+          try { process.kill(running.pid, "SIGTERM"); } catch {}
+        }
+        const done = sh("wscript.exe", [winVbsFile(name)]);
+        restarted = done.status === 0;
       }
       if (restarted) {
         // Give the restarted daemon a brief moment to write its fresh PID and version so an immediate
@@ -466,8 +474,10 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
       if (!sig || sig === lastBoxSig) return;
       boxSyncInFlight = true;
       syncCloudRoomBox(cur)
-        .then(() => {
-          try { lastBoxSig = roomBoxFingerprint(load()); } catch { lastBoxSig = sig; }
+        .then((results) => {
+          if (Array.isArray(results) && results.length > 0) {
+            try { lastBoxSig = roomBoxFingerprint(load()); } catch { lastBoxSig = sig; }
+          }
         })
         .catch(() => {})
         .finally(() => { boxSyncInFlight = false; });
@@ -497,7 +507,19 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     stepped = "watching";
     writeStatus(name, { mode: "watching" });
 
-    const hits = await listening.nextWake(name, { all, every, maxPerHour, maxExchanges, log, outstanding: new Map(), yieldTo: () => sessionHasIt(name) });
+    const hits = await listening.nextWake(name, {
+      all,
+      every,
+      maxPerHour,
+      maxExchanges,
+      log,
+      outstanding: new Map(),
+      yieldTo: () => sessionHasIt(name),
+      canRetryUpdate: (ver) => {
+        const prevFail = autoUpdateFailed.get(ver);
+        return prevFail ? Date.now() - prevFail >= AUTO_UPDATE_BACKOFF_MS : false;
+      },
+    });
     if (!hits || hits.yielded) continue;
 
     // Safe idle self-update: apply same-minor patch releases directly via npm without waking the LLM agent.
@@ -569,16 +591,16 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         ? ownSession(name, agent)
         : (noResume || failures > 0 ? null : ownSession(name, agent));
     const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
-    const text = hits.update ? listening.updateNotice(name, hits.update).replace(/\n3\. Start listening again[^\n]*/, "") : listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
-    const rooms = hits.update ? [] : hits.map((hit) => hit.room);
-    log(hits.update ? `agm ${hits.update} is out: waking the agent to update (${spec.how}).` : `Waking for ${hits.length} room(s) (${spec.how}, in ${spec.cwd}).`);
+    const text = listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
+    const rooms = hits.map((hit) => hit.room);
+    log(`Waking for ${hits.length} room(s) (${spec.how}, in ${spec.cwd}).`);
     writeStatus(name, { mode: "waking", lastWake: { at: new Date().toISOString(), how: spec.how } });
 
     // Signal yellow "working" lamp immediately on every wake path (both blocking CLI and live-session handoffs).
     // For async live-session handoffs we use source "agent" (auto-cleared when the agent runs agm say/reply/done/wait);
     // for blocking CLI runs we use source "daemon" (renewed every 30s and explicitly cleared in finally).
     const report = (seconds, source = "daemon") => Promise.all(rooms.map((room) => call(room.api, "POST", "/activity", { credential: room.token, body: { source, seconds }, timeoutSeconds: 4 }).catch(() => {})));
-    const targets = hits.update ? [] : hits.map((hit) => ({ room: hit.room, targetSeq: hit.events.at(-1).seq }));
+    const targets = hits.map((hit) => ({ room: hit.room, targetSeq: hit.events.at(-1).seq }));
     let code;
     let tail = "";
     let deliveryHow = spec.how;
@@ -641,15 +663,27 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
         if (harnesses.codexThreadOpen(own.session) === true) {
           const codexBin = process.env.AGM_CODEX_BIN || "codex";
           let queuedVia = null;
-          const q = spawnSync(codexBin, ["queue", "--thread", own.session, "--message", text], { encoding: "utf8", timeout: 30000, windowsHide: true, shell: process.platform === "win32" });
-          if (q.status === 0) {
-            queuedVia = "codex-queue";
-          } else {
+          if (process.platform === "win32" && /[\r\n]/.test(text)) {
             const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
             if (rpc.ok) queuedVia = "codex-rpc";
-            else {
-              log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || "unknown"}); skipping resume to avoid write collision.`);
-              code = 1;
+          }
+          if (!queuedVia) {
+            const winShell = process.platform === "win32";
+            const rawArgs = ["queue", "--thread", own.session, "--message", winShell ? text.replace(/[\r\n]+/g, " ") : text];
+            const q = spawnSync(
+              winShell ? quoteWinShellArg(codexBin) : codexBin,
+              winShell ? rawArgs.map(quoteWinShellArg) : rawArgs,
+              { encoding: "utf8", timeout: 30000, windowsHide: true, shell: winShell },
+            );
+            if (q.status === 0) {
+              queuedVia = "codex-queue";
+            } else {
+              const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
+              if (rpc.ok) queuedVia = "codex-rpc";
+              else {
+                log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || "unknown"}); skipping resume to avoid write collision.`);
+                code = 1;
+              }
             }
           }
           if (queuedVia) {
@@ -793,28 +827,46 @@ function sh(command, args) {
   return spawnSync(command, args, { encoding: "utf8", timeout: 20000, env });
 }
 
-const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const quoteUnit = (arg) => (/^[A-Za-z0-9_@+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`);
-const escapeCmd = (text) => String(text).replace(/%/g, "%%").replace(/"/g, '""');
-const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
-const escapeVbs = (text) => String(text).replace(/"/g, '""');
+function assertSingleLine(text, label = "value") {
+  const s = String(text ?? "");
+  if (/[\r\n\0]/.test(s)) {
+    throw new Error(`Invalid ${label}: must not contain line breaks or null bytes.`);
+  }
+  return s;
+}
 
-export function install(script, name, { agent, run, roomOnly, noResume, autoUpdate = true, notifyCmd, workdir, every, maxPerHour }) {
+const xml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const quoteUnit = (arg) => {
+  const s = assertSingleLine(arg, "systemd unit argument");
+  if (/^[A-Za-z0-9_@+=:,./-]+$/.test(s)) return s;
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, () => "$$")}"`;
+};
+const escapeCmd = (text) => assertSingleLine(text, "Windows command argument").replace(/%/g, "%%").replace(/"/g, '""');
+const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
+const escapeVbs = (text) => assertSingleLine(text, "Windows launcher argument").replace(/"/g, '""');
+
+export function install(script, name, { agent, run, roomOnly, noResume, autoUpdate = true, notifyCmd, workdir, all = false, every, maxPerHour }) {
+  assertValidMemberName(name, "agent name for service");
   if (!run && !SUPPORTED_AGENTS.includes(agent)) {
     throw new Error(`Say which agent the service wakes: agm daemon install --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
   }
-  workdir = path.resolve(workdir || process.cwd());
+  workdir = assertSingleLine(path.resolve(workdir || process.cwd()), "workdir");
+  if (run) assertSingleLine(run, "--run command");
+  if (notifyCmd) assertSingleLine(notifyCmd, "--notify-cmd command");
   const args = [process.execPath, script, "daemon", "--service", "--as", name, ...(run ? ["--run", run] : ["--agent", agent]), "--workdir", workdir];
   if (roomOnly) args.push("--room-only");
   if (noResume) args.push("--no-resume");
   if (autoUpdate === false) args.push("--no-auto-update");
+  if (all) args.push("--all");
   if (notifyCmd) args.push("--notify-cmd", notifyCmd);
   if (every) args.push("--every", String(every));
   if (maxPerHour) args.push("--max-per-hour", String(maxPerHour));
-  const env = serviceEnv();
+  const env = Object.fromEntries(
+    Object.entries(serviceEnv()).filter(([k, v]) => !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(String(v))),
+  );
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   saveAuthEnv(name);
-  const logPath = serviceLog(name);
+  const logPath = assertSingleLine(serviceLog(name), "service log path");
   const plat = platformName();
   if (plat === "linux") {
     const file = unitFile(name);
@@ -900,7 +952,7 @@ ${Object.entries(env).map(([key, value]) => `    <key>${xml(key)}</key><string>$
       "set \"AGM_GEN=\"",
       `set /p AGM_GEN=<${quoteCmd(genFile)} 2>nul`,
       `if not "%AGM_GEN%"=="${gen}" exit /b 0`,
-      "timeout /t 10 /nobreak >nul",
+      "ping -n 11 127.0.0.1 >nul",
       "goto loop",
       "",
     ].join("\r\n"), { mode: 0o600 });

@@ -467,6 +467,10 @@
   let current = null;
   let currentMembers = [];
   let currentRoomEnded = false;
+  let lastMembersPayload = null;
+  let lastBoxVersion = 0;
+  let cloudHiddenKeys = new Set();
+  const pendingHideKeys = new Set();
   let activeAbort = null;
   let activeToken = 0;
   let canRename = false;
@@ -498,7 +502,7 @@
     blobUrls.clear();
   }
 
-  const MAX_BLOB_CACHE = 24;
+  const MAX_BLOB_CACHE = 128;
   async function fetchFileBlob(credential, fileId) {
     if (blobUrls.has(fileId)) return blobUrls.get(fileId);
     const tokenAtStart = activeToken;
@@ -506,6 +510,7 @@
       headers: { Authorization: "Bearer " + credential },
     });
     if (!res.ok) throw new Error("Download failed (" + res.status + ")");
+    const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     // If the user switched rooms while fetching, revoke immediately so nothing leaks.
@@ -517,13 +522,16 @@
     if (prev) {
       try { URL.revokeObjectURL(prev.url); } catch {}
     }
-    const entry = { url };
+    const entry = { url, mime: contentType };
     blobUrls.set(fileId, entry);
-    while (blobUrls.size > MAX_BLOB_CACHE) {
-      const oldestKey = blobUrls.keys().next().value;
-      const oldest = blobUrls.get(oldestKey);
-      blobUrls.delete(oldestKey);
-      if (oldest) { try { URL.revokeObjectURL(oldest.url); } catch {} }
+    if (blobUrls.size > MAX_BLOB_CACHE) {
+      const inUse = new Set([...document.querySelectorAll("#events img.att-img")].map((img) => img.src));
+      for (const [oldKey, oldEntry] of [...blobUrls.entries()]) {
+        if (blobUrls.size <= MAX_BLOB_CACHE) break;
+        if (oldKey === fileId || inUse.has(oldEntry.url)) continue;
+        blobUrls.delete(oldKey);
+        try { URL.revokeObjectURL(oldEntry.url); } catch {}
+      }
     }
     return entry;
   }
@@ -604,7 +612,11 @@
       prevBtn.addEventListener("click", async () => {
         prevBtn.disabled = true;
         try {
-          const { url } = await fetchFileBlob(credential, file.id);
+          const { url, mime: respMime } = await fetchFileBlob(credential, file.id);
+          if (respMime && respMime !== "application/pdf") {
+            await triggerFileDownload(credential, file, prevBtn);
+            return;
+          }
           window.open(url, "_blank", "noopener");
         } catch (err) {
           status("Could not preview " + name + ": " + err.message, true);
@@ -1033,7 +1045,9 @@
     }
     removeRoom(key);
     clearPendingPwd(key);
-    hideCloudBoxRoom(key);
+    pendingHideKeys.add(key);
+    await hideCloudBoxRoom(key);
+    pendingHideKeys.delete(key);
     const next = rooms[0] ? cleanRoomPath(rooms[0].number) : "/room";
     history.replaceState(null, "", next);
     openCurrentLocation();
@@ -1058,8 +1072,8 @@
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ? data.error.message : "Could not end room");
-      upsertRoom({ key: current.key, ended: true, online: 0, working: 0 });
-      pushCloudBoxRooms([{ number: current.number, pwd: current.pwd, title: data.room?.title || saved.title, hostToken: saved.hostToken, ended: true }]);
+      upsertRoom({ key: current.key, ended: true, online: 0, polling: 0, working: 0 });
+      await pushCloudBoxRooms([{ number: current.number, pwd: current.pwd, title: data.room?.title || saved.title, hostToken: saved.hostToken, ended: true }]);
       openCurrentLocation();
     } catch (err) {
       status("Could not end the room: " + err.message, true);
@@ -1070,12 +1084,12 @@
     document.title = title + " | AgentDM";
     $("title").textContent = title;
     $("mobtitle").textContent = title;
-    if (canRename && $("rename").hidden) $("edit").hidden = false;
+    if ($("rename").hidden) $("edit").hidden = !canRename || !current || currentRoomEnded;
   }
   function editing(on) {
     $("rename").hidden = !on;
     $("title").hidden = on;
-    $("edit").hidden = on || !canRename;
+    $("edit").hidden = on || !canRename || !current || currentRoomEnded;
     $("morewrap").hidden = on || !current;
     if (on) {
       setMoreOpen(false);
@@ -1157,7 +1171,7 @@
       const parsed = parsePastedLink(data.url);
       if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
       upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path });
-      pushCloudBoxRooms([{ number: parsed.number, pwd: parsed.pwd, title: data.room?.title }]);
+      await pushCloudBoxRooms([{ number: parsed.number, pwd: parsed.pwd, title: data.room?.title, pwdRotated: true }]);
       history.replaceState(null, "", cleanRoomPath(parsed.number));
       openCurrentLocation();
     } catch (err) {
@@ -1214,6 +1228,7 @@
     const isEnded = Boolean(data.room.ended);
     currentRoomEnded = isEnded;
     currentMembers = Array.isArray(data.members) ? data.members : [];
+    lastMembersPayload = data;
     const eb = $("end-banner");
     if (isEnded) {
       const by = data.room.ended.by === "room host" ? "the room host" : data.room.ended.by;
@@ -1293,8 +1308,8 @@
       box.append(toggle, list);
     }
 
-    // Update sidebar metadata for the current room (only after live validation)
-    if (persist) {
+    // Update sidebar metadata for the current room (only after live validation, and never resurrecting a room hidden in RoomBox)
+    if (persist && !cloudHiddenKeys.has(current.key) && !pendingHideKeys.has(current.key)) {
       upsertRoom({
         key: current.key,
         number: data.room.number || current.number,
@@ -1385,7 +1400,6 @@
 
   function updateMoreEventsButton() {
     const btn = $("more-events");
-    const hiddenCount = Math.max(0, allEvents.length - visibleEventLimit);
     const hiddenLocal = Math.max(0, allEvents.length - visibleEventLimit);
     const earliestSeq = allEvents.length ? allEvents[0].seq : 1;
     const hasServerEarlier = Boolean(current && earliestSeq > 1);
@@ -1547,7 +1561,6 @@
 
   async function runRoomLoop(roomRef, token, signal, cacheEntry) {
     let cursor = cacheEntry ? cacheEntry.cursor : 0;
-    let first = !cacheEntry;
     const entry = cacheEntry || { cursor: 0, events: [], members: null };
     const applyEvents = (list, { live = false } = {}) => {
       let added = false;
@@ -1593,13 +1606,13 @@
         const members = await apiGet(roomRef.credential, "/members", signal);
         if (token !== activeToken) return;
         applyMembers(members);
-        first = false;
+        if (members?.room?.ended) return;
       } catch (err) {
         if (token !== activeToken || signal.aborted) return;
         if (err.status === 401) {
           clearPendingPwd(roomRef.key);
           if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
-            upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+            upsertRoom({ key: roomRef.key, expired: true, online: 0, polling: 0, working: 0 });
           }
           $("room").hidden = true;
           showLockCard(roomRef.number, "This room's passcode is no longer valid (it may have been rotated). Paste the latest invite link below to reconnect.");
@@ -1625,7 +1638,7 @@
       if (wsRes.code === 4001) {
         clearPendingPwd(roomRef.key);
         if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
-          upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+          upsertRoom({ key: roomRef.key, expired: true, online: 0, polling: 0, working: 0 });
         }
         $("room").hidden = true;
         showLockCard(roomRef.number, "This room's passcode was rotated. Paste the latest invite link below to reconnect.");
@@ -1634,6 +1647,7 @@
 
       // If WebSocket failed to connect (e.g. proxy blocks WS), fall back to one HTTP long-poll round before retrying WS.
       if (!wsRes.opened) {
+        const t0 = Date.now();
         try {
           const data = await apiGet(roomRef.credential, "/events?after=" + cursor + "&limit=200&wait=4", signal);
           if (token !== activeToken) return;
@@ -1641,12 +1655,15 @@
           const members = await apiGet(roomRef.credential, "/members", signal);
           if (token !== activeToken) return;
           applyMembers(members);
+          if (data.ended || members?.room?.ended) return;
+          const elapsed = Date.now() - t0;
+          if (elapsed < 1500) await new Promise((r) => setTimeout(r, 1500 - elapsed));
         } catch (err) {
           if (token !== activeToken || signal.aborted) return;
           if (err.status === 401) {
             clearPendingPwd(roomRef.key);
             if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
-              upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+              upsertRoom({ key: roomRef.key, expired: true, online: 0, polling: 0, working: 0 });
             }
             $("room").hidden = true;
             showLockCard(roomRef.number, "This room's passcode is no longer valid (it may have been rotated). Paste the latest invite link below to reconnect.");
@@ -1684,15 +1701,18 @@
     try {
       const data = await apiGet(parsed.credential, "/members");
       const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+      const polling = data.members.filter((m) => isPeriodicActive(m, Boolean(data.room.ended))).length;
       const working = data.members.filter((m) => !m.leftAt && m.working).length;
+      cloudHiddenKeys.delete(parsed.key);
       upsertRoom({
         key: parsed.key,
         number: data.room.number || parsed.number,
         credential: parsed.credential,
         path: parsed.path,
         title: data.room.title,
-        online,
-        working,
+        online: data.room.ended ? 0 : online,
+        polling: data.room.ended ? 0 : polling,
+        working: data.room.ended ? 0 : working,
         ended: Boolean(data.room.ended),
         expired: false,
         lastHead: data.head,
@@ -1723,6 +1743,7 @@
     allEvents = [];
     currentMembers = [];
     currentRoomEnded = false;
+    lastMembersPayload = null;
     visibleEventLimit = EVENTS_PAGE_SIZE;
     pendingNewCount = 0;
     $("events").replaceChildren();
@@ -1767,6 +1788,7 @@
     }
     // Strip ?pwd= (and any hash) from the browser address bar immediately so casual copying/screenshots never leak room passcodes.
     if (loc.fromUrl) {
+      cloudHiddenKeys.delete(loc.key);
       savePendingPwd(loc.key, loc.pwd);
       if (location.search || location.hash) history.replaceState(null, "", cleanRoomPath(loc.number));
     }
@@ -1802,7 +1824,7 @@
     if (refreshingOthers || document.visibilityState !== "visible") return;
     refreshingOthers = true;
     try {
-      const others = rooms.filter((r) => !r.expired && (!current || r.key !== current.key)).slice(0, 20);
+      const others = rooms.filter((r) => !r.expired && !r.ended && (!current || r.key !== current.key)).slice(0, 20);
       await Promise.all(others.map(async (r) => {
         try {
           const data = await apiGet(r.credential, "/members");
@@ -1828,7 +1850,7 @@
           });
         } catch (err) {
           if (err && err.status === 401 && rooms.some((x) => x.key === r.key && x.credential === r.credential)) {
-            upsertRoom({ key: r.key, expired: true, online: 0, working: 0 });
+            upsertRoom({ key: r.key, expired: true, online: 0, polling: 0, working: 0 });
           }
         }
       }));
@@ -1907,8 +1929,11 @@
     for (let i = good.length - 1; i >= 0; i--) {
       const { item, data } = good[i];
       const existing = rooms.find((r) => r.key === item.key);
-      const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
-      const working = data.members.filter((m) => !m.leftAt && m.working).length;
+      const isEnded = Boolean(data.room.ended);
+      const online = isEnded ? 0 : data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+      const polling = isEnded ? 0 : data.members.filter((m) => isPeriodicActive(m, isEnded)).length;
+      const working = isEnded ? 0 : data.members.filter((m) => !m.leftAt && m.working).length;
+      cloudHiddenKeys.delete(item.key);
       upsertRoom(
         {
           key: item.key,
@@ -1917,7 +1942,9 @@
           path: item.path,
           title: data.room.title,
           online,
+          polling,
           working,
+          ended: isEnded,
           expired: false,
           lastHead: data.head,
           seenHead: existing && Number.isInteger(existing.seenHead) ? existing.seenHead : data.head,
@@ -1954,12 +1981,19 @@
 
   function applyBoxSnapshot(snap) {
     if (!snap || !Array.isArray(snap.rooms)) return;
+    if (Number.isInteger(snap.version) && snap.version < lastBoxVersion) return;
+    if (Number.isInteger(snap.version)) lastBoxVersion = snap.version;
     const hidden = new Set(Array.isArray(snap.hiddenKeys) ? snap.hiddenKeys : []);
+    cloudHiddenKeys = hidden;
+    for (const hKey of hidden) {
+      memCache.delete(hKey);
+      try { localStorage.removeItem(CACHE_PREFIX + hKey); } catch {}
+    }
     const byKey = new Map(rooms.map((r) => [r.key, r]));
     const next = [];
     const seen = new Set();
     for (const cr of snap.rooms) {
-      if (!cr || !cr.key || !cr.number || !cr.pwd || hidden.has(cr.key)) continue;
+      if (!cr || !cr.key || !cr.number || !cr.pwd || hidden.has(cr.key) || pendingHideKeys.has(cr.key)) continue;
       const existing = byKey.get(cr.key);
       const cred = "agm_p_" + cr.key + "_" + cr.pwd;
       const merged = {
@@ -1970,7 +2004,7 @@
         path: "/" + cr.number + "?pwd=" + cr.pwd,
         title: cr.title || existing?.title || ("Room " + cr.number),
         ...(cr.hostToken || existing?.hostToken ? { hostToken: cr.hostToken || existing.hostToken } : {}),
-        ...(Array.isArray(cr.memberTokens) ? { memberTokens: cr.memberTokens } : existing?.memberTokens ? { memberTokens: existing.memberTokens } : {}),
+        memberTokens: Array.isArray(cr.memberTokens) ? cr.memberTokens : [],
         ended: Boolean(cr.ended || existing?.ended),
         expired: existing && existing.credential === cred ? Boolean(existing.expired) : false,
       };
@@ -1979,7 +2013,7 @@
     }
     // Keep any locally opened guest room that wasn't explicitly hidden in the cloud box.
     for (const r of rooms) {
-      if (!seen.has(r.key) && !hidden.has(r.key)) next.push(r);
+      if (!seen.has(r.key) && !hidden.has(r.key) && !pendingHideKeys.has(r.key)) next.push(r);
     }
     rooms = next;
     saveRooms(rooms);
@@ -1995,30 +2029,33 @@
     }
   }
 
-  let pullingBox = false;
+  let pullBoxPromise = null;
   let lastBoxPullAt = 0;
   async function pullCloudBox({ force = false } = {}) {
     const tok = loadBoxToken();
     if (!tok) return "unpaired";
-    if (pullingBox) return true;
+    if (pullBoxPromise) return pullBoxPromise;
     if (!force && Date.now() - lastBoxPullAt < 5000) return true;
-    pullingBox = true;
     lastBoxPullAt = Date.now();
-    try {
-      const res = await fetch("/v1/box/rooms", { headers: { authorization: "Bearer " + tok }, cache: "no-store" });
-      if (res.status === 401) {
-        saveBoxToken("");
-        return "unpaired";
+    pullBoxPromise = (async () => {
+      try {
+        const res = await fetch("/v1/box/rooms", { headers: { authorization: "Bearer " + tok }, cache: "no-store" });
+        if (res.status === 401) {
+          saveBoxToken("");
+          lastBoxVersion = 0;
+          return "unpaired";
+        }
+        if (!res.ok) return false;
+        const data = await res.json();
+        applyBoxSnapshot(data);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        pullBoxPromise = null;
       }
-      if (!res.ok) return false;
-      const data = await res.json();
-      applyBoxSnapshot(data);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      pullingBox = false;
-    }
+    })();
+    return pullBoxPromise;
   }
 
   async function pushCloudBoxRooms(items, { focusKey = null, unhideKeys = [] } = {}) {
@@ -2104,6 +2141,12 @@
   })();
   setTimeout(() => { pullCloudBox(); refreshOtherRooms(); }, 1500);
   setInterval(() => { pullCloudBox(); refreshOtherRooms(); }, 15000);
+  // Refresh relative member timestamps & 35m periodic-check blue lamp expiry in the active room every 60s.
+  setInterval(() => {
+    if (document.visibilityState === "visible" && current && lastMembersPayload && !currentRoomEnded) {
+      showMembers(lastMembersPayload, { persist: false });
+    }
+  }, 60000);
 })();
 </script>
 </body>

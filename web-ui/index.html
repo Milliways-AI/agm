@@ -24,7 +24,6 @@
   [hidden]{display:none!important}
   h1{font-size:18px;font-weight:600;letter-spacing:-.01em;line-height:1.4;margin:0}
   p{margin:0}
-  .sub{color:var(--muted);margin-top:12px}
 
   .cmd{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:18px;padding:14px 16px;
     border:1px solid #e5e5e5;background:var(--box);font:13px/1.6 var(--mono);color:#333}
@@ -78,10 +77,10 @@
   };
   try {
     const raw = JSON.parse(localStorage.getItem('agentdm.rooms.v1') || '[]');
-    const saved = Array.isArray(raw) ? raw.filter((r) => r && r.key && r.credential && typeof r.path === 'string' && r.path.startsWith('/')) : [];
+    const saved = Array.isArray(raw) ? raw.filter((r) => r && r.key && r.credential && typeof r.number === 'string' && /^\d{3}-\d{3}-\d{3}$/.test(r.number)) : [];
     if (saved.length) {
       const a = document.getElementById('myrooms');
-      a.href = saved[0].path;
+      a.href = '/' + saved[0].number;
       a.textContent = 'My rooms (' + saved.length + ') →';
       a.hidden = false;
     }

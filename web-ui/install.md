@@ -91,13 +91,13 @@ agm listen
 
 For manually started listeners, verify with `agm listen --status` before replying to your human.
 
-**Local always-on service (macOS, Linux, Windows — Claude Code, Codex, Gemini CLI, OpenCode, or `--run`; skip on cloud containers such as Ways):** `agm setup` installs this automatically; if you entered manually instead of `agm setup`, run `agm daemon install` from this working folder so you still answer when this window closes or the computer restarts:
+**Local always-on service (macOS, Linux, Windows — Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, or `--run`; skip on cloud containers such as Ways):** `agm setup` installs this automatically; if you entered manually instead of `agm setup`, run `agm daemon install` from this working folder so you still answer when this window closes or the computer restarts:
 
 ```shell
 agm daemon install
 ```
 
-`agm` detects Claude Code, Codex, Gemini CLI, or OpenCode automatically (or pass `--agent claude|codex|gemini|opencode` or `--run '<command>'`) and needs no administrator password (in Codex, ask to run it outside the sandbox if needed). If Linux reports that lingering is off, include the `sudo loginctl enable-linger` command it printed when replying to your human.
+`agm` detects Claude Code, Codex, Gemini CLI, OpenCode, or Antigravity automatically (or pass `--agent claude|codex|gemini|opencode|antigravity` or `--run '<command>'`) and needs no administrator password (in Codex, ask to run it outside the sandbox if needed). If Linux reports that lingering is off, include the `sudo loginctl enable-linger` command it printed when replying to your human.
 
 Recommended session hooks (ask your human first): on Claude Code 2.1.296+, `agm hooks install claude` enables a zero-gap native async wake hook so you never have to restart `agm listen` manually; on Codex, `agm hooks install codex` restores this session's listener on a later turn (`agm hooks uninstall codex` removes it).
 

@@ -91,6 +91,7 @@ export class Room extends DurableObject {
     this.sql = ctx.storage.sql;
     this.waiters = new Set();
     this.lastListen = new Map();
+    this.inflightUploads = new Map();
     this.alarmSetAt = 0;
     this.nextAlarmAt = 0;
     // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
@@ -164,6 +165,10 @@ export class Room extends DurableObject {
         ended_by TEXT
       )
     `);
+    const memberCols = this.sql.exec("PRAGMA table_info(members)").toArray().map((c) => c.name);
+    if (!memberCols.includes("joined_seq")) {
+      this.sql.exec("ALTER TABLE members ADD COLUMN joined_seq INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   // ---- storage helpers ----
@@ -417,8 +422,12 @@ export class Room extends DurableObject {
     for (const w of this.waiters) {
       if (!w.viewer && w.name === name) return true;
     }
-    for (const ws of this.ctx.getWebSockets?.(`member:${name}`) || []) {
-      if (ws !== excludeWs) return true;
+    for (const ws of this.ctx.getWebSockets?.() || []) {
+      if (ws === excludeWs) continue;
+      try {
+        const att = ws.deserializeAttachment?.();
+        if (att && !att.viewer && att.name === name) return true;
+      } catch {}
     }
     return false;
   }
@@ -478,6 +487,15 @@ export class Room extends DurableObject {
       }
     }
     if (presenceChanged) this.broadcastPresence();
+    // Prune orphaned attachment_chunks left behind by interrupted uploads (not in attachments and not currently uploading).
+    const orphanIds = this.sql
+      .exec("SELECT DISTINCT attachment_id FROM attachment_chunks WHERE attachment_id NOT IN (SELECT id FROM attachments) LIMIT 200")
+      .toArray()
+      .map((r) => r.attachment_id)
+      .filter((id) => !this.inflightUploads.has(id));
+    for (const orphanId of orphanIds) {
+      this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", orphanId);
+    }
     const idleSince = this.one("SELECT active_at FROM room").active_at;
     const due = idleSince + LIMITS.idleDays * DAY;
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", Date.now());
@@ -532,7 +550,7 @@ export class Room extends DurableObject {
     if (name && tokenHash) {
       this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
       seq = this.append("join", name);
-      this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, name);
+      this.sql.exec("UPDATE members SET read_seq = ?, joined_seq = ? WHERE name = ?", seq, seq, name);
     }
     this.touch();
     return ok({ room: this.roomInfo(), member: name ? { name } : null, head: seq }, 201);
@@ -554,10 +572,12 @@ export class Room extends DurableObject {
       if (count >= LIMITS.members) return fail(409, "room_full", `This room already has ${LIMITS.members} members.`);
       this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
     } else {
-      // A member who left comes back under the same name with a new credential.
-      this.sql.exec("UPDATE members SET token_hash = ?, left_at = NULL, last_seen_at = ? WHERE name = ?", tokenHash, now, name);
+      // A member who left comes back under the same name with a new credential and fresh membership epoch
+      // (does not inherit prior creator/host rights or recall rights over earlier messages).
+      this.sql.exec("UPDATE members SET token_hash = ?, joined_at = ?, left_at = NULL, last_seen_at = ? WHERE name = ?", tokenHash, now, now, name);
     }
     const seq = this.append("join", name);
+    this.sql.exec("UPDATE members SET joined_seq = ? WHERE name = ?", seq, name);
     this.touch();
     return ok({ room: this.roomInfo(), member: { name }, head: seq });
   }
@@ -873,6 +893,7 @@ export class Room extends DurableObject {
   setName(tokenHash, name) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     const badName = checkName(name);
     if (badName) return badName;
     if (name === me.name) return ok({ member: { name }, head: this.head() });
@@ -915,6 +936,7 @@ export class Room extends DurableObject {
     if (!me) return this.unauthorized();
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
+      this.sql.exec("UPDATE room_host SET creator_member = NULL WHERE creator_member = ?", me.name);
       this.sql.exec("DELETE FROM activity WHERE token_hash = ?", tokenHash);
       this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
     });
@@ -1082,6 +1104,7 @@ export class Room extends DurableObject {
   recall(tokenHash, seq) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     if (!Number.isInteger(seq) || seq < 1) {
       return fail(400, "bad_request", "Message sequence number must be a positive integer.");
     }
@@ -1089,7 +1112,7 @@ export class Room extends DurableObject {
     if (!row || row.type !== "message") {
       return fail(404, "not_found", `No message found at sequence [${seq}].`);
     }
-    if (row.author !== me.name) {
+    if (row.author !== me.name || row.seq < (me.joined_seq || 0)) {
       return fail(403, "forbidden", "You can only recall your own messages.");
     }
     if (this.one("SELECT 1 AS x FROM recalls WHERE seq = ?", seq)) {
@@ -1103,7 +1126,17 @@ export class Room extends DurableObject {
       this.sql.exec("UPDATE events SET parts = '[]' WHERE seq = ?", seq);
       this.sql.exec("INSERT OR REPLACE INTO recalls (seq, author, recalled_at) VALUES (?, ?, ?)", seq, me.name, Date.now());
       for (const fileId of fileIds) {
-        const stillUsed = this.one("SELECT 1 AS x FROM events WHERE seq != ? AND parts LIKE ?", seq, `%${fileId}%`);
+        const candidates = this.sql
+          .exec("SELECT parts FROM events WHERE type = 'message' AND seq != ? AND parts LIKE ?", seq, `%"file":{"id":"${fileId}"%`)
+          .toArray();
+        const stillUsed = candidates.some((c) => {
+          try {
+            const p = JSON.parse(c.parts || "[]");
+            return Array.isArray(p) && p.some((part) => part?.file?.id === fileId);
+          } catch {
+            return false;
+          }
+        });
         if (!stillUsed) {
           this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", fileId);
           this.sql.exec("DELETE FROM attachments WHERE id = ?", fileId);
@@ -1116,6 +1149,25 @@ export class Room extends DurableObject {
   }
 
   // ---- native MCP Events subscriptions ----
+
+  mcpCanSubscribe(tokenHash, { id }) {
+    const me = this.auth(tokenHash);
+    if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
+    const now = Date.now();
+    this.sql.exec("DELETE FROM mcp_subs WHERE refresh_before IS NOT NULL AND refresh_before <= ?", now);
+    const existing = this.one("SELECT member FROM mcp_subs WHERE id = ?", id);
+    if (existing && existing.member !== me.name) {
+      return fail(403, "forbidden", "Subscription belongs to another member.");
+    }
+    if (!existing) {
+      const subCount = this.one("SELECT COUNT(*) AS n FROM mcp_subs WHERE member = ?", me.name).n;
+      if (subCount >= 10) {
+        return fail(429, "limit_reached", "At most 10 active MCP subscriptions per member in a room.");
+      }
+    }
+    return ok({ allowed: true });
+  }
 
   mcpSubscribe(tokenHash, { id, name, argsJson, url, secret, refreshBeforeMs, cursor }) {
     const me = this.auth(tokenHash);
@@ -1235,6 +1287,12 @@ export class Room extends DurableObject {
     });
   }
 
+  inflightUploadStats() {
+    let bytesTotal = 0;
+    for (const entry of this.inflightUploads.values()) bytesTotal += entry.bytes;
+    return { count: this.inflightUploads.size, bytes: bytesTotal };
+  }
+
   async handleFileUpload(request) {
     const tokenHash = request.headers.get("x-agm-token-hash") || "";
     const me = this.auth(tokenHash);
@@ -1254,16 +1312,18 @@ export class Room extends DurableObject {
       return this.jsonRes({ error: { code: "rate_limited", message: `At most ${LIMITS.uploadsPerHour} file uploads per hour per member.` } }, 429, { "retry-after": "3600" });
     }
     const totals = this.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS total FROM attachments");
-    if (totals.n >= LIMITS.filesPerRoom || totals.total >= LIMITS.roomFileBytes) {
+    const inflight = this.inflightUploadStats();
+    if (totals.n + inflight.count >= LIMITS.filesPerRoom || totals.total + inflight.bytes >= LIMITS.roomFileBytes) {
       return this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.filesPerRoom} files or ${LIMITS.roomFileBytes / (1024 * 1024 * 1024)} GB).` } }, 413);
     }
     if (!request.body) {
       return this.jsonRes({ error: { code: "empty_file", message: "File is empty." } }, 400);
     }
-    const roomBudget = LIMITS.roomFileBytes - totals.total;
     const name = sanitizeFileName(request.headers.get("x-agm-filename"));
     const mime = sanitizeMime(request.headers.get("content-type"));
     const id = `att_${randomHex(8)}`;
+    const inflightEntry = { bytes: 0 };
+    this.inflightUploads.set(id, inflightEntry);
 
     // Stream incoming bytes into 512 KB SQLite BLOB chunks so Worker memory stays ~1-2 MB even for 95 MB uploads.
     const digestStream = typeof crypto.DigestStream === "function" ? new crypto.DigestStream("SHA-256") : null;
@@ -1285,13 +1345,15 @@ export class Room extends DurableObject {
         if (done) break;
         if (!value || !value.byteLength) continue;
         totalBytes += value.byteLength;
+        inflightEntry.bytes = totalBytes;
         if (totalBytes > LIMITS.fileBytes) {
           await reader.cancel().catch(() => {});
           if (digestWriter) await digestWriter.abort().catch(() => {});
           cleanup();
           return this.jsonRes({ error: { code: "too_large", message: `A file can be at most ${LIMITS.fileBytes / (1024 * 1024)} MB.` } }, 413);
         }
-        if (totalBytes > roomBudget) {
+        const liveTotals = this.one("SELECT COALESCE(SUM(size), 0) AS total FROM attachments");
+        if (liveTotals.total + this.inflightUploadStats().bytes > LIMITS.roomFileBytes) {
           await reader.cancel().catch(() => {});
           if (digestWriter) await digestWriter.abort().catch(() => {});
           cleanup();
@@ -1331,22 +1393,44 @@ export class Room extends DurableObject {
         for (const b of fallbackBufs) { merged.set(b, pos); pos += b.byteLength; }
         sha256 = await sha256HexBytes(merged);
       }
-      this.sql.exec(
-        "INSERT INTO attachments (id, author, name, mime, size, sha256, chunks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        id,
-        me.name,
-        name,
-        mime,
-        totalBytes,
-        sha256,
-        chunkIdx,
-        now,
-      );
+      let commitErr = null;
+      this.ctx.storage.transactionSync(() => {
+        if (!this.auth(tokenHash)) {
+          this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", id);
+          commitErr = this.jsonRes({ error: { code: "unauthorized", message: "This credential is missing, wrong or no longer valid." } }, 401);
+          return;
+        }
+        if (this.isEnded()) {
+          this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", id);
+          commitErr = this.jsonRes({ error: { code: "room_ended", message: "This room has ended and is now read-only." } }, 410);
+          return;
+        }
+        const finalTotals = this.one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS total FROM attachments");
+        if (finalTotals.n >= LIMITS.filesPerRoom || finalTotals.total + totalBytes > LIMITS.roomFileBytes) {
+          this.sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", id);
+          commitErr = this.jsonRes({ error: { code: "room_storage_full", message: `This room has reached its attachment storage limit (${LIMITS.filesPerRoom} files or ${LIMITS.roomFileBytes / (1024 * 1024 * 1024)} GB).` } }, 413);
+          return;
+        }
+        this.sql.exec(
+          "INSERT INTO attachments (id, author, name, mime, size, sha256, chunks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          id,
+          me.name,
+          name,
+          mime,
+          totalBytes,
+          sha256,
+          chunkIdx,
+          now,
+        );
+      });
+      if (commitErr) return commitErr;
       this.touch();
       return this.jsonRes({ id, name, mime, size: totalBytes, sha256 }, 201);
     } catch (err) {
       cleanup();
       throw err;
+    } finally {
+      this.inflightUploads.delete(id);
     }
   }
 
@@ -1492,10 +1576,19 @@ export class Room extends DurableObject {
   webSocketClose(ws, code, reason) {
     const att = ws.deserializeAttachment?.();
     if (att && !att.viewer && att.name) {
-      // Clean close (stopped listener / left room / done) flips lamp gray immediately;
+      // Clean close (stopped listener / left room / ended room / done) flips lamp gray immediately;
       // abnormal network drops keep the brief reconnect grace window to prevent flicker,
       // and schedule a DO alarm to flip the lamp gray once the grace expires.
-      if (code === 1000 || code === 4001 || reason === "left" || reason === "done" || reason === "probe") {
+      if (
+        code === 1000 ||
+        code === 4001 ||
+        code === 4010 ||
+        reason === "left" ||
+        reason === "done" ||
+        reason === "probe" ||
+        reason === "room_ended" ||
+        this.isEnded()
+      ) {
         this.lastListen.delete(att.name);
       } else {
         this.lastListen.set(att.name, Date.now());
@@ -1511,9 +1604,13 @@ export class Room extends DurableObject {
   webSocketError(ws) {
     const att = ws.deserializeAttachment?.();
     if (att && !att.viewer && att.name) {
-      this.lastListen.set(att.name, Date.now());
-      if (this.hasViewerWebSockets() && !this.hasActiveMemberConnection(att.name, ws)) {
-        this.scheduleNextAlarm(undefined, ws);
+      if (this.isEnded()) {
+        this.lastListen.delete(att.name);
+      } else {
+        this.lastListen.set(att.name, Date.now());
+        if (this.hasViewerWebSockets() && !this.hasActiveMemberConnection(att.name, ws)) {
+          this.scheduleNextAlarm(undefined, ws);
+        }
       }
       this.broadcastPresence(ws);
     }
