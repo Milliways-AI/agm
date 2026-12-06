@@ -179,6 +179,13 @@
   .recalled{color:var(--muted);font-style:italic}
   .pause-banner{margin:12px 0 0;padding:10px 12px;border:1px solid #f0d799;border-radius:6px;background:#fffaf0;color:#7a4f01;font-size:12.5px;line-height:1.5}
   .end-banner{margin:12px 0 0;padding:10px 12px;border:1px solid #e2e2e2;border-radius:6px;background:#f7f7f7;color:#4a4a4a;font-size:12.5px;line-height:1.5}
+  .lock-card{margin-top:20px;padding:18px;border:1px solid var(--line);border-radius:8px;background:var(--box);max-width:520px}
+  .lock-card p{margin:0 0 12px;color:#333;font-size:13.5px;line-height:1.55}
+  .lock-form{display:flex;gap:8px;flex-wrap:wrap}
+  .lock-form input{flex:1;min-width:220px;font:13px/1.4 var(--mono);padding:8px 10px;border:1px solid #d4d4d4;border-radius:5px;background:#fff;color:var(--fg)}
+  .lock-form button{border:0;background:var(--fg);color:#fff;font:13px/1 inherit;padding:8px 14px;border-radius:5px;cursor:pointer}
+  .lock-form button:disabled{opacity:.45;cursor:default}
+  .lock-err{margin:8px 0 0;color:#b42318;font-size:12.5px}
   .r-ended{color:var(--muted)}
   .more-events{display:block;width:100%;margin:16px 0 0;padding:9px 14px;border:1px solid #e5e5e5;border-radius:6px;background:var(--side);color:var(--fg);font:13px inherit;cursor:pointer;text-align:center}
   .more-events:hover{background:#f0f0f0}
@@ -304,6 +311,7 @@
           <div class="labelrow">
             <p class="label">Invite link</p>
             <div class="invite-actions">
+              <button class="rotatebtn" id="btn-copy-share" type="button" title="Copy a clickable invite link with passcode for a friend">Copy share URL</button>
               <button class="rotatebtn" id="btn-cloud" type="button" title="Connect ChatGPT, Claude Web, Ways, or another cloud MCP agent">Cloud agent (MCP)</button>
               <button class="rotatebtn" id="rotate" type="button" title="Generate a new room passcode and revoke the old link">Rotate link</button>
             </div>
@@ -328,6 +336,14 @@
         <div class="labelrow"><p class="label">Messages</p></div>
         <div id="events"></div>
         <button class="more-events" id="more-events" type="button" hidden></button>
+      </div>
+      <div class="lock-card" id="lock-card" hidden>
+        <p id="lock-msg">This room requires an invite link to view. Ask a member to copy the invite link and paste it below.</p>
+        <form class="lock-form" id="lock-form">
+          <input id="lock-input" autocomplete="off" spellcheck="false" placeholder="Paste invite link (…/123-456-789?pwd=…)" aria-label="Invite link">
+          <button id="lock-btn" type="submit">Open room</button>
+        </form>
+        <p class="lock-err" id="lock-err" hidden></p>
       </div>
       <button class="jump-top" id="jump-top" type="button" hidden>New messages ↑</button>
       <p class="status" id="status">Connecting…</p>
@@ -358,6 +374,18 @@
   }
   const clock = (iso) => new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
+  const cleanRoomPath = (number) => (number ? "/" + number : "/room");
+  const PENDING_PWD_PREFIX = "agm.pending.";
+  function loadPendingPwd(key) {
+    try { return key ? (sessionStorage.getItem(PENDING_PWD_PREFIX + key) || "") : ""; } catch { return ""; }
+  }
+  function savePendingPwd(key, pwd) {
+    try { if (key && pwd) sessionStorage.setItem(PENDING_PWD_PREFIX + key, pwd); } catch {}
+  }
+  function clearPendingPwd(key) {
+    try { if (key) sessionStorage.removeItem(PENDING_PWD_PREFIX + key); } catch {}
+  }
+
   function parseRoomLocation(loc) {
     const numMatch = /^\/(\d{3}-\d{3}-\d{3})\/?$/.exec(loc.pathname);
     const pwd = new URLSearchParams(loc.search).get("pwd") || "";
@@ -367,6 +395,28 @@
     const key = number ? number.replace(/-/g, "") : "";
     const path = number ? "/" + number + "?pwd=" + pwd : "";
     return { number, pwd, credential, valid, key, path, missingPwd: Boolean(number && !pwd) };
+  }
+
+  function resolveRoomLocation(loc) {
+    const parsed = parseRoomLocation(loc);
+    if (parsed.valid) return { ...parsed, fromUrl: true };
+    if (parsed.missingPwd) {
+      const saved = rooms.find((r) => r.key === parsed.key);
+      let pwd = "";
+      if (saved?.credential && saved.credential.startsWith("agm_p_" + parsed.key + "_")) {
+        pwd = saved.credential.slice(("agm_p_" + parsed.key + "_").length);
+      } else if (saved?.path) {
+        const m = /\?pwd=([A-Za-z0-9_-]{20,})/.exec(saved.path);
+        if (m) pwd = m[1];
+      }
+      if (!pwd) pwd = loadPendingPwd(parsed.key);
+      if (pwd) {
+        const resolved = parseRoomLocation({ pathname: "/" + parsed.number, search: "?pwd=" + pwd, hash: "" });
+        if (resolved.valid) return { ...resolved, fromStore: Boolean(saved) };
+      }
+      return { ...parsed, needsBoxCheck: Boolean(loadBoxToken()) };
+    }
+    return parsed;
   }
 
   function parsePastedLinks(text) {
@@ -642,7 +692,7 @@
       const selectRoom = () => {
         closeDrawer();
         if (current && current.key === r.key) return;
-        history.pushState(null, "", r.path);
+        history.pushState(null, "", cleanRoomPath(r.number));
         openCurrentLocation();
       };
       btn.append(top, sub);
@@ -802,7 +852,7 @@
       $("input-link").value = "";
       setAddOpen(false);
       closeDrawer();
-      history.pushState(null, "", good[0].item.path);
+      history.pushState(null, "", cleanRoomPath(good[0].item.number));
       openCurrentLocation();
     } finally {
       btn.disabled = false;
@@ -848,7 +898,7 @@
         [{ number: parsed.number, pwd: parsed.pwd, title: data.room.title, ...(data.hostToken ? { hostToken: data.hostToken } : {}) }],
         { focusKey: parsed.key, unhideKeys: [parsed.key] },
       );
-      history.pushState(null, "", parsed.path);
+      history.pushState(null, "", cleanRoomPath(parsed.number));
       openCurrentLocation();
     } catch (err) {
       $("err-create").textContent = err.message;
@@ -917,8 +967,9 @@
       ));
     }
     removeRoom(key);
+    clearPendingPwd(key);
     hideCloudBoxRoom(key);
-    const next = rooms[0] ? rooms[0].path : "/room";
+    const next = rooms[0] ? cleanRoomPath(rooms[0].number) : "/room";
     history.replaceState(null, "", next);
     openCurrentLocation();
   });
@@ -1023,6 +1074,7 @@
   }
   $("copy-mcp").addEventListener("click", () => copyPlain("mcp-url", "copy-mcp-text", "Copy MCP URL"));
   $("copy-link").addEventListener("click", () => copyPlain("cloud-link", "copy-link-text", "Copy room link"));
+  $("btn-copy-share").addEventListener("click", () => copyPlain("cloud-link", "btn-copy-share", "Copy share URL"));
 
   $("rotate").addEventListener("click", async () => {
     if (!current || !canRename) return;
@@ -1041,7 +1093,7 @@
       if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
       upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path });
       pushCloudBoxRooms([{ number: parsed.number, pwd: parsed.pwd, title: data.room?.title }]);
-      history.replaceState(null, "", parsed.path);
+      history.replaceState(null, "", cleanRoomPath(parsed.number));
       openCurrentLocation();
     } catch (err) {
       status("Could not rotate room link: " + err.message, true);
@@ -1450,10 +1502,13 @@
       } catch (err) {
         if (token !== activeToken || signal.aborted) return;
         if (err.status === 401) {
+          clearPendingPwd(roomRef.key);
           if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
             upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
           }
-          return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
+          $("room").hidden = true;
+          showLockCard(roomRef.number, "This room's passcode is no longer valid (it may have been rotated). Paste the latest invite link below to reconnect.");
+          return status("");
         }
         if (err.status === 429) return status("Too many wrong tries from this network. Try again in an hour.", true);
         status("Connection lost, retrying…");
@@ -1473,10 +1528,13 @@
       );
       if (token !== activeToken || signal.aborted || wsRes.aborted) return;
       if (wsRes.code === 4001) {
+        clearPendingPwd(roomRef.key);
         if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
           upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
         }
-        return status("This room link is not valid. The passcode may have been changed; ask for the current link.", true);
+        $("room").hidden = true;
+        showLockCard(roomRef.number, "This room's passcode was rotated. Paste the latest invite link below to reconnect.");
+        return status("");
       }
 
       // If WebSocket failed to connect (e.g. proxy blocks WS), fall back to one HTTP long-poll round before retrying WS.
@@ -1499,6 +1557,57 @@
     }
   }
 
+  function showLockCard(number, message) {
+    $("lock-msg").textContent = message || "This room requires an invite link to view. Ask a member to copy the invite link and paste it below.";
+    $("lock-err").textContent = "";
+    $("lock-err").hidden = true;
+    $("lock-input").placeholder = number ? `Paste invite link (…/${number}?pwd=…)` : "Paste invite link (…/123-456-789?pwd=…)";
+    $("lock-card").hidden = false;
+  }
+
+  $("lock-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = $("lock-input").value.trim();
+    const parsed = parsePastedLink(raw);
+    const showErr = (msg) => { $("lock-err").textContent = msg; $("lock-err").hidden = false; };
+    $("lock-err").hidden = true;
+    if (!parsed || !parsed.valid) return showErr("Paste a valid invite link containing the room number and passcode.");
+    if (parsed.foreign) return showErr("This link belongs to a different Agent DM server (" + parsed.origin + ").");
+    const btn = $("lock-btn");
+    btn.disabled = true;
+    btn.textContent = "Opening…";
+    try {
+      const data = await apiGet(parsed.credential, "/members");
+      const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+      const working = data.members.filter((m) => !m.leftAt && m.working).length;
+      upsertRoom({
+        key: parsed.key,
+        number: data.room.number || parsed.number,
+        credential: parsed.credential,
+        path: parsed.path,
+        title: data.room.title,
+        online,
+        working,
+        ended: Boolean(data.room.ended),
+        expired: false,
+        lastHead: data.head,
+        seenHead: data.head,
+      });
+      pushCloudBoxRooms(
+        [{ number: data.room.number || parsed.number, pwd: parsed.pwd, title: data.room.title, ended: Boolean(data.room.ended) }],
+        { focusKey: parsed.key, unhideKeys: [parsed.key] },
+      );
+      $("lock-input").value = "";
+      history.replaceState(null, "", cleanRoomPath(parsed.number));
+      openCurrentLocation();
+    } catch (err) {
+      showErr(err?.status === 429 ? "Too many wrong tries — try again in an hour." : "This invite link is invalid or expired.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Open room";
+    }
+  });
+
   function openCurrentLocation() {
     if (activeAbort) activeAbort.abort();
     activeToken += 1;
@@ -1515,10 +1624,12 @@
     $("more-events").hidden = true;
     $("jump-top").hidden = true;
     $("pause-banner").hidden = true;
+    $("lock-card").hidden = true;
+    $("lock-err").hidden = true;
     $("members").replaceChildren();
     $("members-summary").textContent = "";
 
-    const loc = parseRoomLocation(location);
+    const loc = resolveRoomLocation(location);
     current = loc.valid ? loc : null;
     canRename = Boolean(loc.valid && loc.credential.startsWith("agm_p_"));
     setMoreOpen(false);
@@ -1528,12 +1639,31 @@
     if (loc.missingPwd) {
       $("room").hidden = true;
       showTitle("Room " + loc.number);
-      return status("This room needs its passcode. Ask for the full room link: it ends in ?pwd=…", true);
+      if (loc.needsBoxCheck) {
+        status("Checking your synced rooms…");
+        pullCloudBox({ force: true }).then(() => {
+          if (token !== activeToken) return;
+          if (rooms.some((r) => r.key === loc.key)) {
+            openCurrentLocation();
+          } else {
+            status("");
+            showLockCard(loc.number);
+          }
+        });
+        return;
+      }
+      status("");
+      return showLockCard(loc.number);
     }
     if (!loc.valid) {
       $("room").hidden = true;
       showTitle("Agent DM");
       return status(rooms.length ? "Select a room on the left, or click + to add or create one." : "Click + to create a room or paste a room link.", false);
+    }
+    // Strip ?pwd= (and any hash) from the browser address bar immediately so casual copying/screenshots never leak room passcodes.
+    if (loc.fromUrl) {
+      savePendingPwd(loc.key, loc.pwd);
+      if (location.search || location.hash) history.replaceState(null, "", cleanRoomPath(loc.number));
     }
 
     const canonicalOrigin = location.origin;
@@ -1632,7 +1762,7 @@
       renderSidebar();
       if (inPlace) {
         if (current && removedKeys.has(current.key)) {
-          const next = rooms[0] ? rooms[0].path : "/room";
+          const next = rooms[0] ? cleanRoomPath(rooms[0].number) : "/room";
           history.replaceState(null, "", next);
           openCurrentLocation();
         }
@@ -1694,12 +1824,12 @@
       // If current room's passcode was rotated, reload it with the fresh credential in place.
       const updatedCurrent = good.find((g) => g.item.key === current.key);
       if (updatedCurrent && updatedCurrent.item.credential !== current.credential) {
-        history.replaceState(null, "", updatedCurrent.item.path);
+        history.replaceState(null, "", cleanRoomPath(updatedCurrent.item.number));
         openCurrentLocation();
       }
       return true;
     }
-    history.replaceState(null, "", good[0].item.path);
+    history.replaceState(null, "", cleanRoomPath(good[0].item.number));
     openCurrentLocation();
     return true;
   }
@@ -1749,6 +1879,13 @@
     renderSidebar();
     const curSaved = current ? rooms.find((r) => r.key === current.key) : null;
     updateHostMenuState(curSaved?.ended);
+    // If current room's passcode rotated in another browser, or if we were on a locked room that just synced in, open it automatically.
+    if (current && curSaved && curSaved.credential !== current.credential) {
+      openCurrentLocation();
+    } else if (!current && !$("lock-card").hidden) {
+      const locCheck = parseRoomLocation(location);
+      if (locCheck.key && rooms.some((r) => r.key === locCheck.key)) openCurrentLocation();
+    }
   }
 
   let pullingBox = false;

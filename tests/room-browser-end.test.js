@@ -373,7 +373,7 @@ test("0.9.34 Leave room (real agent exit via RoomBox memberTokens) + live listen
   assert.equal(amySay.code, 0, amySay.err);
 });
 
-test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, archive banner, #claim= sync", () => {
+test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, clean room URLs, archive banner, #claim= sync", () => {
   const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
   assert.ok(roomHtml.includes('id="btn-leave-room"') && roomHtml.includes("Leave room"), "Leave room menu item must exist");
   assert.ok(!roomHtml.includes("Remove from sidebar"), "old Remove from sidebar label should be replaced by Leave room");
@@ -381,5 +381,9 @@ test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, arch
   assert.ok(roomHtml.includes('id="btn-end-room"') && roomHtml.includes("End room"), "host-only End room menu item must exist");
   assert.ok(roomHtml.includes('id="end-banner"'), "ended archive banner must exist");
   assert.ok(roomHtml.includes("/v1/box/claim"), "room.html must redeem one-time #claim= tickets");
+  assert.ok(roomHtml.includes("cleanRoomPath") && roomHtml.includes("resolveRoomLocation"), "room.html must strip ?pwd= from address bar and resolve clean /<number> URLs");
+  assert.ok(roomHtml.includes('id="lock-card"') && roomHtml.includes('id="lock-form"'), "locked room card with invite paste input must exist");
+  assert.ok(roomHtml.includes('id="btn-copy-share"'), "one-click Copy share URL button must exist");
+  assert.ok(!/history\.(pushState|replaceState)\([^)]*\.path\)/.test(roomHtml), "history navigation must never push ?pwd= paths to address bar");
   assert.ok(!roomHtml.includes("btn-cloud-menu"), "duplicate Connect cloud agent menu item must stay removed");
 });
