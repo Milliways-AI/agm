@@ -23,7 +23,7 @@ import * as harnesses from "./harnesses.js";
 import * as hooks from "./hooks.js";
 import * as codexRules from "./codex.js";
 import * as update from "./update.js";
-import { syncCloudRoomBox } from "./browser.js";
+import { roomBoxFingerprint, syncCloudRoomBox } from "./browser.js";
 import { alive, stateDir as dir, safeName as safe, sleep } from "./util.js";
 
 const statusFile = (name) => path.join(dir(), `service-${safe(name)}.json`);
@@ -453,9 +453,27 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     if (healed.needsRestart) quit();
   };
   runPeriodicSelfHeal();
-  // Best-effort RoomBox sync on startup: backfills legacy room hostTokens and pushes memberTokens for Web UI Leave/End room.
+  // Whole-machine RoomBox sync: pushes all agent profiles on this computer (backfills legacy hostTokens + memberTokens)
+  // on startup and whenever any local profile adds/leaves/renames/rotates a room.
   if (!process.env.AGM_SERVICE_DRYRUN) {
-    syncCloudRoomBox(load(), { as: name }).catch(() => {});
+    let lastBoxSig = "";
+    let boxSyncInFlight = false;
+    const syncMachineBox = () => {
+      if (boxSyncInFlight) return;
+      let cur;
+      try { cur = load(); } catch { return; }
+      const sig = roomBoxFingerprint(cur);
+      if (!sig || sig === lastBoxSig) return;
+      boxSyncInFlight = true;
+      syncCloudRoomBox(cur)
+        .then(() => {
+          try { lastBoxSig = roomBoxFingerprint(load()); } catch { lastBoxSig = sig; }
+        })
+        .catch(() => {})
+        .finally(() => { boxSyncInFlight = false; });
+    };
+    syncMachineBox();
+    setInterval(syncMachineBox, 5000).unref();
   }
 
   let stepped = null;

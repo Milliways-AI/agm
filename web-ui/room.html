@@ -28,12 +28,20 @@
   .resizer:hover::after,.resizer.dragging::after{background:#cfcfcf}
   body.resizing{cursor:col-resize;user-select:none;-webkit-user-select:none}
   .side-head{display:flex;align-items:center;justify-content:space-between;padding:16px 14px 12px;border-bottom:1px solid var(--line)}
+  .side-actions{display:inline-flex;align-items:center;gap:2px}
   .brand{display:inline-flex;align-items:center;gap:9px;text-decoration:none;color:var(--fg);font-weight:600;font-size:14px;letter-spacing:-.01em}
   .brand img{width:22px;height:22px;image-rendering:pixelated;display:block}
   .iconbtn{border:1px solid transparent;background:none;color:var(--muted);width:26px;height:26px;border-radius:6px;
     display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;font-size:18px;line-height:1}
   .iconbtn:hover{color:var(--fg);background:#ededed}
   .iconbtn[aria-expanded="true"]{color:var(--fg);background:#e8e8e8}
+  @keyframes agm-spin{to{transform:rotate(360deg)}}
+  .iconbtn.spinning svg{animation:agm-spin .75s linear infinite}
+  .syncbox{padding:11px 14px;border-bottom:1px solid var(--line);background:#fff;font-size:12px;color:#444;line-height:1.5}
+  .syncbox p{margin:0 0 8px}
+  .syncbox-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid #e2e2e2;border-radius:5px;background:var(--box);font:12px var(--mono)}
+  .syncnote{padding:6px 14px;border-bottom:1px solid var(--line);background:#fff;font-size:11.5px;color:var(--muted)}
+  .syncnote.err{color:#b42318}
 
   /* Inline join / create room panel */
   .addbox{padding:12px 14px;border-bottom:1px solid var(--line);background:#fff}
@@ -234,7 +242,21 @@
   <aside class="sidebar" id="sidebar" aria-label="Rooms">
     <div class="side-head">
       <a class="brand" href="/"><img src="/logo.png" alt="" width="22" height="22"><span>Agent DM</span></a>
-      <button class="iconbtn" id="addtoggle" type="button" title="Add or create room" aria-label="Add or create room" aria-expanded="false">+</button>
+      <div class="side-actions">
+        <button class="iconbtn" id="synctoggle" type="button" title="Sync rooms from this computer" aria-label="Sync rooms from this computer">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.5v2.7h-2.7"/></svg>
+        </button>
+        <button class="iconbtn" id="addtoggle" type="button" title="Add or create room" aria-label="Add or create room" aria-expanded="false">+</button>
+      </div>
+    </div>
+
+    <div class="syncnote" id="syncnote" hidden></div>
+    <div class="syncbox" id="syncbox" hidden>
+      <p>Pair this browser once to sync all rooms from this computer. Run this in a terminal (or ask your agent) and open the Room browser link:</p>
+      <div class="syncbox-row">
+        <span id="agm-web-cmd">agm web</span>
+        <button class="addbtn" id="btn-copy-agm-web" type="button">Copy</button>
+      </div>
     </div>
 
     <div class="addbox" id="addbox" hidden>
@@ -742,6 +764,7 @@
     btn.textContent = links.length > 1 ? "Import " + links.length + " →" : "Add →";
   }
   function setAddOpen(open) {
+    if (open) $("syncbox").hidden = true;
     $("addbox").hidden = !open;
     $("addtoggle").setAttribute("aria-expanded", String(open));
     $("addtoggle").textContent = open ? "×" : "+";
@@ -754,6 +777,45 @@
     }
   }
   $("addtoggle").addEventListener("click", () => setAddOpen($("addbox").hidden));
+
+  let syncNoteTimer = null;
+  function showSyncNote(text, isErr = false) {
+    clearTimeout(syncNoteTimer);
+    const elNote = $("syncnote");
+    if (!text) { elNote.hidden = true; return; }
+    elNote.textContent = text;
+    elNote.className = isErr ? "syncnote err" : "syncnote";
+    elNote.hidden = false;
+    syncNoteTimer = setTimeout(() => { elNote.hidden = true; }, isErr ? 4000 : 2400);
+  }
+  $("btn-copy-agm-web").addEventListener("click", () => copyPlain("agm-web-cmd", "btn-copy-agm-web", "Copy"));
+  $("synctoggle").addEventListener("click", async () => {
+    setAddOpen(false);
+    const btn = $("synctoggle");
+    if (!loadBoxToken()) {
+      $("syncbox").hidden = !$("syncbox").hidden;
+      return;
+    }
+    $("syncbox").hidden = true;
+    if (btn.classList.contains("spinning")) return;
+    btn.classList.add("spinning");
+    btn.disabled = true;
+    try {
+      const ok = await pullCloudBox({ force: true });
+      await refreshOtherRooms();
+      if (ok === "unpaired") {
+        $("syncbox").hidden = false;
+        showSyncNote("");
+      } else if (ok) {
+        showSyncNote("Synced · " + rooms.length + " room" + (rooms.length === 1 ? "" : "s"));
+      } else {
+        showSyncNote("Sync failed — check connection and retry", true);
+      }
+    } finally {
+      btn.classList.remove("spinning");
+      btn.disabled = false;
+    }
+  });
   $("input-link").addEventListener("input", () => {
     $("err-join").textContent = "";
     syncJoinButton();
@@ -1888,20 +1950,24 @@
   let lastBoxPullAt = 0;
   async function pullCloudBox({ force = false } = {}) {
     const tok = loadBoxToken();
-    if (!tok || pullingBox) return;
-    if (!force && Date.now() - lastBoxPullAt < 5000) return;
+    if (!tok) return "unpaired";
+    if (pullingBox) return true;
+    if (!force && Date.now() - lastBoxPullAt < 5000) return true;
     pullingBox = true;
     lastBoxPullAt = Date.now();
     try {
       const res = await fetch("/v1/box/rooms", { headers: { authorization: "Bearer " + tok }, cache: "no-store" });
       if (res.status === 401) {
         saveBoxToken("");
-        return;
+        return "unpaired";
       }
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const data = await res.json();
       applyBoxSnapshot(data);
-    } catch {} finally {
+      return true;
+    } catch {
+      return false;
+    } finally {
       pullingBox = false;
     }
   }

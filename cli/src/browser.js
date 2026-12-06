@@ -100,6 +100,23 @@ function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
   return byOrigin;
 }
 
+// Deterministic fingerprint over all profiles' rooms on this machine (ignores volatile read cursors)
+// so always-on daemons only push to cloud RoomBox when rooms, passcodes, titles, hostTokens, or members actually change.
+export function roomBoxFingerprint(state) {
+  const byOrigin = collectBuckets(state || {});
+  const parts = [];
+  for (const [originKey, bucket] of [...byOrigin.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const rows = [...bucket.rooms]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((r) => {
+        const members = (r.memberTokens || []).map((m) => m.name).sort().join(",");
+        return `${r.id}|${r.pwd}|${r.title || ""}|${r.hostToken ? "h" : ""}|${members}`;
+      });
+    parts.push(`${originKey}:${rows.join(";")}`);
+  }
+  return parts.join("\n");
+}
+
 // Lazily creates a personal cloud RoomBox for an origin, backfills legacy room hostTokens once,
 // pushes all local rooms (+ hostTokens + memberTokens), and optionally mints short-lived single-use claim tickets.
 export async function syncCloudRoomBox(

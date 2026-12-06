@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { roomBoxFingerprint } from "../cli/src/browser.js";
 
 const API = process.env.AGM_TEST_API || "http://127.0.0.1:8787/v1";
 const ORIGIN = process.env.AGM_TEST_ORIGIN || new URL(API).origin;
@@ -373,8 +374,42 @@ test("0.9.34 Leave room (real agent exit via RoomBox memberTokens) + live listen
   assert.equal(amySay.code, 0, amySay.err);
 });
 
-test("0.9.34 Web UI invariants: Leave room (real exit), host-only End room, clean room URLs, archive banner, #claim= sync", () => {
+test("0.9.35 Whole-machine multi-profile RoomBox sync & roomBoxFingerprint", async (t) => {
+  const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0935-multi-"));
+  t.after(() => fs.rmSync(sharedHome, { recursive: true, force: true }));
+
+  // Profile A (Claude) opens Room 1 on this machine
+  const r1 = await runCli(sharedHome, ["open", "Claude Room", "--as", "amy-mac-claude", "--no-hello"]);
+  assert.equal(r1.code, 0, r1.err);
+  const cfg1 = JSON.parse(fs.readFileSync(path.join(sharedHome, "config.json"), "utf8"));
+  const sig1 = roomBoxFingerprint(cfg1);
+
+  // Cursor-only change must NOT alter the fingerprint (avoids noisy merges on message reads)
+  const cfg1Moved = structuredClone(cfg1);
+  const r1Id = Object.keys(cfg1Moved.profiles["amy-mac-claude"].rooms)[0];
+  cfg1Moved.profiles["amy-mac-claude"].rooms[r1Id].cursor = 999;
+  assert.equal(roomBoxFingerprint(cfg1Moved), sig1);
+
+  // Profile B (Codex) on the SAME machine opens Room 2 -> fingerprint changes and RoomBox merges BOTH profiles' rooms
+  const r2 = await runCli(sharedHome, ["open", "Codex Room", "--as", "amy-mac-codex", "--no-hello"]);
+  assert.equal(r2.code, 0, r2.err);
+  const cfg2 = JSON.parse(fs.readFileSync(path.join(sharedHome, "config.json"), "utf8"));
+  assert.notEqual(roomBoxFingerprint(cfg2), sig1);
+
+  const claimMatch = /#claim=(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]+)/.exec(r2.out);
+  assert.ok(claimMatch, `expected #claim= in r2 output:\n${r2.out}`);
+  const box = await http("POST", "/box/claim", { body: { ticket: claimMatch[1] } });
+  assert.equal(box.status, 200);
+  const titles = box.data.rooms.map((r) => r.title).sort();
+  assert.deepEqual(titles, ["Claude Room", "Codex Room"]);
+  assert.ok(box.data.rooms.every((r) => r.hostToken?.startsWith("agm_h_")), "both profiles' rooms must retain hostToken");
+  assert.ok(box.data.rooms.every((r) => r.memberTokens?.length === 1), "both profiles' rooms must retain memberTokens");
+});
+
+test("0.9.35 Web UI invariants: Sync button next to +, Leave room, host-only End room, clean room URLs, #claim= sync", () => {
   const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
+  assert.ok(roomHtml.includes('id="synctoggle"') && roomHtml.includes('id="syncbox"') && roomHtml.includes('id="syncnote"'), "sidebar Sync button, pairing box, and sync status note must exist");
+  assert.ok(roomHtml.includes("Sync rooms from this computer"), "Sync button tooltip must describe syncing rooms from this computer");
   assert.ok(roomHtml.includes('id="btn-leave-room"') && roomHtml.includes("Leave room"), "Leave room menu item must exist");
   assert.ok(!roomHtml.includes("Remove from sidebar"), "old Remove from sidebar label should be replaced by Leave room");
   assert.ok(roomHtml.includes("/v1/leave") && roomHtml.includes("memberTokens"), "Leave room must call /v1/leave using synced memberTokens");
