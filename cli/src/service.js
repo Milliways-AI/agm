@@ -607,13 +607,13 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     let verified = false;
     let unconfirmed = [];
     {
-      // 1) Antigravity App: deliver directly to the conversation via local agentapi, then confirm readSeq moved.
+      // 1) Antigravity App / CLI: deliver directly to the conversation via local agentapi, then confirm readSeq moved.
       if (!run && agent === "antigravity") {
         if (!own?.session) {
           log("No Antigravity conversation recorded for this agent; cannot deliver wake.");
           code = 1;
         } else {
-          const res = await harnesses.antigravitySend(own.session, text);
+          const res = await harnesses.antigravitySend(own.session, text, { env: loadAuthEnv(name) });
           if (res.ok) {
             deliveryHow = `antigravity ${own.session}`;
             log(`Delivered wake to Antigravity conversation ${own.session}; verifying readSeq.`);
@@ -816,6 +816,8 @@ const AUTH_ENV = [
   "GROK_API_KEY",
   "XAI_API_KEY",
   "OPENROUTER_API_KEY",
+  "ANTIGRAVITY_LS_ADDRESS",
+  "ANTIGRAVITY_CSRF_TOKEN",
 ];
 function serviceEnv() {
   const keep = ["PATH", "HOME", "LANG", "NODE_EXTRA_CA_CERTS", "AGM_HOME", "AGM_API", "AGM_NO_WS", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_DELIVERY_WORKING_EXTEND_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
@@ -828,13 +830,24 @@ function saveAuthEnv(name) {
   fs.writeFileSync(tmp, JSON.stringify(found) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, envFile(name));
 }
-function loadAuthEnv(name) {
+export function loadAuthEnv(name) {
   try {
     const parsed = JSON.parse(fs.readFileSync(envFile(name), "utf8"));
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
+}
+export function refreshAuthEnv(name) {
+  if (!installedFile(name)) return false;
+  const fresh = Object.fromEntries(AUTH_ENV.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+  if (!Object.keys(fresh).length) return false;
+  const merged = { ...loadAuthEnv(name), ...fresh };
+  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  const tmp = `${envFile(name)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(merged) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, envFile(name));
+  return true;
 }
 
 function sh(command, args) {

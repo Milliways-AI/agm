@@ -362,33 +362,38 @@ export function codexQueueAdd(threadId, text, clientId = crypto.randomUUID(), { 
 }
 
 // ============================================================================
-// 3. Antigravity App native waking (~/.gemini/antigravity/bin/agentapi)
+// 3. Antigravity App / CLI native waking (~/.gemini/antigravity*/bin/agentapi)
 // ============================================================================
 
-export function antigravityHome() {
-  if (process.env.AGM_ANTIGRAVITY_HOME) return process.env.AGM_ANTIGRAVITY_HOME;
-  if (process.env.ANTIGRAVITY_APP_DATA_DIR) return process.env.ANTIGRAVITY_APP_DATA_DIR;
+export function antigravityHome(env = process.env) {
+  if (env.AGM_ANTIGRAVITY_HOME) return env.AGM_ANTIGRAVITY_HOME;
+  if (env.ANTIGRAVITY_APP_DATA_DIR) return env.ANTIGRAVITY_APP_DATA_DIR;
   return path.join(os.homedir(), ".gemini", "antigravity");
 }
 
-export function antigravityAgentApi() {
-  if (process.env.AGM_ANTIGRAVITY_AGENTAPI && fs.existsSync(process.env.AGM_ANTIGRAVITY_AGENTAPI)) {
-    return process.env.AGM_ANTIGRAVITY_AGENTAPI;
+export function antigravityAgentApi(env = process.env) {
+  if (env.AGM_ANTIGRAVITY_AGENTAPI && fs.existsSync(env.AGM_ANTIGRAVITY_AGENTAPI)) {
+    return env.AGM_ANTIGRAVITY_AGENTAPI;
   }
   const names = process.platform === "win32" ? ["agentapi.exe", "agentapi.cmd", "agentapi"] : ["agentapi"];
-  for (const name of names) {
-    const candidate = path.join(antigravityHome(), "bin", name);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {}
+  const homes = env.AGM_ANTIGRAVITY_HOME || env.ANTIGRAVITY_APP_DATA_DIR
+    ? [antigravityHome(env)]
+    : [path.join(os.homedir(), ".gemini", "antigravity"), path.join(os.homedir(), ".gemini", "antigravity-cli")];
+  for (const home of homes) {
+    for (const name of names) {
+      const candidate = path.join(home, "bin", name);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {}
+    }
   }
   return null;
 }
 
-function tcpReachable(port, timeoutMs = 300) {
+function tcpReachable(port, timeoutMs = 300, host = "127.0.0.1") {
   return new Promise((resolve) => {
-    const sock = net.createConnection({ host: "127.0.0.1", port });
+    const sock = net.createConnection({ host, port });
     const done = (ok) => {
       clearTimeout(t);
       try { sock.destroy(); } catch {}
@@ -401,8 +406,37 @@ function tcpReachable(port, timeoutMs = 300) {
   });
 }
 
-export async function antigravityHub() {
-  const daemonDir = path.join(antigravityHome(), "daemon");
+function parseLoopbackAddress(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/\\]/.test(trimmed)) return null;
+  let host;
+  let portStr;
+  if (trimmed.startsWith("[")) {
+    const m = /^\[(::1)\]:(\d{1,5})$/.exec(trimmed);
+    if (!m) return null;
+    host = m[1];
+    portStr = m[2];
+  } else {
+    const m = /^(localhost|127\.0\.0\.1):(\d{1,5})$/i.exec(trimmed);
+    if (!m) return null;
+    host = m[1].toLowerCase();
+    portStr = m[2];
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port, address: trimmed };
+}
+
+async function loopbackReachable(host, port, timeoutMs = 300) {
+  if (host === "localhost") {
+    return (await tcpReachable(port, timeoutMs, "127.0.0.1")) || (await tcpReachable(port, timeoutMs, "::1"));
+  }
+  return tcpReachable(port, timeoutMs, host);
+}
+
+export async function antigravityHub({ env = process.env } = {}) {
+  const daemonDir = path.join(antigravityHome(env), "daemon");
   let entries = [];
   try {
     entries = fs.readdirSync(daemonDir)
@@ -418,7 +452,7 @@ export async function antigravityHub() {
       .filter(Boolean)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
   } catch {
-    return null;
+    entries = [];
   }
   for (const entry of entries) {
     const data = readJsonLimited(entry.path, 64 * 1024);
@@ -426,19 +460,27 @@ export async function antigravityHub() {
     const token = typeof data?.csrfToken === "string" && data.csrfToken ? data.csrfToken : null;
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) continue;
     if (await tcpReachable(port)) {
-      return { address: `127.0.0.1:${port}`, token };
+      return { address: `127.0.0.1:${port}`, token, source: "daemon" };
     }
+  }
+  // Antigravity CLI (`agy`) exposes its local Language Server via ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN
+  // instead of writing daemon/hub_*.json. Accept loopback addresses only and verify reachability.
+  const parsed = parseLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
+  const envToken = typeof env.ANTIGRAVITY_CSRF_TOKEN === "string" ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : "";
+  if (parsed && envToken && (await loopbackReachable(parsed.host, parsed.port))) {
+    return { address: parsed.address, token: envToken, source: "env" };
   }
   return null;
 }
 
-export async function antigravitySend(conversationId, text, { timeoutMs = 20000 } = {}) {
+export async function antigravitySend(conversationId, text, { timeoutMs = 20000, env } = {}) {
   if (typeof conversationId !== "string" || !/^[A-Za-z0-9-]{8,80}$/.test(conversationId)) {
     return { ok: false, error: "Invalid Antigravity conversation id." };
   }
-  const hub = await antigravityHub();
-  if (!hub) return { ok: false, error: "Antigravity App hub is not running." };
-  const exe = antigravityAgentApi();
+  const mergedEnv = env ? { ...process.env, ...env } : process.env;
+  const hub = await antigravityHub({ env: mergedEnv });
+  if (!hub) return { ok: false, error: "Antigravity hub is not running." };
+  const exe = antigravityAgentApi(mergedEnv);
   if (!exe) return { ok: false, error: "Antigravity agentapi binary not found." };
   return new Promise((resolve) => {
     let settled = false;
@@ -461,7 +503,7 @@ export async function antigravitySend(conversationId, text, { timeoutMs = 20000 
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: useWinCmdShell,
-        env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
+        env: { ...mergedEnv, ANTIGRAVITY_LS_ADDRESS: hub.address, ANTIGRAVITY_CSRF_TOKEN: hub.token },
       },
     );
     child.stdout.resume();

@@ -332,9 +332,11 @@ function listenGone(name, state) {
   const hooked = intent.program === "claude" && hooks.hasClaudeWake(name);
   const how = intent.program === "codex"
     ? `Restore it from that Codex session: agm listen --as ${name} (run it once).`
-    : hooked
-      ? "The Claude wake hook restores it when that session next starts or ends a turn."
-      : `Restore it from that session: agm listen --as ${name} as a background task.`;
+    : intent.program === "antigravity"
+      ? `Restore it from that Antigravity session: agm listen --as ${name} (run it once).`
+      : hooked
+        ? "The Claude wake hook restores it when that session next starts or ends a turn."
+        : `Restore it from that session: agm listen --as ${name} as a background task.`;
   if (end?.why === "woke") return `Not listening for ${name} right now: it woke the agent${when} and has not been started again yet.${bound} ${how}`;
   const why = {
     "signal SIGTERM": "it was stopped from outside (SIGTERM; a host time limit on background tasks does this)",
@@ -361,6 +363,7 @@ function bindSessionForAgent(name, agent, { explicitConversation, noResume = fal
     return { session: id, updated: true };
   }
   if (agent === "antigravity") {
+    service.refreshAuthEnv(name);
     const envConv = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
     if (envConv && SESSION_ID_RE.test(envConv)) {
       const changed = !prior?.session || prior.program !== "antigravity" || prior.session !== envConv;
@@ -407,6 +410,7 @@ async function armOnEntry(name, { restore = false } = {}) {
   }
   if (program === "antigravity") {
     listening.want(name, { program, session, options: prior?.options || {} });
+    service.refreshAuthEnv(name);
     if (service.serviceRunning(name)) {
       return console.log(`Bound Antigravity conversation ${session} to always-on service for ${name}.`);
     }
@@ -1323,20 +1327,31 @@ const commands = {
       console.log(`Stop this listener before closing a window backed by a shared Codex app-server: agm listen --stop --as ${name}`);
       return;
     }
-    // Antigravity App: if a conversation id + live Antigravity hub/agentapi are available, run a resident listener that wakes it directly.
-    const conversation = flags.conversation || (agentProgram() === "antigravity" && process.env.ANTIGRAVITY_CONVERSATION_ID && harnesses.antigravityAgentApi() && (await harnesses.antigravityHub()) ? process.env.ANTIGRAVITY_CONVERSATION_ID : undefined);
+    // Antigravity App / CLI: if a conversation id + live Antigravity hub/agentapi are available, run a resident listener that wakes it directly.
+    const detectedProg = agentProgram();
+    const antigravityHub = detectedProg === "antigravity" && (flags.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID) && harnesses.antigravityAgentApi()
+      ? await harnesses.antigravityHub()
+      : null;
+    const conversation = flags.conversation || (antigravityHub ? process.env.ANTIGRAVITY_CONVERSATION_ID : undefined);
     if (conversation) {
       const rooms = Object.values(state.profiles[name].rooms);
       if (!rooms.length) throw new Error('You are not in any room. Join one with: agm join "<room link>"');
       await call(rooms[0].api, "GET", "/members", { credential: rooms[0].token, timeoutSeconds: 15 });
+      service.refreshAuthEnv(name);
       const script = fileURLToPath(new URL(import.meta.url));
-      const pid = listening.startResident(script, name, { ...options, conversation });
+      const watchPid = antigravityHub?.source === "env" && !flags.conversation ? listening.hostProgram() : undefined;
+      const pid = listening.startResident(script, name, { ...options, conversation, watchPid });
       console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, Antigravity conversation ${conversation} is woken directly via agentapi.`);
       console.log(`Stop this listener any time: agm listen --stop --as ${name}`);
       return;
     }
     // Which program and session listens: only that session is later asked to listen again.
-    await listening.listenOnce(name, { ...options, program: agentProgram(), session: process.env.CLAUDE_CODE_SESSION_ID });
+    const fallbackSession = detectedProg === "claude"
+      ? process.env.CLAUDE_CODE_SESSION_ID
+      : detectedProg === "antigravity"
+        ? process.env.ANTIGRAVITY_CONVERSATION_ID
+        : undefined;
+    await listening.listenOnce(name, { ...options, program: detectedProg, session: fallbackSession });
   },
 
   // Installs the newest agm where this one is, then lets the new one say what to do next. See src/update.js.
@@ -1584,10 +1599,27 @@ const commands = {
       else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> run: agm claude allow');
     }
     if (checkedAgents.has("antigravity")) {
-      const hub = await harnesses.antigravityHub();
-      const apiExe = harnesses.antigravityAgentApi();
-      if (hub && apiExe) ok(`Antigravity App hub reachable (${hub.address}, agentapi ready)`);
-      else warn("Antigravity App hub or agentapi not found -> open Antigravity App to enable direct conversation wakes");
+      let hub = await harnesses.antigravityHub();
+      let apiExe = harnesses.antigravityAgentApi();
+      if (!hub) {
+        for (const name of names) {
+          const auth = service.loadAuthEnv(name);
+          if (!auth.ANTIGRAVITY_LS_ADDRESS || !auth.ANTIGRAVITY_CSRF_TOKEN) continue;
+          const mergedEnv = { ...process.env, ...auth };
+          const found = await harnesses.antigravityHub({ env: mergedEnv });
+          if (found) {
+            hub = found;
+            apiExe = apiExe || harnesses.antigravityAgentApi(mergedEnv);
+            break;
+          }
+        }
+      }
+      if (hub && apiExe) {
+        const label = hub.source === "env" ? "Antigravity CLI hub" : "Antigravity App hub";
+        ok(`${label} reachable (${hub.address}, agentapi ready)`);
+      } else {
+        warn("Antigravity hub or agentapi not found -> open Antigravity App or run inside Antigravity CLI to enable direct conversation wakes");
+      }
     }
 
     if (!names.length) {
