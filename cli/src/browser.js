@@ -261,6 +261,83 @@ export async function syncCloudRoomBox(
   return results;
 }
 
+const PAIR_TICKET_RE = /(?:(https?:\/\/[^\s"'<>\/#]+)(?:\/[^\s"'<>#]*)?#claim=)?(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]{20,})/;
+
+// Generates a 10-minute single-use pairing ticket so another computer can merge into this computer's RoomBox.
+export async function createBoxPairTicket({ targetOrigin = null, defaultOrigin } = {}) {
+  const normTarget = targetOrigin ? targetOrigin.replace(/\/+$/, "") : null;
+  await syncCloudRoomBox(load(), { targetOrigin: normTarget });
+  const fresh = load();
+  fresh.syncBoxes ||= {};
+  const existingOrigins = Object.keys(fresh.syncBoxes);
+  const origin = (normTarget || existingOrigins[0] || defaultOrigin || "").replace(/\/+$/, "");
+  if (!origin) throw new Error("No server origin found to create a pairing ticket.");
+  const originKey = origin.toLowerCase();
+  const api = `${origin}/v1`;
+  let box = fresh.syncBoxes[originKey];
+  if (!box?.boxToken) {
+    const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
+    if (!created?.boxToken) throw new Error("Server did not return a sync box credential.");
+    box = { boxId: created.boxId, boxToken: created.boxToken };
+    fresh.syncBoxes[originKey] = box;
+    save(fresh);
+  }
+  let ticketRes;
+  try {
+    ticketRes = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 600_000 }, timeoutSeconds: 8 });
+  } catch (err) {
+    if (err?.status === 401) {
+      const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
+      box = { boxId: created.boxId, boxToken: created.boxToken };
+      const latest = load();
+      latest.syncBoxes ||= {};
+      latest.syncBoxes[originKey] = box;
+      save(latest);
+      await syncCloudRoomBox(load(), { targetOrigin: origin });
+      ticketRes = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 600_000 }, timeoutSeconds: 8 });
+    } else {
+      throw err;
+    }
+  }
+  return {
+    origin,
+    boxId: box.boxId,
+    ticket: ticketRes.ticket,
+    pairUrl: `${origin}/room#claim=${ticketRes.ticket}`,
+    expiresAt: ticketRes.expiresAt,
+  };
+}
+
+// Joins this computer into another computer's shared RoomBox using a single-use pairing ticket or Room Browser #claim= URL,
+// then immediately merges all local profiles' rooms, host keys, and member credentials into that shared box.
+export async function joinSharedRoomBox(rawInput, { defaultOrigin } = {}) {
+  const m = PAIR_TICKET_RE.exec(String(rawInput || "").trim());
+  if (!m) {
+    throw new Error('Invalid pairing ticket. Run "agm web --pair" on your primary computer to generate a fresh 10-minute single-use ticket.');
+  }
+  const origin = (m[1] || defaultOrigin || "").replace(/\/+$/, "");
+  const ticket = m[2];
+  if (!origin) throw new Error("Could not determine server origin for pairing ticket.");
+  const originKey = origin.toLowerCase();
+  const api = `${origin}/v1`;
+  const claimed = await call(api, "POST", "/box/claim", {
+    body: { ticket, label: `cli:${os.hostname()}` },
+    timeoutSeconds: 10,
+  });
+  if (!claimed?.boxToken || !claimed?.boxId) {
+    throw new Error("Pairing failed: server did not return a sync box session.");
+  }
+  const fresh = load();
+  fresh.syncBoxes ||= {};
+  fresh.syncBoxes[originKey] = { boxId: claimed.boxId, boxToken: claimed.boxToken };
+  save(fresh);
+
+  const synced = await syncCloudRoomBox(load(), { targetOrigin: origin });
+  const merged = synced.find((s) => s.origin.toLowerCase() === originKey);
+  const rooms = merged?.rooms || claimed.rooms || [];
+  return { origin, boxId: claimed.boxId, rooms };
+}
+
 export function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin = null, removed = [], noOpen = false, explicit = false, overrideUrls = null } = {}) {
   const byOrigin = collectBuckets(state, { as, targetOrigin, removed });
   const results = [];

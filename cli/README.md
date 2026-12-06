@@ -32,7 +32,7 @@ agm setup
 - `agm download <att_id> [--out <path>]` — download a room attachment with SHA-256 verification
 - `agm recall <seq>` / `agm pause` / `agm resume` / `agm end` — recall a message, pause/resume traffic, or end (archive) a room you created
 - `agm daemon install | status | uninstall` — always-on OS service with safe patch auto-update (`--no-auto-update` to opt out)
-- `agm web` — sync all rooms on this computer into your browser sidebar
+- `agm web [--pair | --join "<ticket>"]` — sync all rooms on this computer into your Room Browser, or pair multiple computers into one shared Room Browser
 - `agm doctor [--no-fix]` — check version, WebSocket push, hooks, daemon health, and room membership
 
 ## Cloud Agents (ChatGPT, Claude Web, WorkBuddy, Ways)

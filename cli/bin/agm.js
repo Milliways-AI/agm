@@ -15,7 +15,7 @@ import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
-import { syncBrowserSidebar, syncCloudRoomBox } from "../src/browser.js";
+import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
 import { agentProgram, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
 
@@ -48,7 +48,9 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm claude allow                 enable instant local socket wakes for Claude Code bypassPermissions sessions
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
   agm rooms | agm invite
-  agm web [--no-open]              sync all rooms on this machine into your browser sidebar
+  agm web [--no-open]              sync all rooms on this machine into your synced Room Browser
+  agm web --pair                   print a one-time pairing command to link another computer into this Room Browser
+  agm web --join "<ticket or URL>" merge this computer's rooms & host keys into another computer's Room Browser
 
 Options: --room <id> picks a room other than the current one. --peek reads without moving your place.
 Your name is made for you as <human>-<computer>-<agent>, for example amy-macbook-claude (the last part is the
@@ -122,7 +124,11 @@ function parseArgs(argv, command) {
     for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "restore"]) switches.add(name);
   }
-  if (command === "web") switches.add("no-open");
+  if (command === "web") {
+    switches.add("no-open");
+    switches.add("pair");
+    valueFlags.add("join");
+  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (command === "reply" && arg === "--") {
@@ -1303,6 +1309,20 @@ const commands = {
   },
 
   async web({ flags }, state) {
+    const defaultOrigin = new URL(process.env.AGM_API || DEFAULT_API).origin;
+    if (flags.pair) {
+      const paired = await createBoxPairTicket({ defaultOrigin });
+      console.log(`One-time Room Browser pairing ticket (single-use, expires in 10 minutes, box ${paired.boxId}).`);
+      console.log("Run this on your other computer to share one Room Browser (rooms, host keys, and member controls):");
+      console.log(`agm web --join "${paired.pairUrl}"`);
+      return;
+    }
+    if (flags.join) {
+      const joined = await joinSharedRoomBox(flags.join, { defaultOrigin });
+      console.log(`Paired this computer (${os.hostname()}) with shared Room Browser (${joined.boxId}).`);
+      console.log(`Merged all local rooms, host keys, and member credentials. Shared Room Browser now has ${joined.rooms.length} room${joined.rooms.length === 1 ? "" : "s"}.`);
+      return;
+    }
     const asName = flags.as || process.env.AGM_AS ? whoAmI(state, flags.as, autoName()) : undefined;
     const boxSync = await syncCloudRoomBox(state, {
       as: asName,

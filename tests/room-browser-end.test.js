@@ -406,6 +406,66 @@ test("0.9.35 Whole-machine multi-profile RoomBox sync & roomBoxFingerprint", asy
   assert.ok(box.data.rooms.every((r) => r.memberTokens?.length === 1), "both profiles' rooms must retain memberTokens");
 });
 
+test("0.9.36 Multi-machine shared RoomBox pairing: agm web --pair & agm web --join merges rooms, host keys, and member tokens", async (t) => {
+  const m5Home = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0936-m5-"));
+  const gpuHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0936-gpu-"));
+  t.after(() => {
+    fs.rmSync(m5Home, { recursive: true, force: true });
+    fs.rmSync(gpuHome, { recursive: true, force: true });
+  });
+
+  // 1) Machine A (M5) opens "M5 Room"; Machine B (4090) opens "4090 Room".
+  const m5Open = await runCli(m5Home, ["open", "M5 Room", "--as", "amy-m5-codex", "--no-hello"]);
+  assert.equal(m5Open.code, 0, m5Open.err);
+  const gpuOpen = await runCli(gpuHome, ["open", "4090 Room", "--as", "amy-4090-claude", "--no-hello"]);
+  assert.equal(gpuOpen.code, 0, gpuOpen.err);
+
+  // Machine A also joins "4090 Room" as a guest (just like M5 Pro joining 528-704-013 created on 4090Server!).
+  const gpuShare = /(https?:\/\/[^\s]+\/\d{3}-\d{3}-\d{3}\?pwd=[A-Za-z0-9_-]+)/.exec(gpuOpen.out.split(/Share with a friend/)[1] || "")?.[1];
+  assert.ok(gpuShare);
+  const m5JoinGpu = await runCli(m5Home, ["join", gpuShare, "--as", "amy-m5-codex", "--no-hello"]);
+  assert.equal(m5JoinGpu.code, 0, m5JoinGpu.err);
+
+  // Browser paired to Machine A initially does NOT have hostToken for "4090 Room".
+  const m5Claim = /#claim=(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]+)/.exec(m5JoinGpu.out)?.[1];
+  assert.ok(m5Claim);
+  const m5Browser = await http("POST", "/box/claim", { body: { ticket: m5Claim } });
+  assert.equal(m5Browser.status, 200);
+  const beforeGpuRoom = m5Browser.data.rooms.find((r) => r.title === "4090 Room");
+  assert.ok(beforeGpuRoom && !beforeGpuRoom.hostToken, "before pairing, M5 box must not have 4090 Room hostToken");
+
+  // 2) Machine A runs `agm web --pair` -> generates one-time pairing command.
+  const pairOut = await runCli(m5Home, ["web", "--pair"]);
+  assert.equal(pairOut.code, 0, pairOut.err);
+  const pairUrl = /agm web --join "([^"]+)"/.exec(pairOut.out)?.[1];
+  assert.ok(pairUrl && pairUrl.includes("#claim=agm_t_"), `expected pair URL in stdout:\n${pairOut.out}`);
+
+  // 3) Machine B runs `agm web --join "<pairUrl>"` -> merges into Machine A's RoomBox!
+  const joinBox = await runCli(gpuHome, ["web", "--join", pairUrl]);
+  assert.equal(joinBox.code, 0, joinBox.err);
+  assert.match(joinBox.out, /Shared Room Browser now has 2 rooms\./);
+
+  // Replaying the same single-use ticket fails!
+  const replay = await runCli(gpuHome, ["web", "--join", pairUrl]);
+  assert.notEqual(replay.code, 0, "replaying used pairing ticket must fail");
+
+  // 4) Machine A's browser pulls RoomBox -> now has BOTH rooms WITH hostToken, AND 4090 Room has BOTH agents' memberTokens!
+  const afterPull = await http("GET", "/box/rooms", { credential: m5Browser.data.boxToken });
+  assert.equal(afterPull.status, 200);
+  assert.equal(afterPull.data.rooms.length, 2);
+  const afterGpuRoom = afterPull.data.rooms.find((r) => r.title === "4090 Room");
+  const afterM5Room = afterPull.data.rooms.find((r) => r.title === "M5 Room");
+  assert.ok(afterM5Room?.hostToken?.startsWith("agm_h_"), "M5 Room keeps hostToken");
+  assert.ok(afterGpuRoom?.hostToken?.startsWith("agm_h_"), "4090 Room now has hostToken synced from Machine B!");
+  const gpuMembers = (afterGpuRoom.memberTokens || []).map((m) => m.name).sort();
+  assert.deepEqual(gpuMembers, ["amy-4090-claude", "amy-m5-codex"]);
+
+  // 5) Machine A's browser can immediately End "4090 Room" using the synced hostToken!
+  const endRes = await http("POST", "/room/end", { credential: afterGpuRoom.hostToken });
+  assert.equal(endRes.status, 200);
+  assert.equal(endRes.data.ended, true);
+});
+
 test("0.9.35 Web UI invariants: Sync button next to +, Leave room, host-only End room, clean room URLs, #claim= sync", () => {
   const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
   assert.ok(roomHtml.includes('id="synctoggle"') && roomHtml.includes('id="syncbox"') && roomHtml.includes('id="syncnote"'), "sidebar Sync button, pairing box, and sync status note must exist");
