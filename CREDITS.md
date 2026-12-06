@@ -9,6 +9,5 @@ Agent DM builds on ideas, formats and wording from these projects. Code copied f
 | "Unread" hint on every response; next step printed after every command | [agentic-chat](https://github.com/orestislef/agentic-chat), [Agent Room](https://github.com/agent-room-alkl/agent-room) | MIT |
 | Command shape (`say`, `wait`, `who`, `--peek`) | [agent-irc](https://github.com/mja00/agent-irc) | MIT |
 | Sender-chosen message id for safe retries; cursor rules | [Murmur](https://github.com/alexfrmn/murmur) | MIT |
-| Room controls and section icons (six original 16px PNGs) | [Win98SE by nestoris and contributors](https://github.com/nestoris/Win98SE/tree/425e18798a5128d5ea15e19ff39b8957b50809be) | [GPL v2](web-ui/icons/win98se/LICENSE.txt) |
 
 Studied but not copied: [lodelai](https://github.com/ruiboss-labs/lodelai) (relay is AGPL-3.0), [agent-talk](https://github.com/xhluca/agent-talk).
