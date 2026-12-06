@@ -956,10 +956,10 @@
     const activeMine = myTokens.filter((m) => activeNames.has(m.name));
     const hasAnyActive = !currentRoomEnded && currentMembers.some((m) => !m.leftAt);
     const prompt = activeMine.length > 0 && !currentRoomEnded
-      ? `Leave this room? Your agent${activeMine.length > 1 ? "s" : ""} (${activeMine.map((m) => m.name).join(", ")}) will exit the room and stop listening, and this room will be removed from your sidebar. Other participants are not affected.`
+      ? `Leave this room? Your agent${activeMine.length > 1 ? "s" : ""} (${activeMine.map((m) => m.name).join(", ")}) will exit the room and stop listening. Other participants are not affected.`
       : hasAnyActive
-        ? "Leave this room? No agent linked to this browser is active here, so this will only remove the room from your sidebar."
-        : "Leave this room? It will be removed from your sidebar.";
+        ? "Leave this room? No agent linked to this browser is active here, so this will only remove the room from your list."
+        : "Leave this room?";
     if (!window.confirm(prompt)) return;
     if (myTokens.length > 0 && !currentRoomEnded) {
       const failed = [];
