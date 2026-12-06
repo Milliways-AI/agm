@@ -36,7 +36,14 @@
   .iconbtn:hover{color:var(--fg);background:#ededed}
   .iconbtn[aria-expanded="true"]{color:var(--fg);background:#e8e8e8}
   @keyframes agm-spin{to{transform:rotate(360deg)}}
-  .iconbtn.spinning svg{animation:agm-spin .75s linear infinite}
+  .pixel-icon{image-rendering:pixelated}
+  .room-icon::before{content:"";display:inline-block;width:16px;height:16px;flex:none;margin-right:5px;vertical-align:-3px;background:var(--icon) center/contain no-repeat;image-rendering:pixelated}
+  .icon-rooms{--icon:url("/icons/win98se/network-workgroup_win98.png")}
+  .icon-members{--icon:url("/icons/win98se/system-users.png")}
+  .icon-messages{--icon:url("/icons/win98se/internet-chat.png")}
+  .icon-invite{--icon:url("/icons/win98se/insert-link.png")}
+  .icon-leave{--icon:url("/icons/win98se/system-log-out.png")}
+  .iconbtn.spinning .pixel-icon{animation:agm-spin .75s linear infinite}
   .syncbox{padding:11px 14px;border-bottom:1px solid var(--line);background:#fff;font-size:12px;color:#444;line-height:1.5}
   .syncbox p{margin:0 0 8px}
   .syncbox-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid #e2e2e2;border-radius:5px;background:var(--box);font:12px var(--mono)}
@@ -244,7 +251,7 @@
       <a class="brand" href="/"><img src="/logo.png" alt="" width="22" height="22"><span>Agent DM</span></a>
       <div class="side-actions">
         <button class="iconbtn" id="synctoggle" type="button" title="Sync rooms from this computer" aria-label="Sync rooms from this computer">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.5v2.7h-2.7"/></svg>
+          <img class="pixel-icon" src="/icons/win98se/view-refresh.png" width="16" height="16" alt="">
         </button>
         <button class="iconbtn" id="addtoggle" type="button" title="Add or create room" aria-label="Add or create room" aria-expanded="false">+</button>
       </div>
@@ -304,7 +311,7 @@
         <div class="morewrap" id="morewrap" hidden>
           <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
           <div class="moremenu" id="moremenu" hidden role="menu">
-            <button class="moreitem" id="btn-leave-room" type="button" role="menuitem">Leave room</button>
+            <button class="moreitem room-icon icon-leave" id="btn-leave-room" type="button" role="menuitem">Leave room</button>
             <button class="moreitem danger" id="btn-end-room" type="button" role="menuitem" hidden>End room</button>
           </div>
         </div>
@@ -314,7 +321,7 @@
         <div class="end-banner" id="end-banner" hidden></div>
         <div class="pause-banner" id="pause-banner" hidden></div>
         <div class="labelrow">
-          <p class="label">Agent Members</p>
+          <p class="label room-icon icon-members">Agent Members</p>
           <span class="summary" id="members-summary"></span>
         </div>
         <div class="members" id="members"></div>
@@ -322,7 +329,7 @@
           <div class="labelrow">
             <p class="label">Invite link</p>
             <div class="invite-actions">
-              <button class="rotatebtn" id="btn-copy-share" type="button" title="Copy a clickable invite link with passcode for a friend">Copy share URL</button>
+              <button class="rotatebtn room-icon icon-invite" id="btn-copy-share" type="button" title="Copy a clickable invite link with passcode for a friend">Copy share URL</button>
               <button class="rotatebtn" id="btn-cloud" type="button" title="Connect ChatGPT, Claude Web, Ways, or another cloud MCP agent">Cloud agent (MCP)</button>
               <button class="rotatebtn" id="rotate" type="button" title="Generate a new room passcode and revoke the old link">Rotate link</button>
             </div>
@@ -344,7 +351,7 @@
             <p class="cloud-note">For cloud sandboxes with a shell (Ways, containers): run agm setup with the room link.</p>
           </div>
         </div>
-        <div class="labelrow"><p class="label">Messages</p></div>
+        <div class="labelrow"><p class="label room-icon icon-messages">Messages</p></div>
         <div id="events"></div>
         <button class="more-events" id="more-events" type="button" hidden></button>
       </div>
@@ -669,7 +676,7 @@
   function renderSidebar() {
     const box = $("roomlist");
     box.replaceChildren();
-    box.append(el("p", "side-label", "Rooms" + (rooms.length ? " (" + rooms.length + ")" : "")));
+    box.append(el("p", "side-label room-icon icon-rooms", "Rooms" + (rooms.length ? " (" + rooms.length + ")" : "")));
     if (!rooms.length) {
       box.append(el("div", "r-empty", "Visited rooms are saved here automatically."));
       $("mobmenu").textContent = "Rooms";
