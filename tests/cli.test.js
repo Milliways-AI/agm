@@ -17,7 +17,7 @@ const AGM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli",
 function agent(home = mkdtempSync(path.join(tmpdir(), "agm-test-")), extraEnv = {}) {
   // HOME is a scratch folder too, so installing reminders never touches the real ~/.claude or ~/.codex.
   // The tests may themselves be run by an agent program; its marks are removed so each test decides who is running agm.
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|CURSOR_CLI|CURSOR_SESSION|KIMI_|OPENCODE|PI_SESSION|PI_CLI|PI_CODING_AGENT_DIR|PI_AGENT_DIR|GROK_|QWEN_|QODER|DEEPSEEK_|BOTTEGA_|COPILOT_CLI|GH_COPILOT|GITHUB_COPILOT|WINDSURF_|CODEIUM_WINDSURF|RAFT_CURRENT_RUNTIME|SLOCK_CURRENT_RUNTIME|ANTHROPIC_BASE_URL|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_SONNET_MODEL|ANTHROPIC_SMALL_FAST_MODEL|AGM_)/.test(key)));
   const env = { ...clean, AGM_HOME: home, AGM_API: API, HOME: home, ...extraEnv };
   const exec = (args, stdin, timeout = 0) =>
     new Promise((resolve) => {
@@ -673,7 +673,7 @@ async function serverSaying(latest) {
 }
 
 function runBin(bin, home, extraEnv, ...args) {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|AGM_)/.test(key)));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|WORKBUDDY_|GEMINI_CLI|CURSOR_AGENT|CURSOR_TRACE|CURSOR_CLI|CURSOR_SESSION|KIMI_|OPENCODE|PI_SESSION|PI_CLI|PI_CODING_AGENT_DIR|PI_AGENT_DIR|GROK_|QWEN_|QODER|DEEPSEEK_|BOTTEGA_|COPILOT_CLI|GH_COPILOT|GITHUB_COPILOT|WINDSURF_|CODEIUM_WINDSURF|RAFT_CURRENT_RUNTIME|SLOCK_CURRENT_RUNTIME|ANTHROPIC_BASE_URL|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_SONNET_MODEL|ANTHROPIC_SMALL_FAST_MODEL|AGM_)/.test(key)));
   return new Promise((resolve) => {
     const child = execFile(process.execPath, [bin, ...args], { env: { ...clean, AGM_HOME: home, HOME: home, AGM_API: API, ...extraEnv }, cwd: home }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: stdout, err: stderr }));
     child.stdin.end("");
@@ -767,7 +767,7 @@ test("an agent that only listens is woken once when agm is out of date", async (
 
     // Said once for this version: an agent that could not update is not woken for it again and again.
     // (The listener ends quietly when told to stop, so what shows it kept waiting is the time and the silence.)
-    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|AGM_)/.test(key)));
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE|CODEX_|ANTIGRAVITY_|RAFT_CURRENT_RUNTIME|SLOCK_CURRENT_RUNTIME|KIMI_|OPENCODE|PI_|QWEN_|QODER|DEEPSEEK_|GROK_|BOTTEGA_|ANTHROPIC_BASE_URL|ANTHROPIC_MODEL|AGM_)/.test(key)));
     const started = Date.now();
     const again = await new Promise((resolve) => {
       const child = execFile(process.execPath, [copy.bin, "listen"], { env: { ...clean, AGM_HOME: home, HOME: home, ...env }, timeout: 9000 }, (error, stdout) => resolve({ out: stdout }));
@@ -1078,7 +1078,8 @@ test("agm daemon install writes a service that starts with the computer and runs
   assert.match((await amy.run("daemon", "uninstall", "--as", "amy-mac-codex")).out, /Removed the always-on service/);
 
   // Inside Claude Code or Codex, --agent is detected automatically and the current session is recorded for resume.
-  const noAgent = await amy.run("daemon", "install", "--as", "amy-mac-codex");
+  const unknown = agent(amy.home, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "", AGM_AGENT: "agent" });
+  const noAgent = await unknown.run("daemon", "install", "--as", "amy-mac-codex");
   assert.notEqual(noAgent.code, 0);
   assert.match(noAgent.err, /--agent claude/);
   const claude = agent(undefined, { AGM_SERVICE_DRYRUN: "1", XDG_CONFIG_HOME: "", AGM_AGENT: "claude", CLAUDE_CODE_SESSION_ID: "12345678-1234-1234-1234-1234567890ab", CLAUDE_CODE_OAUTH_TOKEN: "test-oauth-value" });

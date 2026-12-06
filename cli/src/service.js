@@ -797,7 +797,26 @@ const dry = () => !!process.env.AGM_SERVICE_DRYRUN;
 
 // Only what the service needs to find the agent program and reach the server. No keys or tokens are copied into
 // the system service file; agent auth variables (when present in the shell) live separately in ~/.agm (0600).
-const AUTH_ENV = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY"];
+const AUTH_ENV = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENCODE_API_KEY",
+  "KIMI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "QWEN_API_KEY",
+  "GROK_API_KEY",
+  "XAI_API_KEY",
+  "OPENROUTER_API_KEY",
+];
 function serviceEnv() {
   const keep = ["PATH", "HOME", "LANG", "NODE_EXTRA_CA_CERTS", "AGM_HOME", "AGM_API", "AGM_NO_WS", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_DELIVERY_WORKING_EXTEND_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));

@@ -76,6 +76,9 @@ export class RoomBox extends DurableObject {
     if (!cols.includes("pwd_updated_at")) {
       this.sql.exec("ALTER TABLE box_rooms ADD COLUMN pwd_updated_at INTEGER NOT NULL DEFAULT 0");
     }
+    if (!cols.includes("title_updated_at")) {
+      this.sql.exec("ALTER TABLE box_rooms ADD COLUMN title_updated_at INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   one(query, ...args) {
@@ -114,7 +117,7 @@ export class RoomBox extends DurableObject {
   snapshot() {
     const meta = this.one("SELECT box_id, version, updated_at FROM box_meta WHERE id = 1");
     const activeRows = this.sql
-      .exec("SELECT room_key, number, pwd, title, host_token, member_tokens, ended, sort_order, updated_at, pwd_updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
+      .exec("SELECT room_key, number, pwd, title, host_token, member_tokens, ended, sort_order, updated_at, pwd_updated_at, title_updated_at FROM box_rooms WHERE hidden = 0 ORDER BY sort_order ASC, updated_at DESC")
       .toArray();
     const hiddenRows = this.sql
       .exec("SELECT room_key FROM box_rooms WHERE hidden = 1")
@@ -135,6 +138,7 @@ export class RoomBox extends DurableObject {
           ...(r.ended ? { ended: true } : {}),
           updatedAt: r.updated_at,
           ...(r.pwd_updated_at ? { pwdUpdatedAt: r.pwd_updated_at } : {}),
+          ...(r.title_updated_at ? { titleUpdatedAt: r.title_updated_at } : {}),
         };
       }),
       hiddenKeys: hiddenRows.map((r) => r.room_key),
@@ -170,7 +174,8 @@ export class RoomBox extends DurableObject {
         hidden INTEGER NOT NULL DEFAULT 0,
         sort_order INTEGER NOT NULL DEFAULT 1000,
         updated_at INTEGER NOT NULL,
-        pwd_updated_at INTEGER NOT NULL DEFAULT 0
+        pwd_updated_at INTEGER NOT NULL DEFAULT 0,
+        title_updated_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE box_claims (
         code_hash TEXT PRIMARY KEY,
@@ -214,11 +219,26 @@ export class RoomBox extends DurableObject {
           : null;
         const ended = item.ended ? 1 : 0;
 
-        const existing = this.one("SELECT room_key, pwd, title, host_token, member_tokens, ended, hidden, sort_order, pwd_updated_at FROM box_rooms WHERE room_key = ?", key);
+        const existing = this.one("SELECT room_key, pwd, title, host_token, member_tokens, ended, hidden, sort_order, pwd_updated_at, title_updated_at FROM box_rooms WHERE room_key = ?", key);
         if (existing) {
           // Respect user's explicit hide tombstone unless explicitly unhidden (e.g. re-joined/re-opened/added).
           const nextHidden = existing.hidden && !unhide.has(key) ? 1 : 0;
-          const nextTitle = title || existing.title || `Room ${number}`;
+          // Prevent stale daemons or browser tabs from overwriting a newer room title with an old cached one.
+          const existingTitleAt = Number(existing.title_updated_at || 0);
+          const incomingTitleAt = Number.isFinite(Number(item.titleUpdatedAt)) ? Number(item.titleUpdatedAt) : 0;
+          const allowTitleUpdate =
+            !existing.title ||
+            existing.title === title ||
+            item.titleUpdated === true ||
+            (incomingTitleAt > 0 && incomingTitleAt >= existingTitleAt) ||
+            existingTitleAt === 0;
+          const nextTitle = (title && allowTitleUpdate) ? title : (existing.title || `Room ${number}`);
+          const nextTitleAt =
+            item.titleUpdated === true && title
+              ? now
+              : allowTitleUpdate && title && title !== existing.title
+                ? Math.max(incomingTitleAt, existingTitleAt)
+                : existingTitleAt;
           const nextHost = hostToken || existing.host_token || null;
           const nextEnded = existing.ended || ended ? 1 : 0;
           const nextMembers = (Array.isArray(item.memberTokens) || Array.isArray(item.removeMemberNames))
@@ -244,7 +264,7 @@ export class RoomBox extends DurableObject {
                 ? Math.max(incomingPwdAt, existingPwdAt)
                 : existingPwdAt;
           this.sql.exec(
-            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, member_tokens = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ?, pwd_updated_at = ? WHERE room_key = ?",
+            "UPDATE box_rooms SET number = ?, pwd = ?, title = ?, host_token = ?, member_tokens = ?, ended = ?, hidden = ?, sort_order = ?, updated_at = ?, pwd_updated_at = ?, title_updated_at = ? WHERE room_key = ?",
             number,
             nextPwd,
             nextTitle,
@@ -255,6 +275,7 @@ export class RoomBox extends DurableObject {
             nextSort,
             now,
             nextPwdAt,
+            nextTitleAt,
             key,
           );
         } else {
@@ -265,8 +286,9 @@ export class RoomBox extends DurableObject {
             ? mergeMemberTokens(null, item.memberTokens, item.removeMemberNames, key)
             : null;
           const initPwdAt = item.pwdRotated === true ? now : (Number.isFinite(Number(item.pwdUpdatedAt)) ? Number(item.pwdUpdatedAt) : 0);
+          const initTitleAt = item.titleUpdated === true ? now : (Number.isFinite(Number(item.titleUpdatedAt)) ? Number(item.titleUpdatedAt) : 0);
           this.sql.exec(
-            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at, title_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
             key,
             number,
             pwd,
@@ -277,6 +299,7 @@ export class RoomBox extends DurableObject {
             sortOrder,
             now,
             initPwdAt,
+            initTitleAt,
           );
         }
       }
@@ -302,7 +325,7 @@ export class RoomBox extends DurableObject {
       } else {
         const number = `${key.slice(0, 3)}-${key.slice(3, 6)}-${key.slice(6)}`;
         this.sql.exec(
-          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at) VALUES (?, ?, '', '', NULL, NULL, 0, 1, 9999, ?, 0)",
+          "INSERT INTO box_rooms (room_key, number, pwd, title, host_token, member_tokens, ended, hidden, sort_order, updated_at, pwd_updated_at, title_updated_at) VALUES (?, ?, '', '', NULL, NULL, 0, 1, 9999, ?, 0, 0)",
           key,
           number,
           now,

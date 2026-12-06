@@ -1055,6 +1055,17 @@
     }
   });
 
+  function updateCachedTitle(key, title) {
+    if (!key || !title) return;
+    if (current && current.key === key && lastMembersPayload && lastMembersPayload.room) {
+      lastMembersPayload.room.title = title;
+    }
+    const cached = getCache(key);
+    if (cached && cached.members && cached.members.room) {
+      cached.members.room.title = title;
+      saveCache(key, cached);
+    }
+  }
   function showTitle(title) {
     document.title = title + " | AgentDM";
     $("title").textContent = title;
@@ -1081,20 +1092,27 @@
     if (!current) return;
     const title = $("newtitle").value.trim();
     if (!title || title === $("title").textContent) return editing(false);
+    const saveBtn = $("rename").querySelector('button[type="submit"]');
+    const targetRoom = current;
+    if (saveBtn) saveBtn.disabled = true;
     try {
       const response = await fetch("/v1/room", {
         method: "PATCH",
-        headers: { authorization: "Bearer " + current.credential, "content-type": "application/json" },
+        headers: { authorization: "Bearer " + targetRoom.credential, "content-type": "application/json" },
         body: JSON.stringify({ title }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ? data.error.message : "Request failed");
+      const newTitle = data.room.title;
+      updateCachedTitle(targetRoom.key, newTitle);
       editing(false);
-      showTitle(data.room.title);
-      upsertRoom({ key: current.key, title: data.room.title });
-      pushCloudBoxRooms([{ number: current.number, pwd: current.pwd, title: data.room.title }]);
+      if (current && current.key === targetRoom.key) showTitle(newTitle);
+      upsertRoom({ key: targetRoom.key, title: newTitle });
+      await pushCloudBoxRooms([{ number: targetRoom.number, pwd: targetRoom.pwd, title: newTitle, titleUpdated: true }]);
     } catch (err) {
       status("Could not rename the room: " + err.message, true);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
     }
   });
 
@@ -1242,6 +1260,7 @@
 
     // Update sidebar metadata for the current room (only after live validation, and never resurrecting a room hidden in RoomBox)
     if (persist && !cloudHiddenKeys.has(current.key) && !pendingHideKeys.has(current.key)) {
+      const prevSaved = rooms.find((r) => r.key === current.key);
       upsertRoom({
         key: current.key,
         number: data.room.number || current.number,
@@ -1256,6 +1275,9 @@
         lastHead: data.head,
         seenHead: data.head,
       });
+      if (data.room.title && prevSaved && prevSaved.title !== data.room.title && current.pwd) {
+        pushCloudBoxRooms([{ number: data.room.number || current.number, pwd: current.pwd, title: data.room.title, titleUpdated: true }]);
+      }
     }
   }
 
@@ -1505,6 +1527,17 @@
               prev.recalled = true;
               if (prev.message) prev.message.parts = [];
             }
+          }
+        }
+        if (ev.type === "rename" && typeof ev.title === "string" && ev.title.trim()) {
+          const renamedTitle = ev.title.trim();
+          if (entry.members && entry.members.room) entry.members.room.title = renamedTitle;
+          if (current && current.key === roomRef.key) {
+            if (lastMembersPayload && lastMembersPayload.room) lastMembersPayload.room.title = renamedTitle;
+            showTitle(renamedTitle);
+          }
+          if (!cloudHiddenKeys.has(roomRef.key) && !pendingHideKeys.has(roomRef.key)) {
+            upsertRoom({ key: roomRef.key, title: renamedTitle });
           }
         }
         entry.events.push(ev);
@@ -1765,6 +1798,7 @@
           const online = isEnded ? 0 : data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
           const polling = isEnded ? 0 : data.members.filter((m) => isPeriodicActive(m, isEnded)).length;
           const working = isEnded ? 0 : data.members.filter((m) => !m.leftAt && m.working).length;
+          const prevTitle = live.title;
           upsertRoom({
             key: r.key,
             title: data.room.title,
@@ -1777,6 +1811,12 @@
             lastHead: data.head,
             seenHead: isNowActive ? Math.max(live.seenHead || 0, data.head) : (Number.isInteger(live.seenHead) ? live.seenHead : data.head),
           });
+          if (data.room.title && prevTitle !== data.room.title) {
+            updateCachedTitle(r.key, data.room.title);
+            const prefix = "agm_p_" + r.key + "_";
+            const pwd = r.credential && r.credential.startsWith(prefix) ? r.credential.slice(prefix.length) : "";
+            if (pwd) pushCloudBoxRooms([{ number: data.room.number || r.number, pwd, title: data.room.title, titleUpdated: true }]);
+          }
         } catch (err) {
           if (err && err.status === 401 && rooms.some((x) => x.key === r.key && x.credential === r.credential)) {
             upsertRoom({ key: r.key, expired: true, online: 0, polling: 0, working: 0 });
@@ -1925,13 +1965,16 @@
       if (!cr || !cr.key || !cr.number || !cr.pwd || hidden.has(cr.key) || pendingHideKeys.has(cr.key)) continue;
       const existing = byKey.get(cr.key);
       const cred = "agm_p_" + cr.key + "_" + cr.pwd;
+      const liveTitle = (current && current.key === cr.key && lastMembersPayload && lastMembersPayload.room && lastMembersPayload.room.title)
+        ? lastMembersPayload.room.title
+        : null;
       const merged = {
         ...(existing || {}),
         key: cr.key,
         number: cr.number,
         credential: cred,
         path: "/" + cr.number + "?pwd=" + cr.pwd,
-        title: cr.title || existing?.title || ("Room " + cr.number),
+        title: liveTitle || cr.title || existing?.title || ("Room " + cr.number),
         ...(cr.hostToken || existing?.hostToken ? { hostToken: cr.hostToken || existing.hostToken } : {}),
         memberTokens: Array.isArray(cr.memberTokens) ? cr.memberTokens : [],
         ended: Boolean(cr.ended || existing?.ended),

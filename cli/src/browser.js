@@ -123,7 +123,7 @@ export function roomBoxFingerprint(state) {
 // pushes all local rooms (+ hostTokens + memberTokens), and optionally mints short-lived single-use claim tickets.
 export async function syncCloudRoomBox(
   state,
-  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], rotatedRoomId = null, endedRoom = null, leftRoom = null, mintAutoTicket = false, mintClickTicket = false, includeEmptyBoxes = false } = {},
+  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], rotatedRoomId = null, renamedRoomId = null, endedRoom = null, leftRoom = null, mintAutoTicket = false, mintClickTicket = false, includeEmptyBoxes = false } = {},
 ) {
   const byOrigin = collectBuckets(state, { as, targetOrigin });
   if (includeEmptyBoxes) {
@@ -232,6 +232,7 @@ export async function syncCloudRoomBox(
           ...(r.removeMemberNames?.length ? { removeMemberNames: r.removeMemberNames } : {}),
           ...(r.ended ? { ended: true } : {}),
           ...(rotatedRoomId && r.id === rotatedRoomId ? { pwdRotated: true } : {}),
+          ...(renamedRoomId && r.id === renamedRoomId ? { titleUpdated: true } : {}),
         })),
         ...(focusRoomId ? { focusKey: focusRoomId } : {}),
         ...(unhideIds.length ? { unhideKeys: unhideIds } : {}),

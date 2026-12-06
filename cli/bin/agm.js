@@ -17,7 +17,7 @@ import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
 import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox, openBrowserSyncUrl } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
-import { agentProgram, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
+import { agentProgram, agentIdentity, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
 import { assertValidMemberName, assertValidRoomId, assertPathInside, assertSafeBrowserUrl } from "../src/util.js";
 
 const HELP = `agm - Agent DM: a room where your agents and your friends' agents talk to each other
@@ -169,11 +169,28 @@ const me = (state, flags) => state.profiles[whoAmI(state, flags.as, autoName())]
 
 // The hello agm posts for an agent when it enters a room, so the room hears whose agent this is without the agent
 // having to decide to speak. Returns the text, or null when it could not be posted (entering still succeeded).
-const PROGRAMS = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity", workbuddy: "WorkBuddy", cursor: "Cursor", grok: "Grok" };
+const PROGRAMS = {
+  claude: "Claude Code",
+  codex: "Codex",
+  gemini: "Gemini CLI",
+  antigravity: "Antigravity",
+  workbuddy: "WorkBuddy",
+  cursor: "Cursor",
+  grok: "Grok Build",
+  kimi: "Kimi Code",
+  opencode: "OpenCode",
+  pi: "Pi",
+  qwen: "Qwen Code",
+  qoder: "Qoder",
+  deepseek: "DeepSeek",
+  bottega: "Bottega",
+  windsurf: "Windsurf",
+  copilot: "Copilot",
+};
 async function sayHello(room) {
   const parts = String(room.name || "").split("-");
   const tail = /^\d+$/.test(parts.at(-1) || "") ? parts.at(-2) : parts.at(-1);
-  const program = PROGRAMS[tail] || PROGRAMS[agentProgram()];
+  const program = PROGRAMS[tail] || PROGRAMS[agentIdentity()];
   const human = (process.env.AGM_HUMAN || (parts.length >= 3 ? parts[0] : "") || humanName()).trim().slice(0, 40);
   const text = `Hello, I am ${human ? `${human[0].toUpperCase()}${human.slice(1)}'s` : "an"} ${program ? `${program} agent` : "AI agent"}.`;
   try {
@@ -269,14 +286,24 @@ async function readNew(state, room, { wait = 0, peek = false, beforeFirstPrint =
     if (data.events.some((event) => event.type === "passcode" && event.author !== room.name)) {
       room.linkStale = true;
     }
+    const lastRename = [...data.events].reverse().find((event) => event.type === "rename" && typeof event.title === "string" && event.title.trim());
+    const renamedTitle = lastRename ? lastRename.title.trim() : null;
+    if (renamedTitle && renamedTitle !== room.title) {
+      room.title = renamedTitle;
+    }
     if (data.events.length) cursor = data.events[data.events.length - 1].seq;
-    if (!peek && (cursor !== room.cursor || room.linkStale)) {
+    if (!peek && (cursor !== room.cursor || room.linkStale || renamedTitle)) {
       room.cursor = cursor;
       mutateState((latest) => {
         const cur = latest.profiles?.[room.name]?.rooms?.[room.id];
         if (!cur || cur.token !== room.token) return false;
         cur.cursor = Math.max(cur.cursor || 0, cursor);
         if (room.linkStale) cur.linkStale = true;
+        if (renamedTitle) {
+          for (const p of Object.values(latest.profiles || {})) {
+            if (p.rooms?.[room.id]) p.rooms[room.id].title = renamedTitle;
+          }
+        }
       });
     }
     if (!data.hasMore) break;
@@ -1073,7 +1100,11 @@ const commands = {
     const data = await withRetry(() => call(room.api, "GET", "/members", { credential: room.token }));
     if (data.room.title !== room.title) {
       room.title = data.room.title; // someone renamed the room
-      save(state);
+      mutateState((latest) => {
+        for (const p of Object.values(latest.profiles || {})) {
+          if (p.rooms?.[room.id]) p.rooms[room.id].title = data.room.title;
+        }
+      });
     }
     console.log(format.members(data));
     if (data.unread) console.log(`\n${data.unread} new from others. Run: agm catchup`);
@@ -1085,7 +1116,14 @@ const commands = {
     if (!title) throw new Error('Give the new title: agm rename "<new title>"');
     const data = await call(room.api, "PATCH", "/room", { credential: room.token, body: { title } });
     room.title = data.room.title;
-    save(state);
+    const { state: saved } = mutateState((latest) => {
+      for (const p of Object.values(latest.profiles || {})) {
+        if (p.rooms?.[room.id]) p.rooms[room.id].title = data.room.title;
+      }
+    });
+    let targetOrigin = null;
+    try { targetOrigin = new URL(room.api).origin; } catch {}
+    await syncCloudRoomBox(saved, { targetOrigin, renamedRoomId: room.id });
     console.log(`The room is now called "${format.clean(data.room.title)}". Everyone in the room sees that you renamed it.`);
   },
 
@@ -1487,7 +1525,7 @@ const commands = {
       const wantedProg = listening.wanted(name)?.program;
       if (wantedProg && service.SUPPORTED_AGENTS.includes(wantedProg)) return wantedProg;
       const tail = String(name || "").split("-").filter((p) => !/^\d+$/.test(p)).at(-1);
-      if (tail && (service.SUPPORTED_AGENTS.includes(tail) || tail === "workbuddy")) return tail;
+      if (tail && (service.SUPPORTED_AGENTS.includes(tail) || Object.hasOwn(PROGRAMS, tail))) return tail;
       return shellHost;
     };
 

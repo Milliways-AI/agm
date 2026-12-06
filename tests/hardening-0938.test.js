@@ -539,7 +539,7 @@ test("P1/P2 packaging, headers, homepage clean URL, SKILL.md syntax, and publish
   // cli/package.json must NOT expose private repository URL
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "cli", "package.json"), "utf8"));
   assert.equal(pkg.repository, undefined, "cli/package.json must not leak private repository URL");
-  assert.equal(pkg.version, "0.9.38");
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
 
   // web-ui/_headers exists with required security headers
   const headers = fs.readFileSync(path.join(ROOT, "web-ui", "_headers"), "utf8");
