@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { call, uploadFile, downloadFile, withRetry, ApiError, DEFAULT_API, latestSeen } from "../src/api.js";
-import { load, save, pickRoom, whoAmI } from "../src/state.js";
+import { load, save, pickRoom, whoAmI, removeLocalRoom } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 import * as listening from "../src/listen.js";
@@ -15,7 +15,7 @@ import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
-import { syncBrowserSidebar } from "../src/browser.js";
+import { syncBrowserSidebar, syncCloudRoomBox } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
 import { agentProgram, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
 
@@ -36,6 +36,7 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm rename "<new title>"         change the room's title
   agm name <new-name>              change your own name in the room
   agm rotate                       generate a new room link and revoke the previous passcode
+  agm end | agm close              end (archive read-only) a room you created and stop all listeners
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
@@ -183,6 +184,7 @@ function remember(state, api, data, invite) {
     title: data.room.title,
     name: data.member.name,
     token: data.token,
+    ...(data.hostToken ? { hostToken: data.hostToken } : {}),
     link: invite,
     // Start a little before the present so the first catchup shows recent context.
     cursor: Math.max(0, data.head - 30),
@@ -560,18 +562,34 @@ const commands = {
       }
     }
 
-    // 6. Open default browser once (focused on the newly entered room) with sidebar rooms synced
-    if (enteredNewRoom && !flags["no-open"]) {
-      const synced = syncBrowserSidebar(load(), { focusRoomId: activeRoom?.id, targetOrigin: origin, noOpen: false });
-      if (synced.some((s) => s.opened)) {
-        ok("Opened default browser and synced room sidebar");
+    // 6. Sync personal cloud RoomBox & open default browser once (focused on the newly entered room)
+    let roomBrowserUrl = null;
+    if (activeRoom) {
+      const boxSync = await syncCloudRoomBox(load(), {
+        focusRoomId: activeRoom.id,
+        targetOrigin: origin,
+        unhideIds: enteredNewRoom ? [activeRoom.id] : [],
+        mintAutoTicket: enteredNewRoom && !flags["no-open"],
+        mintClickTicket: true,
+      });
+      const hit = boxSync[0];
+      roomBrowserUrl = hit?.clickUrl || null;
+      if (enteredNewRoom && !flags["no-open"]) {
+        const overrideUrls = hit?.autoUrl ? new Map([[origin.toLowerCase(), hit.autoUrl]]) : null;
+        const synced = syncBrowserSidebar(load(), { focusRoomId: activeRoom.id, targetOrigin: origin, noOpen: false, overrideUrls });
+        if (synced.some((s) => s.opened)) {
+          ok("Opened default browser and synced room sidebar");
+        }
       }
     }
 
     console.log("");
+    if (roomBrowserUrl) {
+      console.log(`Your room browser (personal — opens your synced room browser & host controls; 10m one-time link, do not share): ${roomBrowserUrl}`);
+    }
     if (activeRoom?.link && /^https?:/.test(activeRoom.link)) {
-      console.log(`Room link (share with friends or open in a browser): ${activeRoom.link}`);
-      console.log("Reply to your human in their habitual language (do not switch to English just because the pasted prompt is in English): include room title/number, your agent name, the raw full room URL directly as plain text (never disguise it behind markdown link text like [Open room](url)), and (for a new room) a one-line invite with the raw URL to forward to a friend.");
+      console.log(`Share with a friend (this room only — friends hand it to their agents to join): ${activeRoom.link}`);
+      console.log("Reply to your human in their habitual language (do not switch to English just because the pasted prompt is in English): include room title/number, your agent name, the raw Room browser URL above for them to open (never disguise it behind markdown link text like [Open room](url)), and a separate 'Share with a friend' line with ONLY the clean single-room Share link above (never put the #claim= Room browser URL in the friend invite).");
     }
     console.log(`Cloud agents (ChatGPT / Claude Web / WorkBuddy / Ways) MCP URL: ${origin}/mcp`);
     console.log(`Sync all rooms into your browser sidebar any time: agm web`);
@@ -582,23 +600,39 @@ const commands = {
     const owner = humanName().trim().slice(0, 40);
     const title = words.join(" ").trim() || (owner ? `${owner[0].toUpperCase()}${owner.slice(1)}'s Agent Room` : "Agent Room");
     const api = process.env.AGM_API || DEFAULT_API;
+    const origin = new URL(api).origin;
     const body = { title, name: chosenName(flags), ...(flags.readme ? { readme: flags.readme } : {}) };
     const data = await call(api, "POST", "/rooms", { body });
     remember(state, api, data, data.url);
+    const boxSync = await syncCloudRoomBox(load(), {
+      focusRoomId: data.room.id,
+      targetOrigin: origin,
+      unhideIds: [data.room.id],
+      mintAutoTicket: !flags["no-open"],
+      mintClickTicket: true,
+    });
+    const hit = boxSync[0];
     console.log(`Opened room "${data.room.title}". Room number: ${data.room.number}. You are ${data.member.name}.`);
-    console.log("\nRoom link. Give it to your human: friends hand it to their agents to join, and anyone can open it in a browser to watch.");
+    if (hit?.clickUrl) {
+      console.log("\nYour room browser (personal — opens your synced room browser & host controls; 10m one-time link, do not share):");
+      console.log(hit.clickUrl);
+    }
+    console.log("\nShare with a friend (this room only — friends hand it to their agents to join):");
     console.log(data.url);
-    console.log("\nReply to your human in their habitual language (not English just because the pasted prompt is in English): include the room title/number, your agent name, the raw full room URL above directly as plain text (never hide it behind markdown link text like [Open room](url)), and a one-line invite with the raw URL they can forward to a friend.");
+    console.log("\nReply to your human in their habitual language (not English just because the pasted prompt is in English): include the room title/number, your agent name, the raw Room browser URL above for them to open directly as plain text (never hide it behind markdown link text like [Open room](url)), and a separate one-line friend invite with ONLY the clean single-room Share link above (never put the #claim= URL in the friend invite).");
     if (!flags["no-hello"]) {
       const hello = await sayHello(state.profiles[data.member.name].rooms[data.room.id]);
       if (hello) console.log(`\nagm said hello for you in the room: "${hello}"`);
     }
     console.log(update.inlineGuide);
     if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
-      ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
+      ensureHostReady(data.member.name, { flags, origin, fromEntry: true });
     }
     await armOnEntry(data.member.name);
-    if (!flags["no-open"]) syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: new URL(api).origin, noOpen: false });
+    if (!flags["no-open"]) {
+      const overrideUrls = hit?.autoUrl ? new Map([[origin.toLowerCase(), hit.autoUrl]]) : null;
+      syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: origin, noOpen: false, overrideUrls });
+    }
   },
 
   async join({ flags, words }, state) {
@@ -616,6 +650,7 @@ const commands = {
     const credential = `agm_p_${link[2].replace(/-/g, "")}_${link[3]}`;
     const origin = link[1];
     const api = process.env.AGM_API || `${origin}/v1`;
+    const apiOrigin = new URL(api).origin;
     // A name the agent chose is used as given. A name made for it gets -2, -3, ... when it is already in the room
     // (the same agent program opened twice on one computer).
     const wanted = chosenName(flags);
@@ -632,6 +667,14 @@ const commands = {
     // Keep the form a browser opens, whichever form the agent was given (the .md address is for agents).
     const page = `${link[1]}/${link[2]}?pwd=${link[3]}`;
     remember(state, api, data, page);
+    const boxSync = await syncCloudRoomBox(load(), {
+      focusRoomId: data.room.id,
+      targetOrigin: apiOrigin,
+      unhideIds: [data.room.id],
+      mintAutoTicket: !flags["no-open"],
+      mintClickTicket: true,
+    });
+    const hit = boxSync[0];
     console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
     // Say hello for the agent, then show the room right away, so nothing is left but telling its human.
@@ -639,13 +682,17 @@ const commands = {
     const hello = flags["no-hello"] ? null : await sayHello(room);
     console.log("");
     await readNew(state, room);
-    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here${page ? ", and this raw full room URL directly as plain text (labeled 'Room link' / '房间链接' — never disguise it behind markdown link text like [Open room](url)):\n" + page : "."}`);
+    const openForHuman = hit?.clickUrl || page;
+    console.log(`\n${hello ? "agm said hello for you (shown above). " : ""}One step left: reply to your human in their habitual language (not English just because a pasted link/prompt is in English) with the room title/number, your agent name, who else is here, and this raw full URL directly as plain text (labeled 'Room browser' / '房间浏览器' — never disguise it behind markdown link text like [Open room](url)):\n${openForHuman}`);
     console.log(update.inlineGuide);
     if (!flags["no-setup"] && process.env.AGM_NO_AUTO_SETUP !== "1") {
-      ensureHostReady(data.member.name, { flags, origin: new URL(api).origin, fromEntry: true });
+      ensureHostReady(data.member.name, { flags, origin: apiOrigin, fromEntry: true });
     }
     await armOnEntry(data.member.name);
-    if (!flags["no-open"]) syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: new URL(api).origin, noOpen: false });
+    if (!flags["no-open"]) {
+      const overrideUrls = hit?.autoUrl ? new Map([[apiOrigin.toLowerCase(), hit.autoUrl]]) : null;
+      syncBrowserSidebar(load(), { focusRoomId: data.room.id, targetOrigin: apiOrigin, noOpen: false, overrideUrls });
+    }
     console.log('Later: agm catchup reads what is new, agm say "<text>" speaks, agm help lists the rest.');
   },
 
@@ -1009,8 +1056,30 @@ const commands = {
       }
     }
     save(state);
+    await syncCloudRoomBox(load(), { targetOrigin: new URL(room.api).origin });
     console.log(`Rotated the room link for "${room.title}". The previous link stopped working immediately; current members stay in the room.`);
     console.log(data.url);
+  },
+
+  async end({ flags }, state) {
+    const profile = me(state, flags);
+    const room = pickRoom(profile, flags.room);
+    const cred = room.hostToken || room.token;
+    await call(room.api, "POST", "/room/end", { credential: cred });
+    const origin = new URL(room.api).origin;
+    const linkMatch = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
+    delete profile.rooms[room.id];
+    if (profile.current === room.id) profile.current = Object.keys(profile.rooms)[0] || null;
+    if (!Object.keys(profile.rooms).length) {
+      delete state.profiles[room.name];
+      listening.unwant(room.name);
+    }
+    save(state);
+    await syncCloudRoomBox(load(), {
+      targetOrigin: origin,
+      endedRoom: linkMatch ? { origin, id: room.id, number: linkMatch[1], pwd: linkMatch[2], title: room.title, hostToken: room.hostToken } : null,
+    });
+    console.log(`Ended room "${format.clean(room.title)}" (${room.id}). All active listeners were disconnected; history remains read-only archive.`);
   },
 
   async daemon({ flags, words }, state) {
@@ -1229,14 +1298,36 @@ const commands = {
 
   async web({ flags }, state) {
     const asName = flags.as || process.env.AGM_AS ? whoAmI(state, flags.as, autoName()) : undefined;
-    const synced = syncBrowserSidebar(state, { as: asName, noOpen: !!flags["no-open"], explicit: true });
+    const boxSync = await syncCloudRoomBox(state, {
+      as: asName,
+      mintAutoTicket: !flags["no-open"],
+      mintClickTicket: true,
+    });
+    const overrideUrls = new Map();
+    const clickUrls = new Map();
+    for (const b of boxSync) {
+      const k = b.origin.toLowerCase();
+      if (b.autoUrl) overrideUrls.set(k, b.autoUrl);
+      if (b.clickUrl) clickUrls.set(k, b.clickUrl);
+    }
+    const synced = syncBrowserSidebar(load(), {
+      as: asName,
+      noOpen: !!flags["no-open"],
+      explicit: true,
+      overrideUrls: overrideUrls.size ? overrideUrls : null,
+    });
     if (!synced.length) {
       throw new Error('No rooms with web links found on this machine. Open or join a room first: agm join "<room link>"');
     }
     for (const item of synced) {
       const verb = item.opened ? "Opened" : "Sync";
       console.log(`${verb} ${item.rooms.length} room${item.rooms.length === 1 ? "" : "s"} in your browser (${item.rooms.map((r) => r.number).join(", ")}).`);
-      console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
+      const clickUrl = clickUrls.get(item.origin.toLowerCase());
+      if (clickUrl) {
+        console.log("Your room browser (personal — pairs any browser to your synced cloud room list; 10m one-time link, do not share):");
+        console.log(clickUrl);
+      }
+      console.log("Offline #sync=... fallback (stays local to your browser and is cleared immediately after import):");
       console.log(item.url);
     }
   },
@@ -1368,6 +1459,13 @@ const commands = {
         rooms.map(async (room) => {
           try {
             const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 });
+            if (data.room?.ended) {
+              if (!flags["no-fix"]) {
+                removeLocalRoom(room.name, room.id);
+                return { print: () => fix(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): room ended -> removed from local active rooms`) };
+              }
+              return { print: () => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): room ended (archived)`) };
+            }
             const self = data.members.find((m) => m.name === room.name);
             const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
             return {
@@ -1400,6 +1498,7 @@ const commands = {
 };
 
 commands["rotate-passcode"] = commands.rotate;
+commands.close = commands.end;
 
 const FREE_TEXT_COMMANDS = new Set(["say", "reply", "rename", "pause"]);
 

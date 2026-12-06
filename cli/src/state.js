@@ -29,6 +29,16 @@ export function load() {
   return { profiles };
 }
 
+export function removeLocalRoom(name, roomId) {
+  const state = load();
+  const profile = state.profiles?.[name];
+  if (!profile?.rooms?.[roomId]) return false;
+  delete profile.rooms[roomId];
+  if (profile.current === roomId) profile.current = Object.keys(profile.rooms)[0] || null;
+  save(state);
+  return true;
+}
+
 export function save(state) {
   const pathDir = dir();
   const pathFile = file();

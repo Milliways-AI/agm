@@ -4,12 +4,13 @@
 import { Room, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";
 import { Limiter } from "./limiter.js";
 import { McpAuth } from "./mcp-auth-do.js";
+import { RoomBox } from "./room-box.js";
 import { handleWellKnown, handleRegister, handleAuthorize, handleToken } from "./oauth.js";
 import { handleMcp } from "./mcp.js";
 // The version of agm this server hands out at /agm.tgz. Every answer carries it, so an older agm can say it is out of date.
 import cli from "../../cli/package.json";
 
-export { Room, Limiter, McpAuth };
+export { Room, Limiter, McpAuth, RoomBox };
 
 const MAX_BODY_BYTES = 256 * 1024;
 const HOUR = 60 * 60 * 1000;
@@ -39,13 +40,35 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A credential looks like agm_<p|m>_<room id>_<secret>.
+// A credential looks like agm_<p|m|h>_<room id>_<secret>.
 // "p" is the room passcode carried by the room link: it lets you join, and lets a human watch.
-// "m" belongs to one member.
+// "m" belongs to one member. "h" belongs to the room host (creator) and authorizes ending the room.
 function parseCredentialValue(raw, kinds) {
-  const match = /^(agm_([pm])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
+  const match = /^(agm_([pmh])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
   if (!match || !kinds.includes(match[2])) return null;
-  return { value: match[1], roomId: match[3] };
+  return { value: match[1], kind: match[2], roomId: match[3] };
+}
+
+function parseBoxToken(request) {
+  const header = request.headers.get("authorization") || "";
+  const match = /^Bearer\s+(agm_b_(bx[a-f0-9]{14})_[A-Za-z0-9_-]{20,})$/.exec(header.trim());
+  if (!match) return null;
+  return { value: match[1], boxId: match[2] };
+}
+
+function parseClaimTicket(raw) {
+  const match = /^(agm_t_(bx[a-f0-9]{14})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
+  if (!match) return null;
+  return { value: match[1], boxId: match[2] };
+}
+
+function randomBoxId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(7));
+  return "bx" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function roomBox(env, boxId) {
+  return env.ROOM_BOX.get(env.ROOM_BOX.idFromName(boxId));
 }
 
 function parseCredential(request, kinds) {
@@ -173,6 +196,7 @@ async function createRoom(request, env, url) {
   for (let attempt = 0; ; attempt++) {
     const roomId = randomRoomId();
     const token = hasMember ? `agm_m_${roomId}_${randomSecret()}` : null;
+    const hostToken = `agm_h_${roomId}_${randomSecret()}`;
     const passcode = randomSecret().slice(0, 22);
     const result = await room(env, roomId).create({
       roomId,
@@ -181,11 +205,12 @@ async function createRoom(request, env, url) {
       name: hasMember ? body.name : null,
       tokenHash: token ? await sha256(token) : null,
       inviteHash: await sha256(`agm_p_${roomId}_${passcode}`),
+      hostHash: await sha256(hostToken),
     });
     if (result.status === 409 && attempt < 3) continue; // that number is taken: draw again
     if (result.status !== 201) return send(result);
     const link = roomLinkFor(url.origin, roomId, passcode);
-    return json({ ...result.body, ...(token ? { token } : {}), url: link, inviteText: inviteText(link, title) }, 201);
+    return json({ ...result.body, ...(token ? { token } : {}), hostToken, url: link, inviteText: inviteText(link, title) }, 201);
   }
 }
 
@@ -275,10 +300,13 @@ async function memberRequest(request, env, url, route) {
     route === "POST /v1/room/rotate-passcode" ||
     route === "POST /v1/room/pause" ||
     route === "POST /v1/room/resume";
-  // The room link (its passcode) can watch, rename, pause/resume, and rotate the passcode; everything else needs a member credential.
-  const credential = parseCredential(request, readOnly || roomManage ? "mp" : "m");
+  const hostOnly = route === "POST /v1/room/end";
+  // The room link (its passcode) can watch, rename, pause/resume, and rotate the passcode; ending requires host/creator credential; everything else needs a member credential.
+  const credential = parseCredential(request, hostOnly ? "hm" : readOnly || roomManage ? "mp" : "m");
   if (!credential) {
-    return refused(env, request, error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
+    return refused(env, request, error(401, "unauthorized", hostOnly
+      ? "Ending a room requires the room host credential (agm_h_...) or creator member credential (agm_m_...)."
+      : "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
   }
   const stub = room(env, credential.roomId);
   const tokenHash = await sha256(credential.value);
@@ -337,6 +365,8 @@ async function memberRequest(request, env, url, route) {
     }
     case "POST /v1/room/resume":
       return answer(await stub.resume(tokenHash));
+    case "POST /v1/room/end":
+      return answer(await stub.end(tokenHash));
   }
   const delMessage = /^DELETE \/v1\/messages\/(\d{1,12})$/.exec(route);
   if (delMessage) return answer(await stub.recall(tokenHash, Number(delMessage[1])));
@@ -417,6 +447,72 @@ async function wsRequest(request, env, url) {
   return res;
 }
 
+async function boxRequest(request, env, route) {
+  if (route === "POST /v1/box") {
+    const cap = Math.max(60, Number(env.ROOMS_PER_HOUR) || 60);
+    if (!(await limiter(env, `box:${address(request)}`).allow(cap, HOUR))) {
+      return error(429, "rate_limited", "Too many sync boxes created from this address. Try again later.", { "retry-after": "3600" });
+    }
+    const { value: body } = await readJson(request);
+    const label = typeof body?.label === "string" ? body.label.trim().slice(0, 60) : "cli";
+    const boxId = randomBoxId();
+    const boxToken = `agm_b_${boxId}_${randomSecret()}`;
+    const result = await roomBox(env, boxId).create({ boxId, tokenHash: await sha256(boxToken), label });
+    if (result.status !== 201) return send(result);
+    return json({ ...result.body, boxToken }, 201);
+  }
+
+  if (route === "POST /v1/box/claim") {
+    if (await tooManyWrongTries(env, request)) return blocked();
+    const { value: body, tooLarge } = await readJson(request);
+    if (tooLarge) return error(413, "too_large", "Request body is too large.");
+    const parsed = parseClaimTicket(body?.ticket);
+    if (!parsed) {
+      return refused(env, request, error(401, "invalid_claim", "This room browser ticket is invalid or has expired."));
+    }
+    const label = typeof body?.label === "string" ? body.label.trim().slice(0, 60) : "browser";
+    const boxToken = `agm_b_${parsed.boxId}_${randomSecret()}`;
+    const result = await roomBox(env, parsed.boxId).redeemClaim({
+      codeHash: await sha256(parsed.value),
+      newSessionHash: await sha256(boxToken),
+      label,
+    });
+    if (result.status === 401) return refused(env, request, send(result));
+    if (result.status !== 200) return send(result);
+    return json({ ...result.body, boxToken }, 200);
+  }
+
+  const cred = parseBoxToken(request);
+  if (!cred) {
+    return refused(env, request, error(401, "unauthorized", "Sync box credential (Bearer agm_b_...) is required."));
+  }
+  const tokenHash = await sha256(cred.value);
+  const stub = roomBox(env, cred.boxId);
+
+  if (route === "GET /v1/box/rooms") {
+    return send(await stub.getRooms(tokenHash));
+  }
+  if (route === "POST /v1/box/rooms/merge") {
+    const { value: body, tooLarge } = await readJson(request);
+    if (tooLarge) return error(413, "too_large", "Request body is too large.");
+    if (!body) return error(400, "bad_request", "Send a JSON object with rooms.");
+    return send(await stub.mergeRooms(tokenHash, body));
+  }
+  if (route === "POST /v1/box/claim-ticket") {
+    const { value: body } = await readJson(request);
+    const ttlMs = Number(body?.ttlMs) || undefined;
+    const ticket = `agm_t_${cred.boxId}_${randomSecret().slice(0, 28)}`;
+    const result = await stub.createClaim(tokenHash, { codeHash: await sha256(ticket), ttlMs });
+    if (result.status !== 201) return send(result);
+    return json({ ...result.body, ticket }, 201);
+  }
+  const delRoom = /^DELETE \/v1\/box\/rooms\/([0-9-]{9,11})$/.exec(route);
+  if (delRoom) {
+    return send(await stub.hideRoom(tokenHash, delRoom[1]));
+  }
+  return error(404, "not_found", "Unknown sync box endpoint.");
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -444,6 +540,12 @@ export default {
           return await wsRequest(request, env, url);
         case "POST /v1/files":
           return await fileUploadRequest(request, env);
+        case "POST /v1/box":
+        case "POST /v1/box/claim":
+        case "GET /v1/box/rooms":
+        case "POST /v1/box/rooms/merge":
+        case "POST /v1/box/claim-ticket":
+          return await boxRequest(request, env, route);
         case "POST /v1/activity":
         case "POST /v1/messages":
         case "GET /v1/events":
@@ -454,7 +556,11 @@ export default {
         case "POST /v1/room/rotate-passcode":
         case "POST /v1/room/pause":
         case "POST /v1/room/resume":
+        case "POST /v1/room/end":
           return await memberRequest(request, env, url, route);
+      }
+      if (/^DELETE \/v1\/box\/rooms\/[0-9-]{9,11}$/.test(route)) {
+        return await boxRequest(request, env, route);
       }
       const fileDl = /^GET \/v1\/files\/(att_[a-f0-9]{16})$/.exec(route);
       if (fileDl) return await fileDownloadRequest(request, env, fileDl[1]);

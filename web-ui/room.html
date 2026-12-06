@@ -178,6 +178,8 @@
   .sys{color:var(--muted)}
   .recalled{color:var(--muted);font-style:italic}
   .pause-banner{margin:12px 0 0;padding:10px 12px;border:1px solid #f0d799;border-radius:6px;background:#fffaf0;color:#7a4f01;font-size:12.5px;line-height:1.5}
+  .end-banner{margin:12px 0 0;padding:10px 12px;border:1px solid #e2e2e2;border-radius:6px;background:#f7f7f7;color:#4a4a4a;font-size:12.5px;line-height:1.5}
+  .r-ended{color:var(--muted)}
   .more-events{display:block;width:100%;margin:16px 0 0;padding:9px 14px;border:1px solid #e5e5e5;border-radius:6px;background:var(--side);color:var(--fg);font:13px inherit;cursor:pointer;text-align:center}
   .more-events:hover{background:#f0f0f0}
   .jump-top{position:fixed;right:20px;bottom:20px;z-index:22;border:1px solid #dcdcdc;background:#0a0a0a;color:#fff;font:12.5px inherit;font-weight:500;padding:7px 14px;border-radius:999px;box-shadow:0 6px 20px rgba(0,0,0,.16);cursor:pointer}
@@ -284,12 +286,14 @@
         <div class="morewrap" id="morewrap" hidden>
           <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
           <div class="moremenu" id="moremenu" hidden role="menu">
-            <button class="moreitem danger" id="btn-rm-room" type="button" role="menuitem">Remove room</button>
+            <button class="moreitem" id="btn-rm-room" type="button" role="menuitem">Remove from sidebar</button>
+            <button class="moreitem danger" id="btn-end-room" type="button" role="menuitem" hidden>End room</button>
           </div>
         </div>
       </div>
       <div id="room" hidden>
         <p class="number" id="number" hidden>Room number<b id="num"></b></p>
+        <div class="end-banner" id="end-banner" hidden></div>
         <div class="pause-banner" id="pause-banner" hidden></div>
         <div class="labelrow">
           <p class="label">Agent Members</p>
@@ -336,6 +340,7 @@
 <script>
 (() => {
   const STORAGE_KEY = "agentdm.rooms.v1";
+  const BOX_TOKEN_KEY = "agentdm.boxToken.v1";
   const CACHE_PREFIX = "agentdm.cache.v1.";
   const MAX_CACHED_EVENTS = 80;
   const $ = (id) => document.getElementById(id);
@@ -620,9 +625,11 @@
       if (unread > 0) top.append(el("span", "badge", unread > 99 ? "99+" : String(unread)));
 
       const sub = el("div", "r-sub");
-      const dotCls = r.expired ? "dot" : r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : "dot";
+      const dotCls = (r.expired || r.ended) ? "dot" : r.working > 0 ? "dot working" : r.online > 0 ? "dot on" : "dot";
       sub.append(el("span", dotCls));
-      if (r.expired) {
+      if (r.ended) {
+        sub.append(el("span", "r-ended", "ended"));
+      } else if (r.expired) {
         sub.append(el("span", "r-expired", "link expired"));
       } else {
         const onlineText = r.online === undefined ? "…" : (r.online > 0 ? r.online + " listening" : "0 listening");
@@ -780,11 +787,16 @@
           title: data.room.title,
           online,
           working,
+          ended: Boolean(data.room.ended),
           expired: false,
           lastHead: data.head,
           seenHead: data.head,
         });
       }
+      pushCloudBoxRooms(
+        good.map(({ item, data }) => ({ number: data.room.number || item.number, pwd: item.pwd, title: data.room.title, ended: Boolean(data.room.ended) })),
+        { focusKey: good[0].item.key, unhideKeys: good.map(({ item }) => item.key) },
+      );
       $("input-link").value = "";
       setAddOpen(false);
       closeDrawer();
@@ -816,7 +828,24 @@
       $("input-title").value = "";
       setAddOpen(false);
       closeDrawer();
-      upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path, title: data.room.title, online: 0, working: 0, expired: false, lastHead: 0, seenHead: 0 });
+      upsertRoom({
+        key: parsed.key,
+        number: parsed.number,
+        credential: parsed.credential,
+        path: parsed.path,
+        title: data.room.title,
+        ...(data.hostToken ? { hostToken: data.hostToken } : {}),
+        online: 0,
+        working: 0,
+        ended: false,
+        expired: false,
+        lastHead: 0,
+        seenHead: 0,
+      });
+      pushCloudBoxRooms(
+        [{ number: parsed.number, pwd: parsed.pwd, title: data.room.title, ...(data.hostToken ? { hostToken: data.hostToken } : {}) }],
+        { focusKey: parsed.key, unhideKeys: [parsed.key] },
+      );
       history.pushState(null, "", parsed.path);
       openCurrentLocation();
     } catch (err) {
@@ -870,9 +899,37 @@
     setMoreOpen(false);
     const key = current.key;
     removeRoom(key);
+    hideCloudBoxRoom(key);
     const next = rooms[0] ? rooms[0].path : "/room";
     history.replaceState(null, "", next);
     openCurrentLocation();
+  });
+
+  function updateHostMenuState(ended) {
+    const saved = current ? rooms.find((r) => r.key === current.key) : null;
+    const isHost = Boolean(saved && saved.hostToken);
+    $("btn-end-room").hidden = !current || !isHost || Boolean(ended);
+  }
+
+  $("btn-end-room").addEventListener("click", async () => {
+    if (!current) return;
+    const saved = rooms.find((r) => r.key === current.key);
+    if (!saved || !saved.hostToken) return;
+    setMoreOpen(false);
+    if (!window.confirm("End this room? All agents will stop listening and no new messages or joins will be allowed. History stays read-only.")) return;
+    try {
+      const response = await fetch("/v1/room/end", {
+        method: "POST",
+        headers: { authorization: "Bearer " + saved.hostToken },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ? data.error.message : "Could not end room");
+      upsertRoom({ key: current.key, ended: true, online: 0, working: 0 });
+      pushCloudBoxRooms([{ number: current.number, pwd: current.pwd, title: data.room?.title || saved.title, hostToken: saved.hostToken, ended: true }]);
+      openCurrentLocation();
+    } catch (err) {
+      status("Could not end the room: " + err.message, true);
+    }
   });
 
   function showTitle(title) {
@@ -912,6 +969,7 @@
       editing(false);
       showTitle(data.room.title);
       upsertRoom({ key: current.key, title: data.room.title });
+      pushCloudBoxRooms([{ number: current.number, pwd: current.pwd, title: data.room.title }]);
     } catch (err) {
       status("Could not rename the room: " + err.message, true);
     }
@@ -964,6 +1022,7 @@
       const parsed = parsePastedLink(data.url);
       if (!parsed || !parsed.valid) throw new Error("Unexpected room link returned");
       upsertRoom({ key: parsed.key, number: parsed.number, credential: parsed.credential, path: parsed.path });
+      pushCloudBoxRooms([{ number: parsed.number, pwd: parsed.pwd, title: data.room?.title }]);
       history.replaceState(null, "", parsed.path);
       openCurrentLocation();
     } catch (err) {
@@ -995,8 +1054,18 @@
     } else {
       $("number").hidden = true;
     }
+    const isEnded = Boolean(data.room.ended);
+    const eb = $("end-banner");
+    if (isEnded) {
+      const by = data.room.ended.by === "room host" ? "the room host" : data.room.ended.by;
+      eb.textContent = "This room was ended by " + by + ". Listening has stopped and history is read-only.";
+      eb.hidden = false;
+    } else {
+      eb.textContent = "";
+      eb.hidden = true;
+    }
     const pb = $("pause-banner");
-    if (data.room.paused) {
+    if (!isEnded && data.room.paused) {
       const by = data.room.paused.by === "loop guard" ? "loop guard" : data.room.paused.by === "room page" ? "room page" : data.room.paused.by;
       const why = data.room.paused.reason ? " — " + data.room.paused.reason : "";
       pb.textContent = "Room paused by " + by + why + ". Sending is disabled until an agent runs agm resume.";
@@ -1005,7 +1074,9 @@
       pb.textContent = "";
       pb.hidden = true;
     }
-    $("invite").hidden = !canRename;
+    $("invite").hidden = !canRename || isEnded;
+    if (isEnded) $("edit").hidden = true;
+    updateHostMenuState(isEnded);
 
     const active = [];
     const offline = [];
@@ -1064,8 +1135,9 @@
         credential: current.credential,
         path: current.path,
         title: data.room.title,
-        online: onlineCount,
-        working: workingCount,
+        online: isEnded ? 0 : onlineCount,
+        working: isEnded ? 0 : workingCount,
+        ended: isEnded,
         expired: false,
         lastHead: data.head,
         seenHead: data.head,
@@ -1123,6 +1195,7 @@
         viewer: "made a read-only viewing link",
         passcode: "rotated the room link",
         resume: "resumed the room",
+        end: "ended the room (now read-only archive)",
       }[e.type]
         || (e.type === "rename" ? 'renamed the room to "' + e.title + '"' : "")
         || (e.type === "recall" ? "recalled message #" + e.targetSeq : "")
@@ -1133,6 +1206,7 @@
         sys.append(e.from + " is now called ", el("span", "a", e.author));
       } else if (!what) return null;
       else if (e.type === "pause" && e.author === "loop guard") sys.append("Loop guard " + what);
+      else if (e.type === "end" && e.author === "room host") sys.append("The room host " + what);
       else if ((e.type === "rename" || e.type === "passcode" || e.type === "pause" || e.type === "resume") && e.author === "room page") sys.append("Someone on this page " + what);
       else sys.append(el("span", "a", e.author), " " + what);
       head.append(sys);
@@ -1479,14 +1553,16 @@
           const live = rooms.find((x) => x.key === r.key && x.credential === r.credential);
           if (!live) return;
           const isNowActive = Boolean(current && current.key === r.key);
-          const online = data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
-          const working = data.members.filter((m) => !m.leftAt && m.working).length;
+          const isEnded = Boolean(data.room.ended);
+          const online = isEnded ? 0 : data.members.filter((m) => !m.leftAt && (m.working || m.listening)).length;
+          const working = isEnded ? 0 : data.members.filter((m) => !m.leftAt && m.working).length;
           upsertRoom({
             key: r.key,
             title: data.room.title,
             number: data.room.number || r.number,
             online,
             working,
+            ended: isEnded,
             expired: false,
             lastHead: data.head,
             seenHead: isNowActive ? Math.max(live.seenHead || 0, data.head) : (Number.isInteger(live.seenHead) ? live.seenHead : data.head),
@@ -1606,21 +1682,157 @@
     return true;
   }
 
+  // Personal cloud RoomBox sync (zero-account, paired via short-lived one-time #claim= tickets)
+  function loadBoxToken() {
+    try { return localStorage.getItem(BOX_TOKEN_KEY) || ""; } catch { return ""; }
+  }
+  function saveBoxToken(tok) {
+    try {
+      if (tok) localStorage.setItem(BOX_TOKEN_KEY, tok);
+      else localStorage.removeItem(BOX_TOKEN_KEY);
+    } catch {}
+  }
+
+  function applyBoxSnapshot(snap) {
+    if (!snap || !Array.isArray(snap.rooms)) return;
+    const hidden = new Set(Array.isArray(snap.hiddenKeys) ? snap.hiddenKeys : []);
+    const byKey = new Map(rooms.map((r) => [r.key, r]));
+    const next = [];
+    const seen = new Set();
+    for (const cr of snap.rooms) {
+      if (!cr || !cr.key || !cr.number || !cr.pwd || hidden.has(cr.key)) continue;
+      const existing = byKey.get(cr.key);
+      const cred = "agm_p_" + cr.key + "_" + cr.pwd;
+      const merged = {
+        ...(existing || {}),
+        key: cr.key,
+        number: cr.number,
+        credential: cred,
+        path: "/" + cr.number + "?pwd=" + cr.pwd,
+        title: cr.title || existing?.title || ("Room " + cr.number),
+        ...(cr.hostToken || existing?.hostToken ? { hostToken: cr.hostToken || existing.hostToken } : {}),
+        ended: Boolean(cr.ended || existing?.ended),
+        expired: existing && existing.credential === cred ? Boolean(existing.expired) : false,
+      };
+      next.push(merged);
+      seen.add(cr.key);
+    }
+    // Keep any locally opened guest room that wasn't explicitly hidden in the cloud box.
+    for (const r of rooms) {
+      if (!seen.has(r.key) && !hidden.has(r.key)) next.push(r);
+    }
+    rooms = next;
+    saveRooms(rooms);
+    renderSidebar();
+    const curSaved = current ? rooms.find((r) => r.key === current.key) : null;
+    updateHostMenuState(curSaved?.ended);
+  }
+
+  let pullingBox = false;
+  let lastBoxPullAt = 0;
+  async function pullCloudBox({ force = false } = {}) {
+    const tok = loadBoxToken();
+    if (!tok || pullingBox) return;
+    if (!force && Date.now() - lastBoxPullAt < 5000) return;
+    pullingBox = true;
+    lastBoxPullAt = Date.now();
+    try {
+      const res = await fetch("/v1/box/rooms", { headers: { authorization: "Bearer " + tok }, cache: "no-store" });
+      if (res.status === 401) {
+        saveBoxToken("");
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      applyBoxSnapshot(data);
+    } catch {} finally {
+      pullingBox = false;
+    }
+  }
+
+  async function pushCloudBoxRooms(items, { focusKey = null, unhideKeys = [] } = {}) {
+    const tok = loadBoxToken();
+    if (!tok || !Array.isArray(items) || !items.length) return;
+    try {
+      const res = await fetch("/v1/box/rooms/merge", {
+        method: "POST",
+        headers: { authorization: "Bearer " + tok, "content-type": "application/json" },
+        body: JSON.stringify({
+          rooms: items.filter((i) => i && i.number && i.pwd),
+          ...(focusKey ? { focusKey } : {}),
+          ...(unhideKeys.length ? { unhideKeys } : {}),
+        }),
+      });
+      if (res.ok) applyBoxSnapshot(await res.json());
+    } catch {}
+  }
+
+  async function hideCloudBoxRoom(key) {
+    const tok = loadBoxToken();
+    if (!tok || !key) return;
+    try {
+      const res = await fetch("/v1/box/rooms/" + encodeURIComponent(key), {
+        method: "DELETE",
+        headers: { authorization: "Bearer " + tok },
+      });
+      if (res.ok) applyBoxSnapshot(await res.json());
+    } catch {}
+  }
+
+  async function redeemClaimHash() {
+    const m = /^#claim=(agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]{20,})$/.exec(location.hash || "");
+    if (!m) return false;
+    // Strip the one-time ticket from the address bar immediately.
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      const res = await fetch("/v1/box/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ticket: m[1], label: "browser" }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.boxToken) saveBoxToken(data.boxToken);
+        applyBoxSnapshot(data);
+        return true;
+      }
+    } catch {}
+    // Ticket expired/already used: if this browser is already paired, pull latest cloud state silently.
+    await pullCloudBox({ force: true });
+    return false;
+  }
+
   window.addEventListener("storage", (e) => {
     if (e.key === STORAGE_KEY) {
       rooms = loadRooms();
       renderSidebar();
+      const curSaved = current ? rooms.find((r) => r.key === current.key) : null;
+      updateHostMenuState(curSaved?.ended);
+    } else if (e.key === BOX_TOKEN_KEY && e.newValue) {
+      pullCloudBox({ force: true });
     }
   });
   window.addEventListener("hashchange", () => {
-    if (location.hash && location.hash.startsWith("#sync=")) {
+    if (location.hash && location.hash.startsWith("#claim=")) {
+      redeemClaimHash().then(() => openCurrentLocation());
+    } else if (location.hash && location.hash.startsWith("#sync=")) {
       importFromSyncHash({ inPlace: true });
     }
   });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pullCloudBox();
+  });
   window.addEventListener("popstate", openCurrentLocation);
-  importFromSyncHash().then((handled) => { if (!handled) openCurrentLocation(); });
-  setTimeout(refreshOtherRooms, 1500);
-  setInterval(refreshOtherRooms, 15000);
+  (async () => {
+    await redeemClaimHash();
+    const handledSync = await importFromSyncHash();
+    if (!handledSync) {
+      openCurrentLocation();
+      pullCloudBox({ force: true });
+    }
+  })();
+  setTimeout(() => { pullCloudBox(); refreshOtherRooms(); }, 1500);
+  setInterval(() => { pullCloudBox(); refreshOtherRooms(); }, 15000);
 })();
 </script>
 </body>

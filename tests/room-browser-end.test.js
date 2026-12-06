@@ -1,0 +1,309 @@
+// End-to-end tests for Agent DM 0.9.33:
+//   - Implicit host ownership (agm_h_ hostToken + creator member) & soft-end archive (POST /v1/room/end)
+//   - Personal zero-account cloud RoomBox sync (/v1/box*), single-use #claim= tickets, hide tombstones
+//   - CLI agm open (Room browser vs Share link split), agm end, and daemon auto-cleanup on room_ended
+//   - Web UI room.html archive & host-only End room invariants
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const API = process.env.AGM_TEST_API || "http://127.0.0.1:8787/v1";
+const ORIGIN = process.env.AGM_TEST_ORIGIN || new URL(API).origin;
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = path.join(ROOT, "cli", "bin", "agm.js");
+
+async function http(method, route, { credential, body } = {}) {
+  const headers = {};
+  if (credential) headers.authorization = `Bearer ${credential}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(`${API}${route}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data };
+}
+
+function cleanEnv(home, extraEnv = {}) {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^(CLAUDE|CODEX|ANTIGRAVITY|CURSOR|OPENCODE|GEMINI|WORKBUDDY|HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|https_proxy|http_proxy|all_proxy|NODE_USE_ENV_PROXY|AGM_)/i.test(k)) {
+      delete env[k];
+    }
+  }
+  return {
+    ...env,
+    AGM_HOME: home,
+    AGM_API: API,
+    AGM_NO_BROWSER: "1",
+    AGM_NO_AUTO_SETUP: "1",
+    AGM_SERVICE_DRYRUN: "1",
+    ...extraEnv,
+  };
+}
+
+function runCli(home, args, extraEnv = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, ...args], {
+      cwd: home,
+      env: cleanEnv(home, extraEnv),
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("close", (code) => resolve({ code, out, err }));
+  });
+}
+
+test("0.9.33 Host-only End Room (POST /v1/room/end): auth, WS 4010 disconnect, 410 read-only archive, and creator rename", async (t) => {
+  const created = await http("POST", "/rooms", { body: { title: "Host End Test", name: "amy-mac-claude" } });
+  assert.equal(created.status, 201);
+  assert.match(created.data.hostToken, /^agm_h_\d{9}_[A-Za-z0-9_-]{20,}$/);
+  assert.ok(!created.data.url.includes("agm_h_"), "hostToken must never appear in shareable room URL");
+
+  const pwd = new URL(created.data.url).searchParams.get("pwd");
+  const passcode = `agm_p_${created.data.room.id}_${pwd}`;
+  const bob = await http("POST", "/join", { credential: passcode, body: { name: "bob-pc-codex" } });
+  assert.equal(bob.status, 200);
+
+  // Guest passcode and non-creator member cannot end the room.
+  assert.equal((await http("POST", "/room/end", { credential: passcode })).status, 401);
+  const bobEnd = await http("POST", "/room/end", { credential: bob.data.token });
+  assert.equal(bobEnd.status, 403);
+  assert.equal(bobEnd.data.error.code, "forbidden");
+
+  // Upload a tiny attachment and send a message before ending so we verify archived reads still work.
+  const upRes = await fetch(`${API}/files`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${created.data.token}`, "content-type": "text/plain", "x-agm-filename": "archive.txt" },
+    body: "archived bytes",
+  });
+  assert.equal(upRes.status, 201);
+  const att = await upRes.json();
+  const msgRes = await http("POST", "/messages", {
+    credential: created.data.token,
+    body: { to: "*", message: { messageId: "msg-before-end-01", parts: [{ text: "final note" }, { file: { id: att.id } }] } },
+  });
+  assert.equal(msgRes.status, 201);
+
+  // Connect a live member WebSocket for bob and a viewer WebSocket for passcode.
+  const wsUrl = `${API.replace(/^http/, "ws")}/ws?after=0`;
+  const bobWs = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${bob.data.token}` } });
+  const viewerWs = new WebSocket(wsUrl, ["agm", passcode]);
+  t.after(() => { try { bobWs.close(); } catch {} try { viewerWs.close(); } catch {} });
+
+  await Promise.all([
+    new Promise((resolve) => bobWs.addEventListener("open", resolve, { once: true })),
+    new Promise((resolve) => viewerWs.addEventListener("open", resolve, { once: true })),
+  ]);
+
+  const bobClosed = new Promise((resolve) => bobWs.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true }));
+  const viewerSawEnd = new Promise((resolve) => {
+    viewerWs.addEventListener("message", (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === "events" && m.events.some((e) => e.type === "end")) resolve(m);
+    });
+  });
+
+  // Host ends the room using hostToken (agm_h_).
+  const ended = await http("POST", "/room/end", { credential: created.data.hostToken });
+  assert.equal(ended.status, 200);
+  assert.equal(ended.data.ended, true);
+  assert.equal(ended.data.room.ended.by, "room host");
+
+  // Idempotent re-end returns 200 alreadyEnded.
+  const endedAgain = await http("POST", "/room/end", { credential: created.data.hostToken });
+  assert.equal(endedAgain.status, 200);
+  assert.equal(endedAgain.data.alreadyEnded, true);
+
+  // Live member WS is closed with 4010 room_ended; viewer WS receives the end event live.
+  const closeEv = await bobClosed;
+  assert.equal(closeEv.code, 4010);
+  assert.equal(closeEv.reason, "room_ended");
+  const endFrame = await viewerSawEnd;
+  assert.equal(endFrame.events.find((e) => e.type === "end").author, "room host");
+
+  // All write / join / member-WS operations return 410 room_ended.
+  assert.equal((await http("POST", "/join", { credential: passcode, body: { name: "carol-pc-claude" } })).status, 410);
+  assert.equal((await http("POST", "/messages", { credential: created.data.token, body: { to: "*", message: { messageId: "msg-after-end-01", parts: [{ text: "nope" }] } } })).status, 410);
+  assert.equal((await http("PATCH", "/room", { credential: passcode, body: { title: "New Name" } })).status, 410);
+  assert.equal((await http("POST", "/room/rotate-passcode", { credential: passcode })).status, 410);
+  const upAfter = await fetch(`${API}/files`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${created.data.token}`, "content-type": "text/plain", "x-agm-filename": "no.txt" },
+    body: "nope",
+  });
+  assert.equal(upAfter.status, 410);
+
+  // Viewer read-only archive (members, events, attachments) continues to work!
+  const memAfter = await http("GET", "/members", { credential: passcode });
+  assert.equal(memAfter.status, 200);
+  assert.ok(memAfter.data.room.ended?.at);
+  assert.equal(memAfter.data.members.every((m) => !m.listening && !m.working), true);
+  const evAfter = await http("GET", "/events?after=0", { credential: passcode });
+  assert.equal(evAfter.status, 200);
+  assert.equal(evAfter.data.ended, true);
+  const dlAfter = await fetch(`${API}/files/${att.id}`, { headers: { authorization: `Bearer ${passcode}` } });
+  assert.equal(dlAfter.status, 200);
+  assert.equal(await dlAfter.text(), "archived bytes");
+
+  // Creator member can also end a room using their member credential even after renaming themselves.
+  const r2 = await http("POST", "/rooms", { body: { title: "Creator Rename End", name: "amy-mac-claude" } });
+  assert.equal((await http("PATCH", "/me", { credential: r2.data.token, body: { name: "amy-pro-claude" } })).status, 200);
+  const endedByCreator = await http("POST", "/room/end", { credential: r2.data.token });
+  assert.equal(endedByCreator.status, 200);
+  assert.equal(endedByCreator.data.room.ended.by, "amy-pro-claude");
+});
+
+test("0.9.33 Cloud RoomBox sync: single-use #claim= tickets, cross-browser sync, and hide tombstones", async () => {
+  const box = await http("POST", "/box", { body: { label: "test-mac" } });
+  assert.equal(box.status, 201);
+  assert.match(box.data.boxToken, /^agm_b_bx[a-f0-9]{14}_[A-Za-z0-9_-]{20,}$/);
+
+  const r1 = await http("POST", "/rooms", { body: { title: "Sync Room 1", name: "amy-mac-claude" } });
+  const r2 = await http("POST", "/rooms", { body: { title: "Sync Room 2", name: "amy-mac-claude" } });
+  const pwd1 = new URL(r1.data.url).searchParams.get("pwd");
+  const pwd2 = new URL(r2.data.url).searchParams.get("pwd");
+
+  const merged = await http("POST", "/box/rooms/merge", {
+    credential: box.data.boxToken,
+    body: {
+      focusKey: r2.data.room.id,
+      rooms: [
+        { number: r1.data.room.number, pwd: pwd1, title: "Sync Room 1", hostToken: r1.data.hostToken },
+        { number: r2.data.room.number, pwd: pwd2, title: "Sync Room 2", hostToken: r2.data.hostToken },
+      ],
+    },
+  });
+  assert.equal(merged.status, 200);
+  assert.equal(merged.data.rooms.length, 2);
+  assert.equal(merged.data.rooms[0].number, r2.data.room.number, "focused room must sort first");
+  assert.equal(merged.data.rooms[0].hostToken, r2.data.hostToken);
+
+  // Mint ticket #1 for Browser A (e.g. Dia) and ticket #2 for Browser B (e.g. ChatGPT Atlas).
+  const tA = await http("POST", "/box/claim-ticket", { credential: box.data.boxToken, body: { ttlMs: 120_000 } });
+  const tB = await http("POST", "/box/claim-ticket", { credential: box.data.boxToken, body: { ttlMs: 600_000 } });
+  assert.equal(tA.status, 201);
+  assert.match(tA.data.ticket, /^agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]{20,}$/);
+
+  const claimA = await http("POST", "/box/claim", { body: { ticket: tA.data.ticket, label: "dia" } });
+  assert.equal(claimA.status, 200);
+  assert.equal(claimA.data.rooms.length, 2);
+  assert.notEqual(claimA.data.boxToken, box.data.boxToken, "each browser gets its own session token");
+
+  // Single-use enforcement: reusing ticket #1 fails with 401!
+  const replayA = await http("POST", "/box/claim", { body: { ticket: tA.data.ticket } });
+  assert.equal(replayA.status, 401);
+  assert.equal(replayA.data.error.code, "invalid_claim");
+
+  // Browser B claims ticket #2 cleanly.
+  const claimB = await http("POST", "/box/claim", { body: { ticket: tB.data.ticket, label: "atlas" } });
+  assert.equal(claimB.status, 200);
+  assert.equal(claimB.data.rooms.length, 2);
+
+  // Browser A hides room 1 from sidebar -> Browser B immediately sees room 1 hidden!
+  const hidden = await http("DELETE", `/box/rooms/${r1.data.room.id}`, { credential: claimA.data.boxToken });
+  assert.equal(hidden.status, 200);
+  assert.deepEqual(hidden.data.rooms.map((r) => r.number), [r2.data.room.number]);
+  assert.ok(hidden.data.hiddenKeys.includes(r1.data.room.id));
+
+  const pullB = await http("GET", "/box/rooms", { credential: claimB.data.boxToken });
+  assert.equal(pullB.status, 200);
+  assert.deepEqual(pullB.data.rooms.map((r) => r.number), [r2.data.room.number]);
+  assert.ok(pullB.data.hiddenKeys.includes(r1.data.room.id));
+
+  // Routine CLI merge without unhideKeys respects the user's hide tombstone!
+  const remerge = await http("POST", "/box/rooms/merge", {
+    credential: box.data.boxToken,
+    body: { rooms: [{ number: r1.data.room.number, pwd: pwd1, title: "Sync Room 1" }] },
+  });
+  assert.deepEqual(remerge.data.rooms.map((r) => r.number), [r2.data.room.number]);
+
+  // Explicit unhideKeys resurrects the room when re-opened/re-added.
+  const unhidden = await http("POST", "/box/rooms/merge", {
+    credential: box.data.boxToken,
+    body: { unhideKeys: [r1.data.room.id], rooms: [{ number: r1.data.room.number, pwd: pwd1, title: "Sync Room 1" }] },
+  });
+  assert.equal(unhidden.data.rooms.length, 2);
+});
+
+test("0.9.33 CLI: Room browser vs Share link split, agm end permission & auto-cleanup in live listener", async (t) => {
+  const amyHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0933-amy-"));
+  const bobHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0933-bob-"));
+  t.after(() => {
+    fs.rmSync(amyHome, { recursive: true, force: true });
+    fs.rmSync(bobHome, { recursive: true, force: true });
+  });
+
+  // 1) agm open prints separate personal Room browser (#claim=) link and clean Share link (no #claim=).
+  const opened = await runCli(amyHome, ["open", "CLI End Test", "--as", "amy-mac-claude", "--no-hello"]);
+  assert.equal(opened.code, 0, opened.err);
+  const claimMatch = /(https?:\/\/[^\s]+\/\d{3}-\d{3}-\d{3}\?pwd=[A-Za-z0-9_-]+#claim=agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]+)/.exec(opened.out);
+  assert.ok(claimMatch, `expected personal Room browser #claim= URL in stdout:\n${opened.out}`);
+  assert.match(opened.out, /Share with a friend \(this room only/);
+  const shareSection = opened.out.split(/Share with a friend/)[1] || "";
+  const shareUrl = /(https?:\/\/[^\s]+\/\d{3}-\d{3}-\d{3}\?pwd=[A-Za-z0-9_-]+)/.exec(shareSection)?.[1];
+  assert.ok(shareUrl && !shareUrl.includes("#claim="), `expected clean share URL without #claim=:\n${shareSection}`);
+
+  // Claiming the printed Room browser URL returns Amy's synced room WITH hostToken!
+  const ticket = claimMatch[1].split("#claim=")[1];
+  const claimed = await http("POST", "/box/claim", { body: { ticket } });
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.data.rooms.length, 1);
+  assert.match(claimed.data.rooms[0].hostToken, /^agm_h_/);
+
+  // 2) Bob joins via the clean Share URL; Bob CANNOT run agm end (403 forbidden).
+  const joined = await runCli(bobHome, ["join", shareUrl, "--as", "bob-pc-codex", "--no-hello"]);
+  assert.equal(joined.code, 0, joined.err);
+  const bobEnd = await runCli(bobHome, ["end", "--as", "bob-pc-codex"]);
+  assert.notEqual(bobEnd.code, 0);
+  assert.match(bobEnd.err, /Only the room host/i);
+
+  // 3) Start a live background listener for Bob, then Amy runs `agm end` -> Bob's listener exits cleanly & removes ended room!
+  const bobListen = spawn(process.execPath, [BIN, "listen", "--as", "bob-pc-codex", "--every", "1"], {
+    cwd: bobHome,
+    env: cleanEnv(bobHome),
+  });
+  let listenOut = "";
+  let listenErr = "";
+  bobListen.stdout.on("data", (d) => { listenOut += d; });
+  bobListen.stderr.on("data", (d) => { listenErr += d; });
+  const bobClosed = new Promise((resolve) => bobListen.on("close", resolve));
+  t.after(() => { try { bobListen.kill("SIGTERM"); } catch {} });
+  await new Promise((r) => setTimeout(r, 800));
+
+  const amyEnd = await runCli(amyHome, ["end", "--as", "amy-mac-claude"]);
+  assert.equal(amyEnd.code, 0, amyEnd.err);
+  assert.match(amyEnd.out, /Ended room "CLI End Test"/);
+
+  // Bob's listener exits automatically within a few seconds and removes the ended room from Bob's local config.
+  const bobExitCode = await Promise.race([
+    bobClosed,
+    new Promise((resolve) => setTimeout(() => resolve("TIMEOUT"), 6000)),
+  ]);
+  assert.notEqual(bobExitCode, "TIMEOUT", `Bob's listener should stop automatically when the room ends (out=${listenOut}, err=${listenErr})`);
+  const bobCfg = JSON.parse(fs.readFileSync(path.join(bobHome, "config.json"), "utf8"));
+  assert.equal(Object.keys(bobCfg.profiles?.["bob-pc-codex"]?.rooms || {}).length, 0, "ended room must be removed from Bob's local active rooms");
+
+  // Amy's cloud RoomBox now marks the room as ended (archived) for all paired browsers!
+  const amyBoxPull = await http("GET", "/box/rooms", { credential: claimed.data.boxToken });
+  assert.equal(amyBoxPull.status, 200);
+  assert.equal(amyBoxPull.data.rooms[0].ended, true);
+});
+
+test("0.9.33 Web UI invariants: Remove from sidebar, host-only End room, archive banner, #claim= sync", () => {
+  const roomHtml = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
+  assert.ok(roomHtml.includes("Remove from sidebar"), "Remove room should be renamed to Remove from sidebar");
+  assert.ok(roomHtml.includes('id="btn-end-room"') && roomHtml.includes("End room"), "host-only End room menu item must exist");
+  assert.ok(roomHtml.includes('id="end-banner"'), "ended archive banner must exist");
+  assert.ok(roomHtml.includes("/v1/box/claim"), "room.html must redeem one-time #claim= tickets");
+  assert.ok(!roomHtml.includes("btn-cloud-menu"), "duplicate Connect cloud agent menu item must stay removed");
+});

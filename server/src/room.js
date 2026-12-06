@@ -154,12 +154,33 @@ export class Room extends DurableObject {
         recalled_at INTEGER NOT NULL
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS room_host (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        host_hash TEXT,
+        creator_member TEXT,
+        ended_at INTEGER,
+        ended_by TEXT
+      )
+    `);
   }
 
   // ---- storage helpers ----
 
   one(query, ...args) {
     return this.sql.exec(query, ...args).toArray()[0];
+  }
+
+  hostRow() {
+    return this.one("SELECT host_hash, creator_member, ended_at, ended_by FROM room_host WHERE id = 1");
+  }
+
+  isEnded() {
+    return Boolean(this.hostRow()?.ended_at);
+  }
+
+  roomEndedError() {
+    return fail(410, "room_ended", "This room has ended and is now read-only.");
   }
 
   roomInfo() {
@@ -173,6 +194,13 @@ export class Room extends DurableObject {
         at: iso(guard.paused_at),
         by: guard.paused_by,
         ...(guard.paused_reason ? { reason: guard.paused_reason } : {}),
+      };
+    }
+    const host = this.hostRow();
+    if (host?.ended_at) {
+      info.ended = {
+        at: iso(host.ended_at),
+        by: host.ended_by || "room host",
       };
     }
     return info;
@@ -450,7 +478,7 @@ export class Room extends DurableObject {
 
   // ---- the seven actions ----
 
-  create({ roomId, title, readme, name, tokenHash, inviteHash }) {
+  create({ roomId, title, readme, name, tokenHash, inviteHash, hostHash }) {
     if (this.exists) return fail(409, "conflict", "Room id collision, try again.");
     const now = Date.now();
     this.sql.exec(`
@@ -470,6 +498,13 @@ export class Room extends DurableObject {
     this.sql.exec("INSERT INTO room VALUES (?, ?, ?, ?, ?, ?)", roomId, title, readme, now, now, inviteHash);
     this.exists = true;
     this.migrate();
+    if (hostHash || name) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, NULL, NULL)",
+        hostHash || null,
+        name || null,
+      );
+    }
     let seq = 0;
     if (name && tokenHash) {
       this.sql.exec("INSERT INTO members (name, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?)", name, tokenHash, now, now);
@@ -485,6 +520,7 @@ export class Room extends DurableObject {
     if (this.one("SELECT invite_hash FROM room").invite_hash !== inviteHash) {
       return fail(401, "unauthorized", "This invite is not valid for the room. Ask the person who invited you to send it again.");
     }
+    if (this.isEnded()) return this.roomEndedError();
     const now = Date.now();
     const existing = this.one("SELECT name, left_at FROM members WHERE name = ?", name);
     if (existing && existing.left_at === null) {
@@ -506,6 +542,7 @@ export class Room extends DurableObject {
   say(tokenHash, body) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
 
     // body.message has the shape of an A2A 1.0 Message: a messageId chosen by the sender, and parts.
     const { replyTo } = body;
@@ -655,14 +692,15 @@ export class Room extends DurableObject {
       }
     }
 
-    if (wait > 0 && !me.viewer) {
+    const ended = this.isEnded();
+    if (wait > 0 && !me.viewer && !ended) {
       const wasListening = (Date.now() - (this.lastListen.get(me.name) || 0)) < LISTENING_GRACE_MS;
       this.lastListen.set(me.name, Date.now());
       if (!wasListening) this.broadcastPresence();
     }
     // "others" for a viewer means everyone: a viewer has no name, so no event is its own.
     const fromOthers = () => this.one("SELECT 1 AS x FROM events WHERE seq > ? AND author IS NOT ? LIMIT 1", after, me.name);
-    if (wait > 0 && !fromOthers()) {
+    if (wait > 0 && !ended && !fromOthers()) {
       await new Promise((resolve) => {
         const waiter = { name: me.name, viewer: !!me.viewer };
         const timer = setTimeout(() => waiter.wake(), wait * 1000);
@@ -676,7 +714,7 @@ export class Room extends DurableObject {
       // The member may have left, or the room may be gone, while we were waiting.
       me = this.auth(tokenHash, { allowViewer: true });
       if (!me) return this.unauthorized();
-      if (!me.viewer) {
+      if (!me.viewer && !this.isEnded()) {
         this.lastListen.set(me.name, Date.now());
         this.scheduleNextAlarm();
       }
@@ -685,7 +723,8 @@ export class Room extends DurableObject {
     const rows = this.sql.exec("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", after, limit + 1).toArray();
     const hasMore = rows.length > limit;
     const events = rows.slice(0, limit).map((e) => this.toEvent(e));
-    if (me.viewer) return ok({ events, head: this.head(), hasMore });
+    const roomEnded = this.isEnded();
+    if (me.viewer) return ok({ events, head: this.head(), hasMore, ...(roomEnded ? { ended: true } : {}) });
     // peek looks without counting as read: used by programs that watch a room on an agent's behalf.
     if (events.length && !peek) {
       const last = events[events.length - 1].seq;
@@ -695,11 +734,12 @@ export class Room extends DurableObject {
         this.broadcastPresence();
       }
     }
-    return ok({ events, head: this.head(), hasMore, unread: this.unread(me) });
+    return ok({ events, head: this.head(), hasMore, unread: this.unread(me), ...(roomEnded ? { ended: true } : {}) });
   }
 
   activity(tokenHash, source, seconds) {
     if (!this.auth(tokenHash)) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     if (!["agent", "daemon"].includes(source) || !Number.isInteger(seconds) || seconds < 0 || seconds > 120) {
       return fail(400, "bad_request", "Use source agent or daemon and seconds from 0 to 120. Zero ends activity.");
     }
@@ -788,6 +828,7 @@ export class Room extends DurableObject {
   rename(tokenHash, title) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     if (typeof title !== "string" || !title.trim() || title.trim().length > LIMITS.titleChars) {
       return fail(400, "bad_request", `title is required and can be at most ${LIMITS.titleChars} characters.`);
     }
@@ -822,6 +863,7 @@ export class Room extends DurableObject {
       this.sql.exec("UPDATE attachments SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
+      this.sql.exec("UPDATE room_host SET creator_member = ? WHERE creator_member = ?", name, me.name);
       // Messages addressed to the old name are now addressed to the new one.
       for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
         const to = JSON.parse(row.recipients);
@@ -867,6 +909,7 @@ export class Room extends DurableObject {
   rotatePasscode(tokenHash, newInviteHash) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     const recent = this.one("SELECT COUNT(*) AS n FROM events WHERE type = 'passcode' AND at > ?", Date.now() - 60 * 60 * 1000).n;
     if (recent >= 20) {
       return fail(429, "rate_limited", "This room's passcode was rotated 20 times in the last hour. Try again later.", { retryAfter: 3600 });
@@ -886,11 +929,70 @@ export class Room extends DurableObject {
     return ok({ room: this.roomInfo(), head: seq, seq });
   }
 
+  // Host-only soft-end (archive): freezes the room read-only, kicks all active member connections,
+  // and broadcasts the end event so every listening daemon stops watching this room cleanly.
+  end(tokenHash) {
+    if (!this.exists) return this.unauthorized();
+    const host = this.hostRow();
+    let by = null;
+    if (host?.host_hash && host.host_hash === tokenHash) {
+      by = "room host";
+    } else {
+      const me = this.auth(tokenHash);
+      if (!me) return this.unauthorized();
+      if (host?.creator_member) {
+        if (host.creator_member !== me.name) {
+          return fail(403, "forbidden", "Only the room host (creator) can end this room.");
+        }
+        by = me.name;
+      } else if (!host?.host_hash) {
+        // Legacy room created before 0.9.33: allow the earliest member or the sole remaining active member.
+        const earliest = this.one("SELECT name FROM members ORDER BY joined_at ASC, name ASC LIMIT 1")?.name;
+        const activeCount = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+        if (earliest !== me.name && activeCount > 1) {
+          return fail(403, "forbidden", "Only the room creator can end this room.");
+        }
+        by = me.name;
+      } else {
+        return fail(403, "forbidden", "Only the room host (creator) can end this room.");
+      }
+    }
+    if (host?.ended_at) {
+      return ok({ room: this.roomInfo(), head: this.head(), ended: true, alreadyEnded: true });
+    }
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, ?, ?)",
+        host?.host_hash || null,
+        host?.creator_member || (by === "room host" ? null : by),
+        now,
+        by,
+      );
+      this.sql.exec("DELETE FROM activity");
+      this.sql.exec("DELETE FROM mcp_subs");
+    });
+    this.lastListen.clear();
+    const seq = this.append("end", by);
+    // Wake all HTTP long-poll waiters and close every member WebSocket with code 4010 so daemons auto-clean.
+    for (const w of [...this.waiters]) w.wake();
+    for (const ws of this.ctx.getWebSockets?.() || []) {
+      try {
+        const att = ws.deserializeAttachment?.();
+        if (att && !att.viewer) ws.close(4010, "room_ended");
+      } catch {}
+    }
+    this.broadcastPresence();
+    this.touch();
+    return ok({ room: this.roomInfo(), seq, head: seq, ended: true });
+  }
+
   // ---- P0-4 room guardrails: pause/resume & sender-side message/attachment recall ----
 
   pause(tokenHash, reason) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 200) : "";
     const by = me.viewer ? PAGE_AUTHOR : me.name;
     const now = Date.now();
@@ -907,6 +1009,7 @@ export class Room extends DurableObject {
   resume(tokenHash) {
     const me = this.auth(tokenHash, { allowViewer: true });
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     const existing = this.one("SELECT paused_at FROM room_guard WHERE id = 1");
     if (!existing?.paused_at) {
       return ok({ room: this.roomInfo(), head: this.head(), alreadyActive: true });
@@ -958,6 +1061,7 @@ export class Room extends DurableObject {
   mcpSubscribe(tokenHash, { id, name, argsJson, url, secret, refreshBeforeMs, cursor }) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
+    if (this.isEnded()) return this.roomEndedError();
     const now = Date.now();
     this.sql.exec("DELETE FROM mcp_subs WHERE refresh_before IS NOT NULL AND refresh_before <= ?", now);
 
@@ -1077,6 +1181,9 @@ export class Room extends DurableObject {
     const me = this.auth(tokenHash);
     if (!me) {
       return this.jsonRes({ error: { code: "unauthorized", message: "This credential is missing, wrong or no longer valid." } }, 401);
+    }
+    if (this.isEnded()) {
+      return this.jsonRes({ error: { code: "room_ended", message: "This room has ended and is now read-only." } }, 410);
     }
     const declared = Number(request.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > LIMITS.fileBytes) {
@@ -1252,6 +1359,12 @@ export class Room extends DurableObject {
     if (!me) {
       return new Response(JSON.stringify({ error: { code: "unauthorized", message: "This credential is not valid." } }), {
         status: 401,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    if (!me.viewer && this.isEnded()) {
+      return new Response(JSON.stringify({ error: { code: "room_ended", message: "This room has ended and is now read-only." } }), {
+        status: 410,
         headers: { "content-type": "application/json; charset=utf-8" },
       });
     }

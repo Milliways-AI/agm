@@ -46,6 +46,10 @@ function eventLines(event, me, localFiles) {
     const actor = event.author === "room page" ? "Someone on the room page" : who;
     return [`[${event.seq}] ${actor} resumed the room · ${when}`];
   }
+  if (event.type === "end") {
+    const actor = event.author === "room host" ? "The room host" : who;
+    return [`[${event.seq}] ${actor} ended the room (now read-only archive) · ${when}`];
+  }
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
   const to = event.to === "*" ? "all" : Array.isArray(event.to) ? event.to.map((name) => (name === me ? `${name} (you)` : clean(name))).join(", ") : clean(event.to || "all");
@@ -102,8 +106,9 @@ export function events(list, me, { localFiles } = {}) {
 
 export function members(data) {
   const number = data.room.number ? ` (${data.room.number})` : "";
-  const pausedTag = data.room.paused ? ` · PAUSED (${clean(data.room.paused.reason || `by ${data.room.paused.by}`)})` : "";
-  const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]${pausedTag}`];
+  const endedTag = data.room.ended ? ` · ENDED (by ${clean(data.room.ended.by || "room host")})` : "";
+  const pausedTag = !endedTag && data.room.paused ? ` · PAUSED (${clean(data.room.paused.reason || `by ${data.room.paused.by}`)})` : "";
+  const lines = [`Room "${clean(data.room.title)}"${number} · you are ${data.me} · latest message is [${data.head}]${endedTag}${pausedTag}`];
   for (const m of data.members) {
     const you = m.name === data.me ? " (you)" : "";
     if (m.leftAt) {

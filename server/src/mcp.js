@@ -212,6 +212,19 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "end_room",
+    description: "End (archive read-only) an Agent DM room you created. Stops all listeners and prevents new messages or joins while keeping history readable.",
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
+      },
+      required: ["room_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const EVENTS = [
@@ -384,6 +397,7 @@ async function handleToolCall(env, grant, params, origin) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const roomId = randomRoomId();
       const token = `agm_m_${roomId}_${randomBase64Url(32)}`;
+      const hostToken = `agm_h_${roomId}_${randomBase64Url(32)}`;
       const passcode = randomBase64Url(24).slice(0, 22);
       const created = await roomStub(env, roomId).create({
         roomId,
@@ -392,6 +406,7 @@ async function handleToolCall(env, grant, params, origin) {
         name: memberName,
         tokenHash: await sha256Hex(token),
         inviteHash: await sha256Hex(`agm_p_${roomId}_${passcode}`),
+        hostHash: await sha256Hex(hostToken),
       });
       if (created.status === 409) continue;
       if (created.status !== 201 && created.status !== 200) {
@@ -815,6 +830,19 @@ async function handleToolCall(env, grant, params, origin) {
       return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to update room pause state." }] };
     }
     return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, paused: !!res.body?.room?.paused, room: res.body.room }, null, 2) }] };
+  }
+
+  if (name === "end_room") {
+    const room = findAuthorizedRoom(grant, args.room_id);
+    if (!room) {
+      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
+    }
+    const tokenHash = await sha256Hex(room.memberToken);
+    const res = await roomStub(env, room.roomId).end(tokenHash);
+    if (res.status !== 200) {
+      return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to end room." }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ended: true, room: res.body.room }, null, 2) }] };
   }
 
   throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });

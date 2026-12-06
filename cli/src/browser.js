@@ -1,5 +1,9 @@
-// Desktop browser sidebar sync: always opens the OS default browser without guessing or probing browser apps.
+// Desktop browser sidebar sync + personal cloud RoomBox sync (zero-account, one-time claim tickets).
+// Always opens the OS default browser without guessing or probing browser apps.
 import { spawn } from "node:child_process";
+import os from "node:os";
+import { call } from "./api.js";
+import { load, save } from "./state.js";
 
 export function browserPlatform() {
   return process.env.AGM_BROWSER_PLATFORM || process.platform;
@@ -38,25 +42,37 @@ export function openBrowserSyncUrl(syncUrl, { background = false } = {}) {
   return { opened: false };
 }
 
-export function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin = null, removed = [], noOpen = false, explicit = false } = {}) {
+function collectBuckets(state, { as, targetOrigin = null, removed = [] } = {}) {
   const profileNames = as ? [as] : Object.keys(state.profiles || {});
   const byOrigin = new Map();
-  const seen = new Set();
+  const seen = new Map();
   const normTargetOrigin = targetOrigin ? targetOrigin.replace(/\/+$/, "").toLowerCase() : null;
+
   const addRoom = (room, isCurrent) => {
-    const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
+    const m = /^(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
     if (!m) return;
     const origin = m[1].replace(/\/+$/, "");
     const originKey = origin.toLowerCase();
     if (normTargetOrigin && originKey !== normTargetOrigin) return;
-    const key = `${originKey}:${room.id}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
-    const entry = { id: room.id, number: m[2], pwd: m[3], title: room.title || m[2] };
+    const dedupeKey = `${originKey}:${room.id}`;
+    if (seen.has(dedupeKey)) {
+      const existing = seen.get(dedupeKey);
+      if (!existing.hostToken && room.hostToken) existing.hostToken = room.hostToken;
+      return;
+    }
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, originKey, rooms: [], removed: [] });
+    const entry = {
+      id: room.id,
+      number: m[2],
+      pwd: m[3],
+      title: room.title || m[2],
+      ...(room.hostToken ? { hostToken: room.hostToken } : {}),
+    };
+    seen.set(dedupeKey, entry);
     if (isCurrent) byOrigin.get(originKey).rooms.unshift(entry);
     else byOrigin.get(originKey).rooms.push(entry);
   };
+
   for (const name of profileNames) {
     const profile = state.profiles?.[name];
     if (!profile) continue;
@@ -69,9 +85,106 @@ export function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin
     const origin = item.origin.replace(/\/+$/, "");
     const originKey = origin.toLowerCase();
     if (normTargetOrigin && originKey !== normTargetOrigin) continue;
-    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, rooms: [], removed: [] });
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, originKey, rooms: [], removed: [] });
     byOrigin.get(originKey).removed.push(item.id);
   }
+  return byOrigin;
+}
+
+// Lazily creates a personal cloud RoomBox for an origin, pushes all local rooms (+ hostTokens),
+// and optionally mints short-lived single-use claim tickets for auto-open and human-clickable Room Browser links.
+export async function syncCloudRoomBox(
+  state,
+  { as, focusRoomId = null, targetOrigin = null, unhideIds = [], endedRoom = null, mintAutoTicket = false, mintClickTicket = false } = {},
+) {
+  const byOrigin = collectBuckets(state, { as, targetOrigin });
+  if (endedRoom?.origin && endedRoom?.number && endedRoom?.pwd) {
+    const origin = endedRoom.origin.replace(/\/+$/, "");
+    const originKey = origin.toLowerCase();
+    if (!byOrigin.has(originKey)) byOrigin.set(originKey, { origin, originKey, rooms: [], removed: [] });
+    const bucket = byOrigin.get(originKey);
+    const existing = bucket.rooms.find((r) => r.id === endedRoom.id);
+    if (existing) existing.ended = true;
+    else bucket.rooms.unshift({ id: endedRoom.id, number: endedRoom.number, pwd: endedRoom.pwd, title: endedRoom.title, hostToken: endedRoom.hostToken, ended: true });
+  }
+  const results = [];
+  for (const bucket of byOrigin.values()) {
+    const api = `${bucket.origin}/v1`;
+    try {
+      const fresh = load();
+      fresh.syncBoxes ||= {};
+      let box = fresh.syncBoxes[bucket.originKey];
+      if (!box?.boxToken) {
+        const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
+        if (!created?.boxToken) continue;
+        box = { boxId: created.boxId, boxToken: created.boxToken };
+        fresh.syncBoxes[bucket.originKey] = box;
+        save(fresh);
+      }
+      if (focusRoomId) {
+        const idx = bucket.rooms.findIndex((r) => r.id === focusRoomId);
+        if (idx > 0) {
+          const [focused] = bucket.rooms.splice(idx, 1);
+          bucket.rooms.unshift(focused);
+        }
+      }
+      const mergePayload = {
+        rooms: bucket.rooms.map((r) => ({
+          number: r.number,
+          pwd: r.pwd,
+          title: r.title,
+          ...(r.hostToken ? { hostToken: r.hostToken } : {}),
+          ...(r.ended ? { ended: true } : {}),
+        })),
+        ...(focusRoomId ? { focusKey: focusRoomId } : {}),
+        ...(unhideIds.length ? { unhideKeys: unhideIds } : {}),
+      };
+      let merged;
+      try {
+        merged = await call(api, "POST", "/box/rooms/merge", { credential: box.boxToken, body: mergePayload, timeoutSeconds: 8 });
+      } catch (err) {
+        if (err?.status === 401) {
+          // Box token invalidated or expired after 180d idle; transparently recreate a fresh box.
+          const created = await call(api, "POST", "/box", { body: { label: `cli:${os.hostname()}` }, timeoutSeconds: 8 });
+          if (!created?.boxToken) continue;
+          box = { boxId: created.boxId, boxToken: created.boxToken };
+          const latest = load();
+          latest.syncBoxes ||= {};
+          latest.syncBoxes[bucket.originKey] = box;
+          save(latest);
+          merged = await call(api, "POST", "/box/rooms/merge", { credential: box.boxToken, body: mergePayload, timeoutSeconds: 8 });
+        } else {
+          throw err;
+        }
+      }
+      const focus = (focusRoomId && bucket.rooms.find((r) => r.id === focusRoomId)) || bucket.rooms[0] || null;
+      const baseFocusUrl = focus ? `${bucket.origin}/${focus.number}?pwd=${focus.pwd}` : `${bucket.origin}/room`;
+      let autoUrl = null;
+      let clickUrl = null;
+      if (mintAutoTicket) {
+        const t = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 120_000 }, timeoutSeconds: 6 });
+        if (t?.ticket) autoUrl = `${baseFocusUrl}#claim=${t.ticket}`;
+      }
+      if (mintClickTicket) {
+        const t = await call(api, "POST", "/box/claim-ticket", { credential: box.boxToken, body: { ttlMs: 600_000 }, timeoutSeconds: 6 });
+        if (t?.ticket) clickUrl = `${baseFocusUrl}#claim=${t.ticket}`;
+      }
+      results.push({
+        origin: bucket.origin,
+        boxId: box.boxId,
+        rooms: merged?.rooms || bucket.rooms,
+        autoUrl,
+        clickUrl,
+      });
+    } catch {
+      // Best effort: never block room operations if cloud sync is unreachable or server is older.
+    }
+  }
+  return results;
+}
+
+export function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin = null, removed = [], noOpen = false, explicit = false, overrideUrls = null } = {}) {
+  const byOrigin = collectBuckets(state, { as, targetOrigin, removed });
   const results = [];
   const shouldOpen = !noOpen && (explicit ? !process.env.AGM_NO_BROWSER : !isHeadlessDesktop());
   for (const bucket of byOrigin.values()) {
@@ -87,17 +200,18 @@ export function syncBrowserSidebar(state, { as, focusRoomId = null, targetOrigin
       ...bucket.removed.map((id) => `-${id}`),
     ];
     if (!lines.length) continue;
-    const url = `${bucket.origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
+    const syncUrl = `${bucket.origin}/room#sync=${Buffer.from(lines.join("\n"), "utf8").toString("base64url")}`;
+    const openUrl = (overrideUrls && overrideUrls.get(bucket.originKey)) || syncUrl;
     let opened = false;
     if (shouldOpen) {
       try {
-        const res = openBrowserSyncUrl(url, { background: !explicit });
+        const res = openBrowserSyncUrl(openUrl, { background: !explicit });
         opened = res.opened;
       } catch {
         // best effort
       }
     }
-    results.push({ origin: bucket.origin, rooms: bucket.rooms, removed: bucket.removed, url, opened });
+    results.push({ origin: bucket.origin, rooms: bucket.rooms, removed: bucket.removed, url: syncUrl, openUrl, opened });
   }
   return results;
 }

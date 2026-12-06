@@ -195,7 +195,7 @@ test("without --as an agent is named after its human, computer and agent program
   const codexName = /You are (amy-[a-z0-9-]+-codex)\./.exec(asCodex.out)?.[1];
   try {
     assert.ok(codexName, asCodex.out);
-    assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: reply to your human[\s\S]*Room link[\s\S]*:\nhttps?:\/\/\S+\?pwd=/); // agm says hello, shows the room and hands over the page for the human
+    assert.match(asCodex.out, /joined the room[\s\S]*Hello, I am Amy's Codex agent\.[\s\S]*One step left: reply to your human[\s\S]*Room browser[\s\S]*:\nhttps?:\/\/\S+\?pwd=/); // agm says hello, shows the room and hands over the personal room browser link for the human
     assert.match((await claude.run("join", link)).out, /You are amy-[a-z0-9-]+-claude\./);
     assert.match((await agent(undefined, { AGM_HUMAN: "Amy", ANTIGRAVITY_AGENT: "1" }).run("join", link)).out, /You are amy-[a-z0-9-]+-antigravity\./);
     assert.match((await codex.run("who")).out, /-codex \(you\)/);
@@ -2253,11 +2253,16 @@ test("0.9.30: macOS default-browser sync never calls osascript, opens at most 1 
   assert.equal(readIf(osaLog), "", "osascript must NEVER be invoked (no Choose Application Chrome popup)");
   const callsAfterOpen = readIf(openLog).trim().split("\n").filter(Boolean);
   assert.equal(callsAfterOpen.length, 1, `expected exactly 1 default-browser open call, got:\n${callsAfterOpen.join("\n")}`);
-  assert.match(callsAfterOpen[0], /^-g https?:\/\/[^\s]+\/room#sync=/);
-  const syncB64 = callsAfterOpen[0].split("#sync=")[1].trim();
-  const syncLines = Buffer.from(syncB64, "base64url").toString("utf8").split("\n").filter(Boolean);
-  assert.ok(syncLines[0].startsWith(`${newNum}?pwd=`), `expected new room ${newNum} first in #sync=, got:\n${syncLines.join("\n")}`);
-  assert.ok(syncLines.some((l) => l.startsWith(`${oldNum}?pwd=`)), `expected old room ${oldNum} also synced in sidebar`);
+  assert.match(callsAfterOpen[0], new RegExp(`^-g https?://[^\\s]+/${newNum}\\?pwd=[A-Za-z0-9_-]+#claim=agm_t_bx`));
+  // Redeeming the opened #claim= ticket confirms BOTH new room (first) and old room are synced in the cloud RoomBox.
+  const openTicket = callsAfterOpen[0].split("#claim=")[1].trim();
+  const claimedOpen = await fetch(`${API}/box/claim`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ticket: openTicket }),
+  }).then((r) => r.json());
+  assert.equal(claimedOpen.rooms[0].number, newNum, `expected new room ${newNum} first in synced RoomBox`);
+  assert.ok(claimedOpen.rooms.some((r) => r.number === oldNum), `expected old room ${oldNum} also synced in RoomBox`);
 
   // 2) Leaving and rotating must NOT open any browser tabs
   const rotated = await macAgent.run("rotate", "--as", "haitao-old-codex");
