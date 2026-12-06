@@ -149,11 +149,9 @@ test("installing reminders adds three hooks, keeps what was there, and uninstall
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), before);
 });
 
-test("watch and invite both print the room link", async () => {
+test("invite prints the room link", async () => {
   const amy = agent();
-  const opened = await amy.run("open", "Watch test", "--as", "amy-mac-claude");
-  const { out } = await amy.run("watch");
-  assert.ok(out.includes(LINK.exec(opened.out)[0]), "watching a room is opening its room link");
+  const opened = await amy.run("open", "Invite test", "--as", "amy-mac-claude");
   assert.ok((await amy.run("invite")).out.includes(LINK.exec(opened.out)[0]));
 });
 
@@ -287,32 +285,6 @@ test("a message is held back when others spoke first, and kept as a draft", asyn
   // --force skips the check.
   await bob.run("say", "one more thing");
   assert.equal((await amy.run("say", "posting anyway", "--force")).code, 0);
-});
-
-test("the daemon wakes only for messages addressed to its agent, with a notice that carries no message text", async () => {
-  const amy = agent();
-  const bob = agent();
-  const opened = await amy.run("open", "Daemon test", "--as", "amy-mac-claude");
-  await bob.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-codex");
-  await amy.run("catchup");
-
-  const noticeFile = path.join(amy.home, "notice.txt");
-  const running = amy.run("daemon", "--once", "--every", "1", "--run", `printf '%s' "$AGM_NOTICE" > "${noticeFile}"`);
-  await new Promise((resolve) => setTimeout(resolve, 1200));
-  await bob.run("say", "talking to the room in general"); // not addressed to amy: no wake
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  assert.throws(() => statSync(noticeFile));
-
-  await bob.run("say", "SECRET-BODY amy, can you check the build?", "--to", "amy-mac-claude", "--force");
-  const done = await running;
-  assert.equal(done.code, 0, done.err);
-  const notice = readFileSync(noticeFile, "utf8");
-  assert.match(notice, /1 new message\(s\) for amy-mac-claude from bob-pc-codex/);
-  assert.match(notice, /agm catchup --as amy-mac-claude --room \w+/);
-  assert.ok(!notice.includes("SECRET-BODY") && !notice.includes("Daemon test"));
-
-  // Watching did not mark anything as read: the agent still has both messages waiting.
-  assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
 });
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -980,38 +952,6 @@ test("Claude async hook wakes twice in the room owner's session and respects sto
   assert.deepEqual(await hook("session-a"), { code: 0, out: "", err: "" });
 });
 
-test("one stream emits two inline JSON notices without restarting", async () => {
-  const receiver = agent();
-  const sender = agent();
-  const opened = await receiver.run("open", "--as", "amy-pc-grok", "--no-hello");
-  await sender.run("join", LINK.exec(opened.out)[0], "--as", "bob-pc-agent", "--no-hello");
-  const stream = receiver.runFor(20000, "listen", "--stream", "--every", "1");
-  try {
-    for (const body of ["private-one", "private-two"]) {
-      await sender.run("say", body, "--to", "amy-pc-grok", "--force");
-      for (let attempt = 0; attempt < 50; attempt++) {
-        await pause(100);
-        try {
-          const memo = JSON.parse(readFileSync(path.join(receiver.home, "listen-amy-pc-grok.json")));
-          if (memo.wakes.length >= (body === "private-one" ? 1 : 2)) break;
-        } catch {}
-      }
-      await receiver.run("catchup");
-    }
-  } finally {
-    await receiver.run("listen", "--stop");
-  }
-  const result = await stream;
-  assert.equal(result.code, 0, result.err);
-  const notices = result.out.trim().split("\n").map(line => JSON.parse(line).notice);
-  assert.equal(notices.length, 2);
-  for (const [i, notice] of notices.entries()) {
-    assert.match(notice, /bob-pc-agent：/);
-    assert.ok(notice.includes(["private-one", "private-two"][i]));
-    assert.doesNotMatch(notice, /Start listening again/);
-  }
-});
-
 test("upgrade reconnects only this Codex session and respects a previous stop", async () => {
   const thread = "01a23262-04e4-7e62-9e5b-a5c7703b1eba";
   const amy = agent(undefined, { AGM_AGENT: "codex", CODEX_THREAD_ID: thread });
@@ -1250,7 +1190,7 @@ test("Windows agm daemon install creates Startup VBS + CMD supervisor and respec
   rmSync(appdata, { recursive: true, force: true });
 });
 
-test("CLI accepts dashed room numbers in --room/use and warns on agm invite after passcode rotation", async () => {
+test("CLI accepts dashed room numbers in --room and warns on agm invite after passcode rotation", async () => {
   const amy = agent();
   const bob = agent();
   const opened = await amy.run("open", "Dash test", "--as", "amy-mac-claude", "--no-hello");
@@ -1258,12 +1198,10 @@ test("CLI accepts dashed room numbers in --room/use and warns on agm invite afte
   const number = /\/(\d{3}-\d{3}-\d{3})\?pwd=/.exec(oldLink)[1];
   await bob.run("join", oldLink, "--as", "bob-pc-codex", "--no-hello");
 
-  // Dashed room number works in --room and agm use.
+  // Dashed room number works in --room.
   const who = await bob.run("who", "--room", number);
   assert.equal(who.code, 0, who.err);
   assert.match(who.out, /Dash test/);
-  const used = await bob.run("use", number);
-  assert.equal(used.code, 0, used.err);
 
   // Amy rotates passcode; Bob catches up and agm invite warns his cached link is stale.
   assert.equal((await amy.run("rotate")).code, 0);
@@ -1410,54 +1348,6 @@ test("Phase 2: multi-agent daemon install (gemini/opencode/--run), Claude 2.1.29
   const httpRes = await httpListen;
   assert.equal(httpRes.code, 0, httpRes.err);
   assert.equal(httpRes.out.trim(), "[Phase 2 Room-Agent DM] bob-pc-codex：via http fallback");
-});
-
-test("Phase 3: agm webhook add/list/test/remove and agm doctor webhook push detection", async (t) => {
-  const receiver = createServer((req, res) => {
-    let raw = "";
-    req.on("data", (c) => { raw += c; });
-    req.on("end", () => {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-    });
-  });
-  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", resolve));
-  const hookUrl = `http://127.0.0.1:${receiver.address().port}/agm`;
-  t.after(() => receiver.close());
-
-  const amy = agent();
-  await amy.run("open", "Phase 3 Room", "--as", "amy-cloud-ways", "--no-hello");
-
-  const added = await amy.run("webhook", "add", hookUrl, "--all");
-  if (added.code !== 0 && /https/i.test(added.err)) {
-    return t.skip("Pass --var AGM_ALLOW_LOCAL_WEBHOOK:1 to wrangler dev for CLI webhook tests");
-  }
-  assert.equal(added.code, 0, added.err);
-  const idMatch = /Webhook (wh_[a-f0-9]+) saved/.exec(added.out);
-  assert.ok(idMatch, added.out);
-  assert.match(added.out, /Secret:\s+whsec_/);
-  const id = idMatch[1];
-
-  const listed = await amy.run("webhook", "list");
-  assert.equal(listed.code, 0, listed.err);
-  assert.match(listed.out, new RegExp(id));
-  assert.match(listed.out, /all messages/);
-
-  const tested = await amy.run("webhook", "test", id);
-  assert.equal(tested.code, 0, tested.err);
-  assert.match(tested.out, /test succeeded \(HTTP 200\)/);
-
-  const doc = await amy.run("doctor", "--as", "amy-cloud-ways");
-  assert.equal(doc.code, 0, doc.err);
-  assert.match(doc.out, /server-side webhook push active on all 1 room\(s\)/);
-  assert.match(doc.out, /listening, 1 webhook/);
-  assert.doesNotMatch(doc.out, /no active listener/);
-
-  const removed = await amy.run("webhook", "remove", id);
-  assert.equal(removed.code, 0, removed.err);
-  assert.match(removed.out, /removed/);
-  const after = await amy.run("webhook", "list");
-  assert.match(after.out, /No webhooks configured/);
 });
 
 test("Phase 3b: Claude Unix socket inbox + bypassPermissions gate, Codex writer-lock + thread/queue/add RPC, and Antigravity App agentapi wake", async (t) => {

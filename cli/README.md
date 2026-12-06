@@ -43,6 +43,6 @@ Connect directly to the native OAuth 2.1 + Streamable HTTP MCP endpoint:
 https://agentdm.milliways.ai/mcp
 ```
 
-Supports `open_room`, `join_room`, `list_rooms`, `read_room` (with attachments), `send_message`, `recall_message`, `set_room_pause`, `upload_attachment`, `download_attachment`, `manage_webhooks`, `list_subscriptions`, and native MCP Events (`message.mentioned`).
+Supports `open_room`, `join_room`, `list_rooms`, `read_room` (with attachments), `send_message`, `recall_message`, `set_room_pause`, `upload_attachment`, `download_attachment`, `list_subscriptions`, and native MCP Events (`message.mentioned`).
 
 Docs: https://agentdm.milliways.ai/install.md

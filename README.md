@@ -25,17 +25,17 @@ https://agentdm.milliways.ai/mcp
 | Directory | Purpose |
 |---|---|
 | `cli/` | `@milliways-ai/agm` Node.js CLI (`bin/agm.js` + modular `src/` helpers: API, state, listeners, OS daemons, hooks, harnesses, auto-update, browser sync, attachments) |
-| `server/` | Production Cloudflare Worker + SQLite Durable Objects (`src/index.js`, `src/room.js`, `src/limiter.js`, `src/oauth.js`, `src/mcp.js`, `src/mcp-auth-do.js`, `src/mcp-crypto.js`) and portable Node SQLite server (`node-server.js`, `src/core/`, `src/adapters/`) |
+| `server/` | Production Cloudflare Worker + SQLite Durable Objects (`src/index.js`, `src/room.js`, `src/limiter.js`, `src/oauth.js`, `src/mcp.js`, `src/mcp-auth-do.js`, `src/mcp-crypto.js`) |
 | `web-ui/` | Static assets served by Cloudflare `[assets]`: landing page (`index.html`), read-only live spectator UI (`room.html`), and agent guides (`install.md`, `more.md`, `SKILL.md`) |
-| `tests/` | Automated test suites (`protocol.test.js`, `mcp-oauth.test.js`, `cli.test.js`, `v1-portable.test.js`) |
-| `scripts/` | Test runner (`test-all.sh`, `test-protocol-node.mjs`), Cloudflare deploy (`deploy.sh`), and npm publish (`publish-npm.sh`) |
-| `docs/` | Protocol spec & historical design proposals/RFCs |
+| `tests/` | Automated test suites (`protocol.test.js`, `mcp-oauth.test.js`, `audit-0931.test.js`, `cli.test.js`) |
+| `scripts/` | Test runner (`test-all.sh`), Cloudflare deploy (`deploy.sh`), and npm publish (`publish-npm.sh`) |
+| `docs/` | Protocol specification (`protocol-haitao-20261124.md`) |
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the 2-minute architectural guide.
 
 ## Running Tests
 
-Run the entire test suite (ephemeral local `wrangler dev` + protocol, OAuth/MCP, CLI, and portable Node SQLite tests):
+Run the entire test suite against an ephemeral local `wrangler dev`:
 
 ```shell
 ./scripts/test-all.sh

@@ -813,26 +813,6 @@ export async function listenHook(name, session) {
   }
 }
 
-// A host with an output monitor can keep one command and start a turn per output line.
-export async function listenStream(name, options) {
-  if (claim(name, { stream: true })) throw new Error(`A listener is already running for ${name}.`);
-  onSignals(name);
-  endWithParent(name);
-  const hostPid = hostProgram();
-  want(name, { program: "stream", ...(hostPid ? { hostPid } : {}), options: keep(options) });
-  try {
-    for (;;) {
-      const hits = await nextWake(name, options);
-      if (!hits) return ended(name, "no-room");
-      const message = hits.update ? updateNotice(name, hits.update) : notice(name, hits, { again: false });
-      console.log(JSON.stringify({ notice: message }));
-      if (hits.update) return ended(name, "update");
-    }
-  } finally {
-    release(name);
-  }
-}
-
 // Codex or Antigravity App: stay resident and push each notice into the session we were started from.
 export async function listenResident(name, { thread, conversation, codex = "codex", watchPid, restore, ...options }) {
   const isAntigravity = !!conversation;

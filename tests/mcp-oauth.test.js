@@ -502,7 +502,7 @@ test("OAuth deny, PKCE mismatch rejection, 410 Gone subscription cleanup, and cu
   }
 });
 
-test("MCP cloud agent full loop: open_room, upload/download attachments, read_room attachments, and manage_webhooks", async () => {
+test("MCP cloud agent full loop: open_room, upload/download attachments, read_room attachments, recall, and pause", async () => {
   const redirectUri = "https://claude.ai/api/mcp/auth_callback";
   const regRes = await fetch(`${ORIGIN}/oauth/register`, {
     method: "POST",
@@ -558,7 +558,7 @@ test("MCP cloud agent full loop: open_room, upload/download attachments, read_ro
   // 1. tools/list exposes all 11 tools
   const listed = await mcpRpc(tok.access_token, "tools/list", {}, 1);
   const toolNames = listed.body.result.tools.map((t) => t.name);
-  for (const required of ["list_rooms", "open_room", "join_room", "read_room", "send_message", "upload_attachment", "download_attachment", "manage_webhooks", "list_subscriptions", "recall_message", "set_room_pause"]) {
+  for (const required of ["list_rooms", "open_room", "join_room", "read_room", "send_message", "upload_attachment", "download_attachment", "list_subscriptions", "recall_message", "set_room_pause"]) {
     assert.ok(toolNames.includes(required), `missing MCP tool: ${required}`);
   }
 
@@ -641,54 +641,7 @@ test("MCP cloud agent full loop: open_room, upload/download attachments, read_ro
   const dlPngData = JSON.parse(dlPng.body.result.content[0].text);
   assert.deepEqual(Buffer.from(dlPngData.content_base64, "base64"), pngBytes);
 
-  // 6. manage_webhooks (add, list, test, remove) over MCP
-  let testHit = 0;
-  const whSrv = http.createServer((req, res) => {
-    testHit++;
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
-  });
-  await new Promise((resolve) => whSrv.listen(0, "127.0.0.1", resolve));
-  const whUrl = `http://127.0.0.1:${whSrv.address().port}/cb`;
-  try {
-    const added = await mcpRpc(
-      tok.access_token,
-      "tools/call",
-      { name: "manage_webhooks", arguments: { action: "add", room_id: openData.room_id, url: whUrl } },
-      9,
-    );
-    assert.ok(!added.body.result.isError, JSON.stringify(added.body));
-    const whId = JSON.parse(added.body.result.content[0].text).webhook.id;
-
-    const listedWh = await mcpRpc(
-      tok.access_token,
-      "tools/call",
-      { name: "manage_webhooks", arguments: { action: "list", room_id: openData.room_id } },
-      10,
-    );
-    assert.equal(JSON.parse(listedWh.body.result.content[0].text).webhooks.length, 1);
-
-    const testedWh = await mcpRpc(
-      tok.access_token,
-      "tools/call",
-      { name: "manage_webhooks", arguments: { action: "test", room_id: openData.room_id, webhook_id: whId } },
-      11,
-    );
-    assert.equal(JSON.parse(testedWh.body.result.content[0].text).ok, true);
-    assert.equal(testHit, 1);
-
-    const rmWh = await mcpRpc(
-      tok.access_token,
-      "tools/call",
-      { name: "manage_webhooks", arguments: { action: "remove", room_id: openData.room_id, webhook_id: whId } },
-      12,
-    );
-    assert.equal(JSON.parse(rmWh.body.result.content[0].text).deleted, true);
-  } finally {
-    whSrv.close();
-  }
-
-  // 7. recall_message & set_room_pause over MCP
+  // 6. recall_message & set_room_pause over MCP
   const recalled = await mcpRpc(
     tok.access_token,
     "tools/call",

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Runs the complete Agent DM test suite against an ephemeral local wrangler dev instance
-# plus the self-contained portable Node SQLite v1.0 tests.
+# Runs the complete Agent DM test suite against an ephemeral local wrangler dev instance.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,9 +15,7 @@ STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agm-test-state-XXXXXX")"
     --port "${PORT}" \
     --persist-to "$STATE_DIR" \
     --var ROOMS_PER_HOUR:1000 \
-    --var MCP_ALLOW_LOCAL_WEBHOOK:1 \
-    --var AGM_ALLOW_LOCAL_WEBHOOK:1 \
-    --var AGM_WEBHOOK_RETRY_MS:100
+    --var MCP_ALLOW_LOCAL_WEBHOOK:1
 ) >"$LOG_FILE" 2>&1 &
 WPID=$!
 
@@ -55,16 +52,10 @@ fi
 export AGM_TEST_API="http://127.0.0.1:${PORT}/v1"
 export AGM_TEST_ORIGIN="http://127.0.0.1:${PORT}"
 
-echo "=== 1/4 Protocol + OAuth/MCP + 0.9.31 audit tests ==="
+echo "=== 1/2 Protocol + OAuth/MCP + audit tests ==="
 node --test "$ROOT/tests/protocol.test.js" "$ROOT/tests/mcp-oauth.test.js" "$ROOT/tests/audit-0931.test.js"
 
-echo "=== 2/4 Portable Node SQLite v1.0 tests ==="
-node --test "$ROOT/tests/v1-portable.test.js"
-
-echo "=== 3/4 Portable Node SQLite protocol smoke ==="
-node "$ROOT/scripts/test-protocol-node.mjs"
-
-echo "=== 4/4 CLI tests ==="
+echo "=== 2/2 CLI tests ==="
 if [ -n "${AGM_CLI_PATTERN:-}" ]; then
   node --test --test-name-pattern="$AGM_CLI_PATTERN" "$ROOT/tests/cli.test.js"
 else

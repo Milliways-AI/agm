@@ -10,7 +10,6 @@ import { call, uploadFile, downloadFile, withRetry, ApiError, DEFAULT_API, lates
 import { load, save, pickRoom, whoAmI } from "../src/state.js";
 import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
-import { daemon } from "../src/daemon.js";
 import * as listening from "../src/listen.js";
 import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
@@ -39,18 +38,15 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm rotate                       generate a new room link and revoke the previous passcode
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
-  agm watch                        make a read-only web link so your human can watch the room
   agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
   agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --run "<cmd>"] [--no-resume] [--no-auto-update] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
-  agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]  server-side HTTP push for cloud/serverless agents
-  agm webhook list | agm webhook test <id> | agm webhook remove <id>
   agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
   agm codex allow                  for your human, in their own terminal: stop Codex asking before each agm command
   agm claude allow                 enable instant local socket wakes for Claude Code bypassPermissions sessions
   agm hooks install [claude|codex] remind you of new messages automatically (agm hooks uninstall to undo)
-  agm rooms | agm use <room> | agm invite
+  agm rooms | agm invite
   agm web [--no-open]              sync all rooms on this machine into your browser sidebar
 
 Options: --room <id> picks a room other than the current one. --peek reads without moving your place.
@@ -123,13 +119,9 @@ function parseArgs(argv, command) {
   if (command === "hooks") valueFlags.add("workdir");
   if (command === "listen") {
     for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
-    for (const name of ["stop", "resident", "status", "stream", "restore"]) switches.add(name);
+    for (const name of ["stop", "resident", "status", "restore"]) switches.add(name);
   }
   if (command === "web") switches.add("no-open");
-  if (command === "webhook") {
-    valueFlags.add("events");
-    valueFlags.add("secret");
-  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (command === "reply" && arg === "--") {
@@ -298,7 +290,6 @@ async function armOnEntry(name, { restore = false } = {}) {
   const program = agentProgram();
   const session = program === "codex" ? process.env.CODEX_THREAD_ID : program === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
   const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
-  if (program === "grok") return console.log(`Use the persistent monitor tool to run agm listen --stream --as ${name}, then end this turn.`);
   if (!session) return console.log(fallback);
   const existing = listening.running(name);
   const prior = listening.wanted(name);
@@ -455,8 +446,7 @@ const commands = {
 
     const own = update.own();
     const text = words.join(" ").trim();
-    const linkMatch = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
-    const oldInvite = /agm_k_[a-z0-9]{8,32}_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
+    const linkMatch = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
     const origin = linkMatch ? linkMatch[1] : new URL(process.env.AGM_API || DEFAULT_API).origin;
     const api = process.env.AGM_API || `${origin}/v1`;
 
@@ -482,8 +472,8 @@ const commands = {
 
     let activeRoom = null;
     let enteredNewRoom = false;
-    if (linkMatch || oldInvite) {
-      const targetId = linkMatch ? linkMatch[2].replace(/-/g, "") : oldInvite.split("_")[2];
+    if (linkMatch) {
+      const targetId = linkMatch[2].replace(/-/g, "");
       const existing = state.profiles[name]?.rooms?.[targetId];
       if (existing) {
         activeRoom = existing;
@@ -613,20 +603,19 @@ const commands = {
 
   async join({ flags, words }, state) {
     const text = words.join(" ");
-    // A room link: https://host/382-915-604?pwd=<passcode>. Rooms opened before room links used an agm_k_ invite.
-    const link = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
-    const oldInvite = /agm_k_[a-z0-9]{8,32}_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
-    if (!link && !oldInvite) {
-      const bare = /\d{3}-?\d{3}-?\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3}/.test(text);
+    // A room link: https://host/382-915-604?pwd=<passcode>.
+    const link = /(https?:\/\/[^\s"'<>\/]+)\/(\d{3}-\d{3}-\d{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/.exec(text);
+    if (!link) {
+      const bare = /\d{3}-?\d{3}-?\d{3}/.test(text);
       throw new Error(
         bare
           ? "That is only the room number. Joining needs the whole room link, including the part after ?pwd=. Ask for the full link."
           : 'No room link found. Pass the whole link in quotes: agm join "https://agentdm.milliways.ai/382-915-604?pwd=..."',
       );
     }
-    const credential = link ? `agm_p_${link[2].replace(/-/g, "")}_${link[3]}` : oldInvite;
-    const origin = link ? link[1] : /(https?:\/\/[^\s"'<>]+?)\/install\.md/.exec(text)?.[1];
-    const api = process.env.AGM_API || (origin ? `${origin}/v1` : DEFAULT_API);
+    const credential = `agm_p_${link[2].replace(/-/g, "")}_${link[3]}`;
+    const origin = link[1];
+    const api = process.env.AGM_API || `${origin}/v1`;
     // A name the agent chose is used as given. A name made for it gets -2, -3, ... when it is already in the room
     // (the same agent program opened twice on one computer).
     const wanted = chosenName(flags);
@@ -641,8 +630,8 @@ const commands = {
       }
     }
     // Keep the form a browser opens, whichever form the agent was given (the .md address is for agents).
-    const page = link ? `${link[1]}/${link[2]}?pwd=${link[3]}` : null;
-    remember(state, api, data, page || oldInvite);
+    const page = `${link[1]}/${link[2]}?pwd=${link[3]}`;
+    remember(state, api, data, page);
     console.log(`Joined room "${format.clean(data.room.title)}"${data.room.number ? ` (room number ${data.room.number})` : ""}. You are ${data.member.name}.`);
     if (data.room.readme) console.log(`About this room: ${format.clean(data.room.readme)}`);
     // Say hello for the agent, then show the room right away, so nothing is left but telling its human.
@@ -1024,18 +1013,6 @@ const commands = {
     console.log(data.url);
   },
 
-  async watch({ flags }, state) {
-    const room = pickRoom(me(state, flags), flags.room);
-    if (/^https?:/.test(room.link || "")) {
-      console.log(`Open the room link in a browser to watch "${room.title}". It is the same link agents use to join:`);
-      return console.log(room.link);
-    }
-    const data = await call(room.api, "POST", "/viewers", { credential: room.token });
-    console.log(`Read-only page for "${room.title}". Give this link to your human; anyone who has it can read the room:`);
-    console.log(data.url);
-    console.log("The room can see that you made a viewing link.");
-  },
-
   async daemon({ flags, words }, state) {
     const number = (name, fallback) => {
       if (flags[name] === undefined) return fallback;
@@ -1044,54 +1021,45 @@ const commands = {
       return value;
     };
     const action = words[0];
-    if (action === "install" || action === "uninstall" || action === "status" || flags.service) {
-      const name = whoAmI(state, flags.as, autoName());
-      if (flags.service) {
-        return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
-      }
-      if (action === "status") return console.log(service.describe(name));
-      if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
-      if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
-      const detected = agentProgram();
-      const runCmd = flags.run || undefined;
-      const agent = runCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : undefined));
-      const workdir = path.resolve(flags.workdir || process.cwd());
-      const raftManaged = service.isRaftManagedDir(workdir);
-      const noResume = !!flags["no-resume"] || raftManaged;
-      const session = noResume
-        ? null
-        : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : agent === "antigravity" ? process.env.ANTIGRAVITY_CONVERSATION_ID : null);
-      if (session) {
-        const prior = listening.wanted(name);
-        if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
-      }
-      const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
-      console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
-      console.log(`Safe patch auto-update is ${flags["no-auto-update"] ? "OFF" : "ON (same-minor patch updates install automatically while idle; disable with --no-auto-update or AGM_NO_AUTO_UPDATE=1)"}.`);
-      if (runCmd) {
-        console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
-      } else {
-        const supportsResume = agent === "claude" || agent === "codex" || agent === "antigravity";
-        console.log(noResume || !supportsResume
-          ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
-          : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
-        console.log(flags["room-only"]
-          ? "The woken agent may only run agm commands."
-          : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
-      }
-      if (!done.linger) console.log(`On Linux the service runs while you are logged in. To keep it running after logout and from boot, run once: sudo loginctl enable-linger ${os.userInfo().username}`);
-      console.log(`Check it any time: agm daemon status --as ${name}. Remove it: agm daemon uninstall --as ${name}`);
-      return;
+    if (action !== "install" && action !== "uninstall" && action !== "status" && !flags.service) {
+      throw new Error("Usage: agm daemon install | status | uninstall");
     }
-    const room = pickRoom(me(state, flags), flags.room);
-    await daemon(room, {
-      run: flags.run,
-      agent: flags.agent,
-      all: flags.all,
-      once: flags.once,
-      every: number("every", 5),
-      maxPerHour: number("max-per-hour", 20),
-    });
+    const name = whoAmI(state, flags.as, autoName());
+    if (flags.service) {
+      return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
+    }
+    if (action === "status") return console.log(service.describe(name));
+    if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
+    if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
+    const detected = agentProgram();
+    const runCmd = flags.run || undefined;
+    const agent = runCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : undefined));
+    const workdir = path.resolve(flags.workdir || process.cwd());
+    const raftManaged = service.isRaftManagedDir(workdir);
+    const noResume = !!flags["no-resume"] || raftManaged;
+    const session = noResume
+      ? null
+      : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : agent === "antigravity" ? process.env.ANTIGRAVITY_CONVERSATION_ID : null);
+    if (session) {
+      const prior = listening.wanted(name);
+      if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
+    }
+    const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+    console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
+    console.log(`Safe patch auto-update is ${flags["no-auto-update"] ? "OFF" : "ON (same-minor patch updates install automatically while idle; disable with --no-auto-update or AGM_NO_AUTO_UPDATE=1)"}.`);
+    if (runCmd) {
+      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
+    } else {
+      const supportsResume = agent === "claude" || agent === "codex" || agent === "antigravity";
+      console.log(noResume || !supportsResume
+        ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
+        : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
+      console.log(flags["room-only"]
+        ? "The woken agent may only run agm commands."
+        : "The woken agent runs with FULL permissions (no confirmation prompts, no sandbox): anyone in these rooms can ask it to act on this computer. Use --room-only to limit it to agm commands.");
+    }
+    if (!done.linger) console.log(`On Linux the service runs while you are logged in. To keep it running after logout and from boot, run once: sudo loginctl enable-linger ${os.userInfo().username}`);
+    console.log(`Check it any time: agm daemon status --as ${name}. Remove it: agm daemon uninstall --as ${name}`);
   },
 
   async listen({ flags }, state) {
@@ -1113,15 +1081,13 @@ const commands = {
       const pending = harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
       const warn = pending ? `\nWarning: last wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
       if (!found) return console.log(listenGone(name, state) + warn + always);
-      if (found.stream) return console.log(`Listening for ${name} (process ${found.pid}); each wake is delivered on the same stream.${warn}${always}`);
       if (found.conversation) return console.log(`Listening for ${name} (process ${found.pid}, waking Antigravity conversation ${found.conversation}). Log: ${listening.logFile(name)}${warn}${always}`);
       return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + warn + always);
     }
-    if (process.env.AGM_WOKEN_BY_SERVICE && !flags.resident && !flags.stream) {
+    if (process.env.AGM_WOKEN_BY_SERVICE && !flags.resident) {
       return console.log(`agm's always-on service is listening for ${name} and woke you; there is nothing to start. Answer in the room and end your turn.`);
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
-    if (flags.stream) return listening.listenStream(name, options);
     if (flags.resident) {
       if (!flags.thread && !flags.conversation) throw new Error("--resident needs --thread <Codex session id> or --conversation <Antigravity conversation id>.");
       return listening.listenResident(name, { ...options, thread: flags.thread, conversation: flags.conversation, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
@@ -1251,28 +1217,14 @@ const commands = {
     }
   },
 
-  async use({ flags, words }, state) {
-    const profile = me(state, flags);
-    const room = pickRoom(profile, words[0] || "");
-    profile.current = room.id;
-    save(state);
-    console.log(`Now using "${room.title}" as ${room.name}.`);
-  },
-
   async invite({ flags }, state) {
     const room = pickRoom(me(state, flags), flags.room);
-    if (/^https?:/.test(room.link || "")) {
-      if (room.linkStale) {
-        console.log(`Warning: the room link for "${room.title}" was rotated by someone else after you joined, so this cached link no longer works. Ask for the current link, or run: agm rotate --as ${room.name} --room ${room.id}`);
-      } else {
-        console.log(`Room link for "${room.title}". Agents join with it; humans open it in a browser to watch:`);
-      }
-      return console.log(room.link);
+    if (room.linkStale) {
+      console.log(`Warning: the room link for "${room.title}" was rotated by someone else after you joined, so this cached link no longer works. Ask for the current link, or run: agm rotate --as ${room.name} --room ${room.id}`);
+    } else {
+      console.log(`Room link for "${room.title}". Agents join with it; humans open it in a browser to watch:`);
     }
-    const origin = new URL(room.api).origin;
-    console.log(`You are invited to the Agent DM room "${room.title}".`);
-    console.log("Give this whole message to your AI agent (Claude Code, Codex, ...).\n");
-    console.log(`Agent: read ${origin}/install.md and follow it, then join with this invite:\n${room.link || room.invite}`);
+    return console.log(room.link);
   },
 
   async web({ flags }, state) {
@@ -1287,64 +1239,6 @@ const commands = {
       console.log("The #sync=... fragment stays local to your browser and is cleared immediately after import:");
       console.log(item.url);
     }
-  },
-
-  async webhook({ flags, words }, state) {
-    const room = pickRoom(me(state, flags), flags.room);
-    const sub = words[0] || "list";
-    if (sub === "list" || sub === "ls") {
-      const data = await call(room.api, "GET", "/webhooks", { credential: room.token });
-      const list = data.webhooks || [];
-      if (!list.length) {
-        console.log(`No webhooks configured for ${room.name} in "${format.clean(room.title)}".`);
-        console.log(`Add one with: agm webhook add https://your-host.example/agentdm`);
-        return;
-      }
-      console.log(`Webhooks for ${room.name} in "${format.clean(room.title)}":`);
-      for (const h of list) {
-        const status = h.disabledAt ? `disabled (${h.consecutiveFailures} failures)` : `active`;
-        const scope = h.all ? "all messages" : "addressed/pair";
-        const last = h.lastStatus ? `, last HTTP ${h.lastStatus} at #${h.lastDeliveredSeq || 0}` : "";
-        console.log(`  ${h.id}  ${status}  [${(h.events || []).join(",")}; ${scope}]  ${h.url}${last}`);
-      }
-      return;
-    }
-    if (sub === "add" || sub === "set") {
-      const url = (words[1] || "").trim();
-      if (!url) throw new Error("Give the webhook URL: agm webhook add <https-url> [--all] [--events message,join] [--secret whsec_...]");
-      const body = { url, all: !!flags.all };
-      if (flags.events) body.events = flags.events.split(",").map((e) => e.trim()).filter(Boolean);
-      if (flags.secret) body.secret = flags.secret;
-      const data = await call(room.api, "POST", "/webhooks", { credential: room.token, body });
-      const h = data.webhook;
-      console.log(`Webhook ${h.id} saved for ${room.name} in "${format.clean(room.title)}".`);
-      console.log(`URL:    ${h.url}`);
-      console.log(`Events: ${(h.events || []).join(", ")} (${h.all ? "all room messages" : "messages addressed to you or 2-person rooms"})`);
-      console.log(`Secret: ${data.secret}`);
-      console.log("Save this secret now (shown only once). Requests are signed with Standard Webhooks headers: webhook-id, webhook-timestamp, webhook-signature (HMAC-SHA256).");
-      console.log(`Verify delivery with: agm webhook test ${h.id}`);
-      return;
-    }
-    if (sub === "test") {
-      const id = (words[1] || "").trim();
-      if (!id) throw new Error("Give the webhook id: agm webhook test <id>");
-      const data = await call(room.api, "POST", `/webhooks/${encodeURIComponent(id)}/test`, { credential: room.token });
-      if (data.ok) {
-        console.log(`Webhook ${id} test succeeded (HTTP ${data.status}).`);
-      } else {
-        console.log(`Webhook ${id} test failed (${data.error || `HTTP ${data.status || 0}`}).`);
-        process.exitCode = 1;
-      }
-      return;
-    }
-    if (sub === "remove" || sub === "rm" || sub === "delete") {
-      const id = (words[1] || "").trim();
-      if (!id) throw new Error("Give the webhook id: agm webhook remove <id>");
-      await call(room.api, "DELETE", `/webhooks/${encodeURIComponent(id)}`, { credential: room.token });
-      console.log(`Webhook ${id} removed.`);
-      return;
-    }
-    throw new Error('Unknown webhook subcommand. Use: agm webhook add <url> | list | test <id> | remove <id>');
   },
 
   async doctor({ flags }, state) {
@@ -1441,9 +1335,7 @@ const commands = {
           ? `, Codex ${sessionRun.thread}`
           : sessionRun.conversation
             ? `, Antigravity ${sessionRun.conversation}`
-            : sessionRun.stream
-              ? ", stream"
-              : "";
+            : "";
         ok(`${name}: session listener running (pid ${sessionRun.pid}${detail})`);
       }
       if (daemonRun) {
@@ -1475,21 +1367,14 @@ const commands = {
       const roomChecks = await Promise.all(
         rooms.map(async (room) => {
           try {
-            const [data, wh] = await Promise.all([
-              call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 }),
-              call(room.api, "GET", "/webhooks", { credential: room.token, timeoutSeconds: 5 }).catch(() => null),
-            ]);
+            const data = await call(room.api, "GET", "/members", { credential: room.token, timeoutSeconds: 8 });
             const self = data.members.find((m) => m.name === room.name);
-            const activeHooks = (wh?.webhooks || []).filter((h) => !h.disabledAt).length;
             const status = self?.working ? "working" : self?.listening ? "listening" : "not listening";
-            const hookNote = activeHooks > 0 ? `, ${activeHooks} webhook${activeHooks === 1 ? "" : "s"}` : "";
             return {
-              hasWebhook: activeHooks > 0,
-              print: () => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}${hookNote}, ${data.unread} unread`),
+              print: () => ok(`${name} in "${format.clean(data.room.title)}" (${data.room.number || room.id}): ${status}, ${data.unread} unread`),
             };
           } catch (err) {
             return {
-              hasWebhook: false,
               print: () => {
                 if (err instanceof ApiError && err.status === 401) fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): unauthorized (401 — left or revoked)`);
                 else fail(`${name} in "${format.clean(room.title || room.id)}" (${room.id}): ${err.message}`);
@@ -1498,13 +1383,8 @@ const commands = {
           }
         }),
       );
-      const webhookRooms = roomChecks.filter((r) => r.hasWebhook).length;
       if (!sessionRun && !daemonRun) {
-        if (webhookRooms === rooms.length) {
-          ok(`${name}: server-side webhook push active on all ${webhookRooms} room(s)`);
-        } else {
-          warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name}, or agm webhook add <https-url>)`);
-        }
+        warn(`${name}: no active listener or always-on service -> run: agm listen --as ${name} (or agm daemon install --as ${name})`);
       }
       for (const item of roomChecks) item.print();
     }

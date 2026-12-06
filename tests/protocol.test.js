@@ -146,7 +146,6 @@ test("the room link lets you join and watch, but not speak; the room number alon
   assert.equal((await http("GET", "/members", { credential: room.invite })).status, 200);
   assert.equal((await say(room.invite, "hi")).status, 401);
   assert.equal((await http("POST", "/leave", { credential: room.invite })).status, 401);
-  assert.equal((await http("POST", "/viewers", { credential: room.invite })).status, 401);
   // Right number, wrong passcode: refused, and in the same words as for a number that does not exist.
   const id = room.room.id;
   const wrongPwd = await http("GET", "/events?after=0", { credential: `agm_p_${id}_${"A".repeat(22)}` });
@@ -330,35 +329,10 @@ test("unknown addresses answer 404 in the standard error shape", async () => {
   assert.equal(typeof data.error.message, "string");
 });
 
-test("a viewing link can read the room but cannot write, and making one is logged", async () => {
+test("a room link passcode waits for new events, including the first member's own", async () => {
   const room = await newRoom();
-  await say(room.token, "hello");
-  const made = await http("POST", "/viewers", { credential: room.token });
-  assert.equal(made.status, 201);
-  assert.match(made.data.viewer, /^agm_v_/);
-  assert.ok(made.data.url.endsWith("/room#" + made.data.viewer));
-
-  const viewer = made.data.viewer;
-  const events = await http("GET", "/events?after=0", { credential: viewer });
-  assert.equal(events.status, 200);
-  assert.deepEqual(events.data.events.map((e) => e.type), ["join", "message", "viewer"]);
-  assert.equal(events.data.events[2].author, "amy-mac-claude");
-  const members = await http("GET", "/members", { credential: viewer });
-  assert.deepEqual(members.data.members.map((m) => m.name), ["amy-mac-claude"]); // a viewer is not a member
-  assert.equal(members.data.unread, undefined);
-
-  assert.equal((await say(viewer, "let me in")).status, 401);
-  assert.equal((await http("POST", "/leave", { credential: viewer })).status, 401);
-  assert.equal((await http("POST", "/viewers", { credential: viewer })).status, 401);
-  assert.equal((await http("POST", "/join", { credential: viewer, body: { name: "bob-pc-codex" } })).status, 401);
-  assert.equal((await http("GET", "/events?after=0", { credential: viewer.slice(0, -4) + "AAAA" })).status, 401);
-});
-
-test("a viewing link waits for new events, including the first member's own", async () => {
-  const room = await newRoom();
-  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
   const started = Date.now();
-  const waiting = http("GET", "/events?after=2&wait=20", { credential: viewer });
+  const waiting = http("GET", "/events?after=1&wait=20", { credential: room.invite });
   await new Promise((resolve) => setTimeout(resolve, 300));
   const listening = (await http("GET", "/members", { credential: room.token })).data.members;
   assert.equal(listening[0].listening, false); // a watching human does not make an agent look like it is listening
@@ -403,7 +377,7 @@ test("peek reads without counting as read, and members names who wrote the unrea
   assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
 });
 
-test("a member or the room link can rename the room; a viewing link cannot; the room sees it", async () => {
+test("a member or the room link can rename the room; the room sees it", async () => {
   const room = await newRoom();
   const byMember = await http("PATCH", "/room", { credential: room.token, body: { title: "  Hackathon  " } });
   assert.equal(byMember.status, 200);
@@ -424,8 +398,6 @@ test("a member or the room link can rename the room; a viewing link cannot; the 
   assert.equal((await http("PATCH", "/room", { credential: room.token, body: { title: "x".repeat(201) } })).status, 400);
   assert.equal((await http("PATCH", "/room", { body: { title: "x" } })).status, 401);
   assert.equal((await http("PATCH", "/room", { credential: room.invite.slice(0, -4) + "AAAA", body: { title: "x" } })).status, 401);
-  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
-  assert.equal((await http("PATCH", "/room", { credential: viewer, body: { title: "x" } })).status, 401);
 });
 
 test("a member can change its own name; its earlier events and messages to it follow", async () => {
@@ -490,8 +462,8 @@ test("every kind of refused credential counts toward the wrong-try limit", async
   const wrong = [
     ["GET", "/members", `agm_m_${id}_${secret}`],
     ["POST", "/messages", `agm_m_${id}_${secret}`, { message: { messageId: newId(), parts: text("hi") } }],
-    ["GET", "/events?after=0", `agm_v_${id}_${secret}`],
-    ["POST", "/join", `agm_k_${id}_${secret}`, { name: "eve-mac-claude" }],
+    ["GET", "/events?after=0", `agm_p_${id}_${secret}`],
+    ["POST", "/join", `agm_p_${id}_${secret}`, { name: "eve-mac-claude" }],
     ["GET", "/members", `agm_m_100000000_${secret}`], // no such room
     ["GET", "/members", "not-a-credential"],
     ["POST", "/join", "not-a-credential", { name: "eve-mac-claude" }],
@@ -567,7 +539,7 @@ test("the room link is a page for browsers and instructions for agents, whether 
   // The official distribution hands out its own agm build and the whole install guide. A standalone server
   // (one that says standalone: true in /info) does not serve agm.tgz, so it must not point agents at one.
   const official = !(await isStandalone());
-  for (const address of [`/${room.room.number}`, "/100-000-000", "/zzz-zzzz-zzz"]) {
+  for (const address of [`/${room.room.number}`, "/100-000-000"]) {
     const page = await fetch(origin + address, { headers: { accept: "text/html,*/*" } });
     assert.equal(page.status, 200);
     assert.match(page.headers.get("content-type"), /text\/html/);
@@ -616,8 +588,6 @@ test("work is room-scoped, expires, and stays separate from a background listene
 test("rotating the room passcode revokes the old link immediately while current members keep working", async () => {
   const { from } = await fromAddress();
   const room = await newRoom();
-  const viewer = (await http("POST", "/viewers", { credential: room.token })).data.viewer;
-  assert.equal((await from("POST", "/room/rotate-passcode", viewer)).status, 401);
 
   const rotated = await http("POST", "/room/rotate-passcode", { credential: room.token });
   assert.equal(rotated.status, 200);
@@ -702,123 +672,11 @@ test("GET /v1/ws pushes events in real time, keeps listening=true, answers ping,
   assert.equal((await bobRow()).listening, false);
 });
 
-test("Room Webhooks (/v1/webhooks): CRUD, Standard Webhooks HMAC signing, addressing filter, listening=true, DO alarm retry, and 410 auto-unsubscribe", async (t) => {
-  if (await isStandalone()) return t.skip("Room Webhooks /v1/webhooks is Cloudflare Durable Object native");
-  const room = await newRoom();
-  const bob = await joinAs(room.invite, "bob-cloud-ways");
-  const carol = await joinAs(room.invite, "carol-pc-codex");
-  const bobRow = async () => (await http("GET", "/members", { credential: room.token })).data.members.find((m) => m.name === "bob-cloud-ways");
-
-  // Local test webhook receiver
-  const received = [];
-  let nextStatus = 200;
-  const receiver = http_.createServer((req, res) => {
-    let raw = "";
-    req.on("data", (chunk) => { raw += chunk; });
-    req.on("end", () => {
-      const status = typeof nextStatus === "function" ? nextStatus(raw, req.headers) : nextStatus;
-      received.push({ headers: req.headers, raw, body: JSON.parse(raw), status });
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: status >= 200 && status < 300 }));
-    });
-  });
-  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", resolve));
-  const hookUrl = `http://127.0.0.1:${receiver.address().port}/hook`;
-  t.after(() => receiver.close());
-
-  const verifySig = (secret, item) => {
-    const key = Buffer.from(secret.slice("whsec_".length), "base64");
-    const expected = "v1," + crypto.createHmac("sha256", key).update(`${item.headers["webhook-id"]}.${item.headers["webhook-timestamp"]}.${item.raw}`).digest("base64");
-    assert.equal(item.headers["webhook-signature"], expected);
-  };
-
-  // Rejects bad secret and bad events.
-  assert.equal((await http("POST", "/webhooks", { credential: bob.token, body: { url: "https://example.com/h", secret: "not-whsec" } })).status, 400);
-  assert.equal((await http("POST", "/webhooks", { credential: bob.token, body: { url: "https://example.com/h", events: ["bogus"] } })).status, 400);
-
-  // Create webhook pointing at local receiver (requires AGM_ALLOW_LOCAL_WEBHOOK=1 on wrangler dev).
-  const created = await http("POST", "/webhooks", { credential: bob.token, body: { url: hookUrl } });
-  if (created.status === 400 && created.data?.error?.code === "invalid_url") {
-    return t.skip("Pass --var AGM_ALLOW_LOCAL_WEBHOOK:1 to wrangler dev to run live local webhook delivery tests");
-  }
-  assert.equal(created.status, 201);
-  assert.match(created.data.secret, /^whsec_[A-Za-z0-9+/]+=*$/);
-  const hookId = created.data.webhook.id;
-  const secret = created.data.secret;
-
-  // GET /v1/webhooks lists without leaking secret, and GET /v1/members shows listening=true!
-  const listed = await http("GET", "/webhooks", { credential: bob.token });
-  assert.equal(listed.status, 200);
-  assert.equal(listed.data.webhooks.length, 1);
-  assert.equal(listed.data.webhooks[0].id, hookId);
-  assert.equal(listed.data.webhooks[0].secret, undefined);
-  assert.equal((await bobRow()).listening, true);
-
-  // POST /v1/webhooks/:id/test delivers a signed webhook.test ping.
-  const ping = await http("POST", `/webhooks/${hookId}/test`, { credential: bob.token });
-  assert.equal(ping.status, 200);
-  assert.equal(ping.data.ok, true);
-  assert.equal(ping.data.status, 200);
-  assert.equal(received.length, 1);
-  assert.equal(received[0].headers["x-agm-event"], "webhook.test");
-  assert.equal(received[0].body.type, "webhook.test");
-  verifySig(secret, received[0]);
-
-  // In a 3-member room with all=false: message to carol is NOT delivered to bob; message to bob IS delivered; bob's own message is NOT delivered.
-  await say(room.token, "only for carol", { to: ["carol-pc-codex"] });
-  await say(bob.token, "my own msg", { to: ["amy-mac-claude"] });
-  await say(room.token, "wake up bob", { to: ["bob-cloud-ways"] });
-  for (let i = 0; i < 40 && received.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
-  assert.equal(received.length, 2);
-  assert.equal(received[1].headers["x-agm-event"], "message");
-  assert.equal(received[1].body.text, "wake up bob");
-  assert.equal(received[1].body.event.author, "amy-mac-claude");
-  verifySig(secret, received[1]);
-
-  // Transient 500 failure enqueues a Durable Object alarm retry and delivers once receiver recovers!
-  let failOnce = true;
-  nextStatus = () => {
-    if (failOnce) {
-      failOnce = false;
-      return 500;
-    }
-    return 200;
-  };
-  await say(room.token, "retry me", { to: ["bob-cloud-ways"] });
-  for (let i = 0; i < 100 && !received.some((r) => r.body.text === "retry me" && r.status === 200); i++) {
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  const retryAttempts = received.filter((r) => r.body.text === "retry me");
-  assert.ok(retryAttempts.length >= 2, "expected initial 500 + successful retry");
-  assert.equal(retryAttempts[0].status, 500);
-  assert.equal(retryAttempts.at(-1).status, 200);
-  verifySig(secret, retryAttempts.at(-1));
-
-  // 410 Gone automatically deletes the webhook and flips listening back to false!
-  nextStatus = 410;
-  await say(room.token, "goodbye hook", { to: ["bob-cloud-ways"] });
-  for (let i = 0; i < 40; i++) {
-    const after = (await http("GET", "/webhooks", { credential: bob.token })).data.webhooks;
-    if (after.length === 0) break;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  assert.equal((await http("GET", "/webhooks", { credential: bob.token })).data.webhooks.length, 0);
-  assert.equal((await bobRow()).listening, false);
-
-  // Explicit DELETE /v1/webhooks/:id works too.
-  nextStatus = 200;
-  const created2 = await http("POST", "/webhooks", { credential: bob.token, body: { url: hookUrl, all: true } });
-  assert.equal(created2.status, 201);
-  assert.equal((await http("DELETE", `/webhooks/${created2.data.webhook.id}`, { credential: bob.token })).status, 200);
-  assert.equal((await http("GET", "/webhooks", { credential: bob.token })).data.webhooks.length, 0);
-});
-
 test("Room file & image attachments (/v1/files + message file parts): chunked storage, auth, room isolation, and anti-XSS headers", async (t) => {
   if (await isStandalone()) return t.skip("Attachments /v1/files is Cloudflare Durable Object native");
   const roomA = await newRoom();
   const roomB = await newRoom();
   const bob = await joinAs(roomA.invite, "bob-pc-codex");
-  const viewer = (await http("POST", "/viewers", { credential: roomA.token })).data.viewer;
 
   // 1) Upload PNG image and multi-chunk (>512KB) binary ZIP + HTML file.
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6]);
@@ -838,9 +696,8 @@ test("Room file & image attachments (/v1/files + message file parts): chunked st
     return { status: res.status, data: await res.json() };
   };
 
-  // Passcode / viewer cannot upload; empty file rejected.
+  // Passcode cannot upload; empty file rejected.
   assert.equal((await upload(roomA.invite, "no.png", "image/png", pngBytes)).status, 401);
-  assert.equal((await upload(viewer, "no.png", "image/png", pngBytes)).status, 401);
   assert.equal((await upload(roomA.token, "empty.txt", "text/plain", Buffer.alloc(0))).status, 400);
 
   const upPng = await upload(roomA.token, "截图 2026.png", "image/png", pngBytes);
@@ -922,7 +779,7 @@ test("Room file & image attachments (/v1/files + message file parts): chunked st
   assert.deepEqual(Buffer.from(await dlBig.arrayBuffer()), bigBytes);
 
   // HTML must NEVER be served inline (forced attachment + sandbox CSP).
-  const dlHtml = await fetch(`${API}/files/${upHtml.data.id}`, { headers: { authorization: `Bearer ${viewer}` } });
+  const dlHtml = await fetch(`${API}/files/${upHtml.data.id}`, { headers: { authorization: `Bearer ${roomA.invite}` } });
   assert.equal(dlHtml.status, 200);
   assert.match(dlHtml.headers.get("content-disposition"), /^attachment;/);
   assert.equal(dlHtml.headers.get("content-security-policy"), "sandbox");

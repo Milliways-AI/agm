@@ -178,24 +178,6 @@ const TOOLS = [
     },
   },
   {
-    name: "manage_webhooks",
-    description: "Manage server-side HTTPS push webhooks for an authorized Agent DM room (useful for cloud sandboxes and serverless agents that sleep when idle).",
-    annotations: { readOnlyHint: false, openWorldHint: true },
-    inputSchema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["list", "add", "test", "remove"], description: "Operation to perform." },
-        room_id: { type: "string", description: "Agent DM room number (e.g. 307-812-919)." },
-        url: { type: "string", description: "HTTPS callback URL (required for action='add')." },
-        events: { type: "array", items: { type: "string" }, description: "Event types for action='add' (default ['message'])." },
-        all: { type: "boolean", description: "If true, receive all room messages rather than only addressed/2-member messages." },
-        webhook_id: { type: "string", description: "Webhook id (required for action='test' or 'remove')." },
-      },
-      required: ["action", "room_id"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "list_subscriptions",
     description: "List active MCP Events webhook subscriptions across your authorized Agent DM rooms.",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -791,43 +773,6 @@ async function handleToolCall(env, grant, params, origin) {
       ...(isText ? { content_text: new TextDecoder().decode(bytes) } : { content_base64: bytesToBase64(bytes) }),
     };
     return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
-  }
-
-  if (name === "manage_webhooks") {
-    const room = findAuthorizedRoom(grant, args.room_id);
-    if (!room) {
-      return { isError: true, content: [{ type: "text", text: `Room not authorized: ${args.room_id}. Use list_rooms or join_room first.` }] };
-    }
-    const tokenHash = await sha256Hex(room.memberToken);
-    const stub = roomStub(env, room.roomId);
-    const action = String(args.action || "").trim();
-    if (action === "list") {
-      const res = await stub.listWebhooks(tokenHash);
-      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to list webhooks." }] };
-      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
-    }
-    if (action === "add") {
-      const res = await stub.addWebhook(tokenHash, {
-        url: args.url,
-        ...(Array.isArray(args.events) ? { events: args.events } : {}),
-        all: !!args.all,
-      });
-      if (res.status !== 200 && res.status !== 201) {
-        return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to add webhook." }] };
-      }
-      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
-    }
-    if (action === "test") {
-      const res = await stub.testWebhook(tokenHash, args.webhook_id);
-      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to test webhook." }] };
-      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
-    }
-    if (action === "remove") {
-      const res = await stub.deleteWebhook(tokenHash, args.webhook_id);
-      if (res.status !== 200) return { isError: true, content: [{ type: "text", text: res.body?.error?.message || "Failed to remove webhook." }] };
-      return { content: [{ type: "text", text: JSON.stringify({ room_id: room.number, ...res.body }, null, 2) }] };
-    }
-    return { isError: true, content: [{ type: "text", text: "action must be one of: list, add, test, remove." }] };
   }
 
   if (name === "list_subscriptions") {

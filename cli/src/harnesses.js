@@ -8,16 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { call } from "./api.js";
 import { load } from "./state.js";
-
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === "EPERM";
-  }
-}
+import { alive } from "./util.js";
 
 function readJsonLimited(filePath, maxBytes = 256 * 1024) {
   try {

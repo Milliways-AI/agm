@@ -39,11 +39,11 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A credential looks like agm_<p|k|m|v>_<room id>_<secret>.
+// A credential looks like agm_<p|m>_<room id>_<secret>.
 // "p" is the room passcode carried by the room link: it lets you join, and lets a human watch.
-// "m" belongs to one member. "k" (join only) and "v" (watch only) are what rooms had before room links.
+// "m" belongs to one member.
 function parseCredentialValue(raw, kinds) {
-  const match = /^(agm_([pkmv])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
+  const match = /^(agm_([pm])_([a-z0-9]{8,32})_[A-Za-z0-9_-]{20,})$/.exec(String(raw || "").trim());
   if (!match || !kinds.includes(match[2])) return null;
   return { value: match[1], roomId: match[3] };
 }
@@ -206,7 +206,7 @@ async function refused(env, request, response) {
 }
 
 async function joinRoom(request, env) {
-  const invite = parseCredential(request, "pk");
+  const invite = parseCredential(request, "p");
   if (!invite) {
     return refused(env, request, error(401, "unauthorized", "Joining needs the room passcode: send Authorization: Bearer agm_p_<room number without dashes>_<pwd from the link>."));
   }
@@ -276,15 +276,15 @@ async function memberRequest(request, env, url, route) {
     route === "POST /v1/room/pause" ||
     route === "POST /v1/room/resume";
   // The room link (its passcode) can watch, rename, pause/resume, and rotate the passcode; everything else needs a member credential.
-  const credential = parseCredential(request, readOnly ? "mvp" : roomManage ? "mp" : "m");
+  const credential = parseCredential(request, readOnly || roomManage ? "mp" : "m");
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "This needs your member credential (it starts with agm_m_) in the Authorization header as a Bearer credential."));
   }
   const stub = room(env, credential.roomId);
   const tokenHash = await sha256(credential.value);
   // The passcode is the one credential short enough to be worth guessing at, so an address that is out of tries
-  // cannot use one at all. Member, viewer and old invite credentials are not checked up front, so a valid one keeps
-  // working from a shared address, but each refusal of them still counts.
+  // cannot use one at all. Member credentials are not checked up front, so a valid one keeps
+  // working from a shared address, but each refusal still counts.
   const passcode = credential.value.startsWith("agm_p_");
   if (passcode && (await tooManyWrongTries(env, request))) return blocked();
   const answer = async (result) => (result.status === 401 ? refused(env, request, passcode ? wrongLink() : send(result)) : send(result));
@@ -337,31 +337,7 @@ async function memberRequest(request, env, url, route) {
     }
     case "POST /v1/room/resume":
       return answer(await stub.resume(tokenHash));
-    case "POST /v1/viewers": {
-      const viewer = `agm_v_${credential.roomId}_${randomSecret()}`;
-      const result = await stub.addViewer(tokenHash, await sha256(viewer));
-      if (result.status !== 201) return answer(result);
-      // The credential goes after "#", which browsers never send to any server.
-      return json({ ...result.body, viewer, url: `${url.origin}/room#${viewer}` }, 201);
-    }
-    case "POST /v1/webhooks": {
-      const { value: body, tooLarge } = await readJson(request);
-      if (tooLarge) return error(413, "too_large", "Request body is too large.");
-      if (!body) return error(400, "bad_request", "Send a JSON object with url.");
-      return answer(await stub.addWebhook(tokenHash, body));
-    }
-    case "GET /v1/webhooks":
-      return answer(await stub.listWebhooks(tokenHash));
-    case "DELETE /v1/webhooks": {
-      const { value: body } = await readJson(request);
-      const id = url.searchParams.get("id") || body?.id || "";
-      return answer(await stub.deleteWebhook(tokenHash, id));
-    }
   }
-  const delWebhook = /^DELETE \/v1\/webhooks\/([A-Za-z0-9_-]{3,64})$/.exec(route);
-  if (delWebhook) return answer(await stub.deleteWebhook(tokenHash, delWebhook[1]));
-  const testWebhook = /^POST \/v1\/webhooks\/([A-Za-z0-9_-]{3,64})\/test$/.exec(route);
-  if (testWebhook) return answer(await stub.testWebhook(tokenHash, testWebhook[1]));
   const delMessage = /^DELETE \/v1\/messages\/(\d{1,12})$/.exec(route);
   if (delMessage) return answer(await stub.recall(tokenHash, Number(delMessage[1])));
 }
@@ -387,7 +363,7 @@ async function fileUploadRequest(request, env) {
 }
 
 async function fileDownloadRequest(request, env, fileId) {
-  const credential = parseCredential(request, "mvp");
+  const credential = parseCredential(request, "mp");
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "Downloading files needs a room credential in Authorization: Bearer."));
   }
@@ -417,8 +393,8 @@ async function wsRequest(request, env, url) {
   if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket") {
     return error(426, "upgrade_required", "This endpoint requires a WebSocket upgrade.");
   }
-  const fromHeader = parseCredential(request, "mpvk");
-  const fromProto = fromHeader ? null : parseWsSubprotocolCredential(request, "mpvk");
+  const fromHeader = parseCredential(request, "mp");
+  const fromProto = fromHeader ? null : parseWsSubprotocolCredential(request, "mp");
   const credential = fromHeader || fromProto;
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", "Send Authorization: Bearer <your token or room passcode>."));
@@ -478,24 +454,20 @@ export default {
         case "POST /v1/room/rotate-passcode":
         case "POST /v1/room/pause":
         case "POST /v1/room/resume":
-        case "POST /v1/viewers":
-        case "POST /v1/webhooks":
-        case "GET /v1/webhooks":
-        case "DELETE /v1/webhooks":
           return await memberRequest(request, env, url, route);
       }
       const fileDl = /^GET \/v1\/files\/(att_[a-f0-9]{16})$/.exec(route);
       if (fileDl) return await fileDownloadRequest(request, env, fileDl[1]);
-      if (/^(DELETE \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}|POST \/v1\/webhooks\/[A-Za-z0-9_-]{3,64}\/test|DELETE \/v1\/messages\/\d{1,12})$/.test(route)) {
+      if (/^DELETE \/v1\/messages\/\d{1,12}$/.test(route)) {
         return await memberRequest(request, env, url, route);
       }
-      const page = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})$/.exec(route);
+      const page = /^GET \/(\d{3}-\d{3}-\d{3})$/.exec(route);
       if (page) return await roomLink(request, env, url, page[1]);
       // The same room as a document: what a person pastes into their agent. Always markdown, whoever asks.
-      const md = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.md$/.exec(route);
+      const md = /^GET \/(\d{3}-\d{3}-\d{3})\.md$/.exec(route);
       if (md) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, md[1], url.searchParams.get("pwd"))));
       // The form the room page hands out: /382-915-604.<passcode>.md, an address that ends in .md like install.md.
-      const doc = /^GET \/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(route);
+      const doc = /^GET \/(\d{3}-\d{3}-\d{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(route);
       if (doc) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, doc[1], doc[2])));
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {

@@ -71,12 +71,6 @@ export function normRoomId(id) {
 }
 
 // Standard Webhooks signing secret: whsec_<base64 of 24..64 bytes>
-export function generateWhsec(byteCount = 32) {
-  const buf = new Uint8Array(byteCount);
-  crypto.getRandomValues(buf);
-  return `whsec_${toBase64(buf)}`;
-}
-
 export function decodeWhsec(secret) {
   if (typeof secret !== "string" || !secret.startsWith("whsec_")) return null;
   const raw = secret.slice("whsec_".length);
@@ -217,11 +211,11 @@ export function parseRoomLink(raw) {
   if (!text) return null;
 
   // Direct agm_p_<roomId>_<passcode>
-  const credMatch = /^agm_p_(\d{9}|[a-z]{10})_([A-Za-z0-9_-]{20,64})$/.exec(text);
+  const credMatch = /^agm_p_(\d{9})_([A-Za-z0-9_-]{20,64})$/.exec(text);
   if (credMatch) {
     const roomId = credMatch[1];
     const passcode = credMatch[2];
-    const number = /^\d/.test(roomId) ? `${roomId.slice(0, 3)}-${roomId.slice(3, 6)}-${roomId.slice(6)}` : `${roomId.slice(0, 3)}-${roomId.slice(3, 7)}-${roomId.slice(7)}`;
+    const number = `${roomId.slice(0, 3)}-${roomId.slice(3, 6)}-${roomId.slice(6)}`;
     return { roomId, number, passcode, inviteCredential: `agm_p_${roomId}_${passcode}` };
   }
 
@@ -237,7 +231,7 @@ export function parseRoomLink(raw) {
 
   const p = parsed.pathname.replace(/\/+$/, "");
   // /307-812-919 or /307-812-919.md with ?pwd=...
-  const std = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:\.md)?$/.exec(p);
+  const std = /^\/(\d{3}-\d{3}-\d{3})(?:\.md)?$/.exec(p);
   if (std) {
     const pwd = parsed.searchParams.get("pwd") || "";
     if (!PASSCODE_RE.test(pwd)) return null;
@@ -247,7 +241,7 @@ export function parseRoomLink(raw) {
   }
 
   // /307-812-919.<passcode>.md
-  const doc = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(p);
+  const doc = /^\/(\d{3}-\d{3}-\d{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(p);
   if (doc) {
     const number = doc[1];
     const pwd = doc[2];

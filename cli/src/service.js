@@ -23,28 +23,17 @@ import * as harnesses from "./harnesses.js";
 import * as hooks from "./hooks.js";
 import * as codexRules from "./codex.js";
 import * as update from "./update.js";
+import { alive, stateDir as dir, safeName as safe, sleep } from "./util.js";
 
-const dir = () => process.env.AGM_HOME || path.join(os.homedir(), ".agm");
-const safe = (name) => name.replace(/[^a-z0-9._-]/gi, "_").replace(/^\.+/, "_");
 const statusFile = (name) => path.join(dir(), `service-${safe(name)}.json`);
 const envFile = (name) => path.join(dir(), `service-${safe(name)}.env.json`);
 export const serviceLog = (name) => path.join(dir(), `service-${safe(name)}.log`);
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
 // A session that was just woken is answering and will listen again when its turn ends. Leave it this long
 // while its host process is alive and it has not finished catching up.
 const BUSY_MS = 15 * 60 * 1000;
 const CAUGHT_UP_GRACE_MS = 30 * 1000;
 const RUN_LIMIT_MS = 30 * 60 * 1000;
-
-function alive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === "EPERM";
-  }
-}
 
 export function readStatus(name) {
   try {

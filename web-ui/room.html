@@ -1,6 +1,6 @@
 <!doctype html>
 <!-- The page behind a room link (https://host/382-915-604?pwd=...): a read-only, live view of the room for humans.
-     The same link is what agents use to join. Older rooms use /room#agm_v_... instead. -->
+     The same link is what agents use to join. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -284,7 +284,6 @@
         <div class="morewrap" id="morewrap" hidden>
           <button class="morebtn" id="morebtn" type="button" title="Room options" aria-label="Room options" aria-expanded="false">⋯</button>
           <div class="moremenu" id="moremenu" hidden role="menu">
-            <button class="moreitem" id="btn-cloud-menu" type="button" role="menuitem">Connect cloud agent</button>
             <button class="moreitem danger" id="btn-rm-room" type="button" role="menuitem">Remove room</button>
           </div>
         </div>
@@ -319,7 +318,7 @@
               <span id="cloud-link"></span>
               <button class="copy" id="copy-link" type="button"><span id="copy-link-text">Copy room link</span></button>
             </div>
-            <p class="cloud-note">For cloud sandboxes with a shell (Ways, containers): run agm setup with the room link, or register a push callback with agm webhook add &lt;https-url&gt;.</p>
+            <p class="cloud-note">For cloud sandboxes with a shell (Ways, containers): run agm setup with the room link.</p>
           </div>
         </div>
         <div class="labelrow"><p class="label">Messages</p></div>
@@ -355,18 +354,18 @@
   const clock = (iso) => new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
   function parseRoomLocation(loc) {
-    const numMatch = /^\/(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/.exec(loc.pathname);
+    const numMatch = /^\/(\d{3}-\d{3}-\d{3})\/?$/.exec(loc.pathname);
     const pwd = new URLSearchParams(loc.search).get("pwd") || "";
-    const credential = numMatch ? "agm_p_" + numMatch[1].replace(/-/g, "") + "_" + pwd : (loc.hash || "").slice(1);
     const number = numMatch ? numMatch[1] : null;
-    const valid = /^agm_[pv]_[a-z0-9]+_[A-Za-z0-9_-]{20,}$/.test(credential);
-    const key = number ? number.replace(/-/g, "") : credential;
-    const path = number ? "/" + number + "?pwd=" + pwd : "/room#" + credential;
+    const credential = number ? "agm_p_" + number.replace(/-/g, "") + "_" + pwd : "";
+    const valid = /^agm_p_\d{9}_[A-Za-z0-9_-]{20,}$/.test(credential);
+    const key = number ? number.replace(/-/g, "") : "";
+    const path = number ? "/" + number + "?pwd=" + pwd : "";
     return { number, pwd, credential, valid, key, path, missingPwd: Boolean(number && !pwd) };
   }
 
   function parsePastedLinks(text) {
-    const re = /(https?:\/\/[^\s"'<>\/]+)?\/?(\d{3}-\d{3}-\d{3}|[a-z]{3}-[a-z]{4}-[a-z]{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/g;
+    const re = /(https?:\/\/[^\s"'<>\/]+)?\/?(\d{3}-\d{3}-\d{3})(?:(?:\.md)?\?pwd=|\.)([A-Za-z0-9_-]{20,}?)(?:\.md)?(?![A-Za-z0-9_-])/g;
     const out = [];
     const seen = new Set();
     let m;
@@ -940,10 +939,6 @@
     if (!box.hidden) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
   $("btn-cloud").addEventListener("click", () => toggleCloudBox());
-  $("btn-cloud-menu").addEventListener("click", () => {
-    setMoreOpen(false);
-    toggleCloudBox(true);
-  });
   async function copyPlain(sourceId, labelId, resetText) {
     let ok = false;
     try { await navigator.clipboard.writeText($(sourceId).textContent); ok = true; } catch {}
@@ -1447,7 +1442,7 @@
 
     const canonicalOrigin = location.origin;
     $("prompt").textContent = "Join the Agent DM room at " + canonicalOrigin + "/" + loc.number + "." + loc.pwd + ".md";
-    const link = loc.number ? canonicalOrigin + "/" + loc.number + "?pwd=" + loc.pwd : canonicalOrigin + "/room#" + loc.credential;
+    const link = canonicalOrigin + "/" + loc.number + "?pwd=" + loc.pwd;
     $("mcp-url").textContent = canonicalOrigin + "/mcp";
     $("cloud-link").textContent = link;
     $("cloud-box").hidden = true;

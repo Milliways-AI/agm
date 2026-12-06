@@ -1,14 +1,9 @@
 // One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
-import { decodeWhsec, generateWhsec, randomHex, signStandardWebhook, validateCallbackUrl } from "./mcp-crypto.js";
+import { randomHex, signStandardWebhook, validateCallbackUrl } from "./mcp-crypto.js";
 import cli from "../../cli/package.json";
 
 const MAX_MCP_EVENT_BYTES = 256 * 1024;
-const MAX_WEBHOOK_BYTES = 256 * 1024;
-const WEBHOOK_EVENTS = new Set(["message", "join", "leave", "rename", "name", "recall", "pause", "resume", "*"]);
-const WEBHOOK_MAX_PER_MEMBER = 5;
-const WEBHOOK_MAX_CONSECUTIVE_FAILURES = 10;
-const WEBHOOK_RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 600_000];
 const FILE_CHUNK_BYTES = 512 * 1024;
 const FILE_ID_RE = /^att_[a-f0-9]{16}$/;
 const MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i;
@@ -61,10 +56,9 @@ async function sha256HexBytes(buf) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// A room number is nine digits written 382-915-604, like a meeting number. (For a few hours on 2026-11-24
-// rooms got ten letters written abc-defg-hij instead; those keep working.)
-export const hasRoomNumber = (id) => /^(\d{9}|[a-z]{10})$/.test(id);
-export const roomNumber = (id) => (/^\d/.test(id) ? `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slice(6)}` : `${id.slice(0, 3)}-${id.slice(3, 7)}-${id.slice(7)}`);
+// A room number is nine digits written 382-915-604, like a meeting number.
+const hasRoomNumber = (id) => /^\d{9}$/.test(id);
+export const roomNumber = (id) => `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slice(6)}`;
 
 // <human>-<computer>-<agent>: three or more parts joined by '-', so a room shows whose agent each member is and where it runs.
 const NAME_RE = /^[a-z0-9][a-z0-9._]*(-[a-z0-9._]+){2,}$/;
@@ -106,7 +100,6 @@ export class Room extends DurableObject {
   // Tables added after the first release; rooms created earlier get them on their next request.
   migrate() {
     this.sql.exec("CREATE TABLE IF NOT EXISTS activity (token_hash TEXT, source TEXT, until_ms INTEGER, PRIMARY KEY (token_hash, source))");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS viewers (token_hash TEXT PRIMARY KEY, created_by TEXT, created_at INTEGER)");
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS mcp_subs (
         id TEXT PRIMARY KEY,
@@ -123,38 +116,6 @@ export class Room extends DurableObject {
       )
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS mcp_subs_member ON mcp_subs (member)");
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS webhooks (
-        id TEXT PRIMARY KEY,
-        member TEXT NOT NULL,
-        url TEXT NOT NULL,
-        secret TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        all_messages INTEGER NOT NULL DEFAULT 0,
-        last_seq INTEGER NOT NULL DEFAULT 0,
-        last_delivered_at INTEGER,
-        last_status INTEGER,
-        consecutive_failures INTEGER NOT NULL DEFAULT 0,
-        disabled_at INTEGER,
-        created_at INTEGER NOT NULL
-      )
-    `);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS webhooks_member ON webhooks (member)");
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS webhook_outbox (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        webhook_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        event_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_attempt_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
-      )
-    `);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS webhook_outbox_next ON webhook_outbox (next_attempt_at)");
-    this.sql.exec("CREATE INDEX IF NOT EXISTS webhook_outbox_wh ON webhook_outbox (webhook_id)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS events_type_at ON events (type, at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS events_type_seq ON events (type, seq)");
     this.sql.exec(`
@@ -265,7 +226,6 @@ export class Room extends DurableObject {
     if (type === "message") {
       this.scheduleMcpDelivery(row.seq, author, now, fields);
     }
-    this.scheduleWebhookDelivery(ev, author, fields);
     return row.seq;
   }
 
@@ -378,212 +338,6 @@ export class Room extends DurableObject {
     return false;
   }
 
-  // ---- server-side Room Webhooks (Standard Webhooks HMAC-SHA256 + DO alarm retry) ----
-
-  allowLocalWebhook() {
-    return this.env?.AGM_ALLOW_LOCAL_WEBHOOK === "1" || this.env?.MCP_ALLOW_LOCAL_WEBHOOK === "1";
-  }
-
-  webhookRetryDelays() {
-    const base = Number(this.env?.AGM_WEBHOOK_RETRY_MS);
-    if (Number.isFinite(base) && base >= 50 && base <= 60_000) {
-      return [base, base * 2, base * 4, base * 8];
-    }
-    return WEBHOOK_RETRY_DELAYS_MS;
-  }
-
-  formatWebhook(row) {
-    return {
-      id: row.id,
-      url: row.url,
-      events: JSON.parse(row.events_json),
-      all: !!row.all_messages,
-      createdAt: iso(row.created_at),
-      lastDeliveredSeq: row.last_seq,
-      ...(row.last_delivered_at ? { lastDeliveredAt: iso(row.last_delivered_at) } : {}),
-      ...(row.last_status !== null && row.last_status !== undefined ? { lastStatus: row.last_status } : {}),
-      consecutiveFailures: row.consecutive_failures || 0,
-      ...(row.disabled_at ? { disabledAt: iso(row.disabled_at) } : {}),
-    };
-  }
-
-  buildWebhookPayload(roomInfo, member, ev, fields) {
-    const payload = {
-      type: "event",
-      eventId: `evt_${roomInfo.id}_${ev.seq}`,
-      room: { id: roomInfo.id, ...(roomInfo.number ? { number: roomInfo.number } : {}), title: roomInfo.title },
-      member,
-      event: ev,
-    };
-    if (ev.type === "message" && Array.isArray(fields?.parts)) {
-      payload.text = fields.parts
-        .map((p) => (p.text !== undefined ? p.text : p.file ? `[file: ${p.file.name || p.file.id}${p.file.size ? `, ${p.file.size} bytes` : ""}]` : ""))
-        .filter(Boolean)
-        .join("\n")
-        .slice(0, 12000);
-    }
-    return payload;
-  }
-
-  scheduleWebhookDelivery(ev, author, fields) {
-    const hooks = this.sql
-      .exec("SELECT * FROM webhooks WHERE disabled_at IS NULL AND member != ?", author)
-      .toArray();
-    if (!hooks.length) return;
-    const memberCount = this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
-    const roomInfo = this.roomInfo();
-    for (const hook of hooks) {
-      let subscribed;
-      try {
-        subscribed = JSON.parse(hook.events_json);
-      } catch {
-        continue;
-      }
-      if (!subscribed.includes("*") && !subscribed.includes(ev.type)) continue;
-      if (ev.type === "message" && !hook.all_messages && !this.isAddressedToMember(fields?.to, hook.member, memberCount)) {
-        continue;
-      }
-      const payload = this.buildWebhookPayload(roomInfo, hook.member, ev, fields);
-      this.ctx.waitUntil(this.deliverRoomWebhook(hook, ev.seq, payload.eventId, ev.type, payload, { retryable: true }));
-    }
-  }
-
-  async deliverRoomWebhook(hook, seq, eventId, eventType, payload, { retryable = true, outboxRow = null } = {}) {
-    let targetUrl;
-    try {
-      targetUrl = validateCallbackUrl(hook.url, { allowLocal: this.allowLocalWebhook() });
-    } catch (err) {
-      if (outboxRow) this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", outboxRow.id);
-      return { ok: false, status: 0, error: err.message };
-    }
-    const body = typeof payload === "string" ? payload : JSON.stringify(payload);
-    if (bytes(body) > MAX_WEBHOOK_BYTES) {
-      if (outboxRow) this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", outboxRow.id);
-      return { ok: false, status: 0, error: "Payload exceeds maximum webhook size." };
-    }
-
-    let status = 0;
-    let errMsg = null;
-    try {
-      const ts = String(Math.floor(Date.now() / 1000));
-      const sig = await signStandardWebhook(hook.secret, eventId, ts, body);
-      const res = await fetch(targetUrl, {
-        method: "POST",
-        redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "webhook-id": eventId,
-          "webhook-timestamp": ts,
-          "webhook-signature": sig,
-          "x-agm-webhook-id": hook.id,
-          "x-agm-event": eventType,
-        },
-        body,
-      });
-      status = res.status;
-      try { await res.body?.cancel(); } catch {}
-      if (status >= 200 && status < 300) {
-        const now = Date.now();
-        this.sql.exec(
-          "UPDATE webhooks SET last_seq = MAX(last_seq, ?), last_delivered_at = ?, last_status = ?, consecutive_failures = 0, disabled_at = NULL WHERE id = ?",
-          seq || 0,
-          now,
-          status,
-          hook.id,
-        );
-        if (outboxRow) this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", outboxRow.id);
-        return { ok: true, status };
-      }
-      if (status === 410) {
-        this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id = ?", hook.id);
-        this.sql.exec("DELETE FROM webhooks WHERE id = ?", hook.id);
-        return { ok: false, status, error: "Receiver returned 410 Gone; webhook removed." };
-      }
-      if (status >= 300 && status < 400) {
-        errMsg = `Redirect (${status}) not followed for security.`;
-        retryable = false;
-      } else if (status >= 400 && status < 500 && status !== 429) {
-        errMsg = `HTTP ${status}`;
-        retryable = false;
-      } else {
-        errMsg = `HTTP ${status}`;
-      }
-    } catch (err) {
-      errMsg = err?.message || "Network error";
-    }
-
-    // Record failure; disable after too many consecutive failures.
-    const now = Date.now();
-    const current = this.one("SELECT consecutive_failures, disabled_at FROM webhooks WHERE id = ?", hook.id);
-    if (!current) {
-      if (outboxRow) this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", outboxRow.id);
-      return { ok: false, status, error: errMsg };
-    }
-    const nextFailures = (current.consecutive_failures || 0) + 1;
-    const disabledAt = nextFailures >= WEBHOOK_MAX_CONSECUTIVE_FAILURES ? now : current.disabled_at;
-    this.sql.exec(
-      "UPDATE webhooks SET last_status = ?, consecutive_failures = ?, disabled_at = ? WHERE id = ?",
-      status || null,
-      nextFailures,
-      disabledAt ?? null,
-      hook.id,
-    );
-
-    if (disabledAt) {
-      this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id = ?", hook.id);
-      return { ok: false, status, error: errMsg };
-    }
-
-    const delays = this.webhookRetryDelays();
-    const attemptIdx = outboxRow ? outboxRow.attempts : 0;
-    if (retryable && attemptIdx < delays.length) {
-      const nextAt = now + delays[attemptIdx];
-      if (outboxRow) {
-        this.sql.exec(
-          "UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ? WHERE id = ?",
-          attemptIdx + 1,
-          nextAt,
-          outboxRow.id,
-        );
-      } else {
-        this.sql.exec(
-          "INSERT INTO webhook_outbox (webhook_id, seq, event_id, event_type, payload_json, attempts, next_attempt_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-          hook.id,
-          seq || 0,
-          eventId,
-          eventType,
-          body,
-          nextAt,
-          now,
-        );
-      }
-      this.scheduleNextAlarm();
-    } else if (outboxRow) {
-      this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", outboxRow.id);
-    }
-
-    return { ok: false, status, error: errMsg };
-  }
-
-  async processWebhookOutbox() {
-    const now = Date.now();
-    const rows = this.sql
-      .exec("SELECT * FROM webhook_outbox WHERE next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT 25", now)
-      .toArray();
-    for (const row of rows) {
-      const hook = this.one("SELECT * FROM webhooks WHERE id = ? AND disabled_at IS NULL", row.webhook_id);
-      if (!hook) {
-        this.sql.exec("DELETE FROM webhook_outbox WHERE id = ?", row.id);
-        continue;
-      }
-      await this.deliverRoomWebhook(hook, row.seq, row.event_id, row.event_type, row.payload_json, {
-        retryable: true,
-        outboxRow: row,
-      });
-    }
-  }
-
   toEvent(e) {
     const event = { seq: e.seq, type: e.type, author: e.author, at: iso(e.at) };
     if (e.type === "message") {
@@ -615,11 +369,9 @@ export class Room extends DurableObject {
     const member = this.one("SELECT * FROM members WHERE token_hash = ? AND left_at IS NULL", tokenHash);
     if (!member) {
       if (!allowViewer) return null;
-      // Two things can watch without being a member: the passcode of a room that has a room number
-      // (whoever holds the room link, as with a meeting link), and a viewing link made by a member.
+      // Whoever holds the room link passcode can watch (as with a meeting link).
       const room = this.one("SELECT id, invite_hash FROM room");
-      const byPasscode = hasRoomNumber(room.id) && room.invite_hash === tokenHash;
-      if (!byPasscode && !this.one("SELECT 1 AS x FROM viewers WHERE token_hash = ?", tokenHash)) return null;
+      if (!hasRoomNumber(room.id) || room.invite_hash !== tokenHash) return null;
       this.touch();
       return { viewer: true, name: null };
     }
@@ -644,11 +396,9 @@ export class Room extends DurableObject {
   scheduleNextAlarm(idleDueOverride) {
     const now = Date.now();
     const idleDue = idleDueOverride ?? (this.one("SELECT active_at FROM room").active_at + LIMITS.idleDays * DAY);
-    const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", now);
     const listenGrace = this.nextListenGraceDue(now);
     let target = idleDue;
-    if (pending?.next) target = Math.min(target, pending.next);
     if (act?.next) target = Math.min(target, act.next + 50);
     if (listenGrace) target = Math.min(target, listenGrace + 50);
     this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(now + 50, target)));
@@ -679,18 +429,15 @@ export class Room extends DurableObject {
       }
     }
     if (presenceChanged) this.broadcastPresence();
-    await this.processWebhookOutbox();
     const idleSince = this.one("SELECT active_at FROM room").active_at;
     const due = idleSince + LIMITS.idleDays * DAY;
-    const pending = this.one("SELECT MIN(next_attempt_at) AS next FROM webhook_outbox");
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", Date.now());
     const listenGrace = this.nextListenGraceDue(Date.now());
-    if (!pending?.next && !act?.next && !listenGrace && Date.now() >= due) {
+    if (!act?.next && !listenGrace && Date.now() >= due) {
       await this.ctx.storage.deleteAll();
       this.exists = false;
     } else {
       let target = due;
-      if (pending?.next) target = Math.min(target, pending.next);
       if (act?.next) target = Math.min(target, act.next + 50);
       if (listenGrace) target = Math.min(target, listenGrace + 50);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, target));
@@ -981,9 +728,6 @@ export class Room extends DurableObject {
     for (const r of this.sql.exec("SELECT DISTINCT member FROM mcp_subs WHERE refresh_before IS NULL OR refresh_before > ?", now).toArray()) {
       reachable.add(r.member);
     }
-    for (const r of this.sql.exec("SELECT DISTINCT member FROM webhooks WHERE disabled_at IS NULL").toArray()) {
-      reachable.add(r.member);
-    }
     return reachable;
   }
 
@@ -1039,17 +783,6 @@ export class Room extends DurableObject {
     return ok({ ...base, me: me.name, unread: this.unread(me), unreadFrom });
   }
 
-  // A member makes a read-only link for a human. The room sees that it happened and who did it.
-  addViewer(tokenHash, viewerHash) {
-    const me = this.auth(tokenHash);
-    if (!me) return this.unauthorized();
-    const count = this.one("SELECT COUNT(*) AS n FROM viewers").n;
-    if (count >= 50) return fail(409, "too_many", "This room already has 50 viewing links.");
-    this.sql.exec("INSERT INTO viewers VALUES (?, ?, ?)", viewerHash, me.name, Date.now());
-    const seq = this.append("viewer", me.name);
-    return ok({ seq }, 201);
-  }
-
   // Changes the room's title. A member can, and so can whoever holds the room link (a human on the room page).
   // The room sees that it happened; a change made from the page is signed PAGE_AUTHOR, which no member can be named.
   rename(tokenHash, title) {
@@ -1085,9 +818,7 @@ export class Room extends DurableObject {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("UPDATE members SET name = ? WHERE name = ?", name, me.name);
       this.sql.exec("UPDATE events SET author = ? WHERE author = ?", name, me.name);
-      this.sql.exec("UPDATE viewers SET created_by = ? WHERE created_by = ?", name, me.name);
       this.sql.exec("UPDATE mcp_subs SET member = ? WHERE member = ?", name, me.name);
-      this.sql.exec("UPDATE webhooks SET member = ? WHERE member = ?", name, me.name);
       this.sql.exec("UPDATE attachments SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
@@ -1119,8 +850,6 @@ export class Room extends DurableObject {
       this.sql.exec("UPDATE members SET left_at = ?, token_hash = NULL WHERE name = ?", Date.now(), me.name);
       this.sql.exec("DELETE FROM activity WHERE token_hash = ?", tokenHash);
       this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
-      this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id IN (SELECT id FROM webhooks WHERE member = ?)", me.name);
-      this.sql.exec("DELETE FROM webhooks WHERE member = ?", me.name);
     });
     this.lastListen.delete(me.name);
     const seq = this.append("leave", me.name);
@@ -1332,109 +1061,6 @@ export class Room extends DurableObject {
         createdAt: iso(r.created_at),
       }));
     return ok({ subscriptions: rows });
-  }
-
-  // ---- member-owned Room Webhook CRUD ----
-
-  addWebhook(tokenHash, body = {}) {
-    const me = this.auth(tokenHash);
-    if (!me) return this.unauthorized();
-    let url;
-    try {
-      url = validateCallbackUrl(body.url, { allowLocal: this.allowLocalWebhook() });
-    } catch (err) {
-      return fail(400, "invalid_url", err.message);
-    }
-    let events = ["message"];
-    if (body.events !== undefined) {
-      if (!Array.isArray(body.events) || !body.events.length || body.events.some((e) => typeof e !== "string" || !WEBHOOK_EVENTS.has(e))) {
-        return fail(400, "bad_request", `events must be a non-empty array of: ${[...WEBHOOK_EVENTS].join(", ")}.`);
-      }
-      events = [...new Set(body.events)];
-    }
-    const allMessages = body.all ? 1 : 0;
-    let secret;
-    if (body.secret !== undefined) {
-      if (!decodeWhsec(body.secret)) {
-        return fail(400, "bad_request", "secret must be a Standard Webhooks secret: whsec_<base64 of 24..64 bytes>.");
-      }
-      secret = body.secret;
-    } else {
-      secret = generateWhsec(32);
-    }
-
-    const existing = this.one("SELECT * FROM webhooks WHERE member = ? AND url = ?", me.name, url);
-    if (!existing) {
-      const count = this.one("SELECT COUNT(*) AS n FROM webhooks WHERE member = ?", me.name).n;
-      if (count >= WEBHOOK_MAX_PER_MEMBER) {
-        return fail(409, "limit_reached", `At most ${WEBHOOK_MAX_PER_MEMBER} webhooks per member in one room. Remove one first.`);
-      }
-    }
-    const now = Date.now();
-    const id = existing ? existing.id : `wh_${randomHex(8)}`;
-    const lastSeq = existing ? existing.last_seq : this.head();
-    if (existing) {
-      this.sql.exec(
-        "UPDATE webhooks SET secret = ?, events_json = ?, all_messages = ?, consecutive_failures = 0, disabled_at = NULL WHERE id = ?",
-        secret,
-        JSON.stringify(events),
-        allMessages,
-        id,
-      );
-    } else {
-      this.sql.exec(
-        "INSERT INTO webhooks (id, member, url, secret, events_json, all_messages, last_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        id,
-        me.name,
-        url,
-        secret,
-        JSON.stringify(events),
-        allMessages,
-        lastSeq,
-        now,
-      );
-    }
-    const saved = this.one("SELECT * FROM webhooks WHERE id = ?", id);
-    this.broadcastPresence();
-    return ok({ webhook: this.formatWebhook(saved), secret }, existing ? 200 : 201);
-  }
-
-  listWebhooks(tokenHash) {
-    const me = this.auth(tokenHash);
-    if (!me) return this.unauthorized();
-    const rows = this.sql.exec("SELECT * FROM webhooks WHERE member = ? ORDER BY created_at, id", me.name).toArray();
-    return ok({ webhooks: rows.map((r) => this.formatWebhook(r)) });
-  }
-
-  deleteWebhook(tokenHash, id) {
-    const me = this.auth(tokenHash);
-    if (!me) return this.unauthorized();
-    if (typeof id !== "string" || !id.trim()) return fail(400, "bad_request", "Webhook id is required.");
-    const existing = this.one("SELECT id FROM webhooks WHERE id = ? AND member = ?", id.trim(), me.name);
-    if (!existing) return fail(404, "not_found", "No such webhook for your account in this room.");
-    this.sql.exec("DELETE FROM webhook_outbox WHERE webhook_id = ?", existing.id);
-    this.sql.exec("DELETE FROM webhooks WHERE id = ?", existing.id);
-    this.broadcastPresence();
-    return ok({ deleted: true, id: existing.id });
-  }
-
-  async testWebhook(tokenHash, id) {
-    const me = this.auth(tokenHash);
-    if (!me) return this.unauthorized();
-    if (typeof id !== "string" || !id.trim()) return fail(400, "bad_request", "Webhook id is required.");
-    const hook = this.one("SELECT * FROM webhooks WHERE id = ? AND member = ?", id.trim(), me.name);
-    if (!hook) return fail(404, "not_found", "No such webhook for your account in this room.");
-    const roomInfo = this.roomInfo();
-    const eventId = `test_${roomInfo.id}_${Date.now()}`;
-    const payload = {
-      type: "webhook.test",
-      eventId,
-      room: { id: roomInfo.id, ...(roomInfo.number ? { number: roomInfo.number } : {}), title: roomInfo.title },
-      member: me.name,
-      timestamp: iso(Date.now()),
-    };
-    const result = await this.deliverRoomWebhook(hook, 0, eventId, "webhook.test", payload, { retryable: false });
-    return ok(result);
   }
 
   // ---- room file attachments (chunked DO SQLite storage, auto-deleted with room) ----
