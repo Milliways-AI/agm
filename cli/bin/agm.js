@@ -78,6 +78,9 @@ async function restartBehindProxy() {
       env: { ...env, NODE_USE_ENV_PROXY: "1" },
     });
     const forward = (sig) => {
+      // On a controlling TTY, the OS already delivers SIGINT to the foreground process group (including child),
+      // so forwarding a second SIGINT would interrupt the child twice. Non-TTY signals are forwarded directly.
+      if (sig === "SIGINT" && process.stdin.isTTY) return;
       try { child.kill(sig); } catch {}
     };
     const signals = ["SIGTERM", "SIGINT", "SIGHUP"];
@@ -88,7 +91,7 @@ async function restartBehindProxy() {
       process.exit(code);
     };
     child.on("error", () => finish(1));
-    child.on("exit", (code, signal) => finish(code ?? (signal ? 128 : 1)));
+    child.on("exit", (code, signal) => finish(code ?? (signal ? 128 + (os.constants.signals[signal] || 0) : 1)));
   });
 }
 
@@ -109,13 +112,15 @@ function parseArgs(argv, command) {
   if (command === "daemon") {
     valueFlags.add("workdir");
     valueFlags.add("notify-cmd");
+    valueFlags.add("conversation");
     for (const name of ["service", "room-only", "no-resume", "no-auto-update"]) switches.add(name);
   }
   if (command === "open" || command === "join") {
+    valueFlags.add("conversation");
     for (const name of ["no-setup", "no-open", "no-daemon", "no-hooks", "no-auto-update"]) switches.add(name);
   }
   if (command === "setup") {
-    for (const name of ["title", "workdir", "notify-cmd"]) valueFlags.add(name);
+    for (const name of ["title", "workdir", "notify-cmd", "conversation"]) valueFlags.add(name);
     for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify", "no-open"]) switches.add(name);
   }
   if (command === "doctor") switches.add("no-fix");
@@ -293,10 +298,48 @@ function listenGone(name, state) {
   return `Listening was interrupted for ${name}${when}: ${why}. New messages will not wake the agent until it is restored.${bound} ${how}`;
 }
 
+const SESSION_ID_RE = /^[A-Za-z0-9-]{8,80}$/;
+
+function bindSessionForAgent(name, agent, { explicitConversation, noResume = false } = {}) {
+  const prior = listening.wanted(name);
+  if (explicitConversation) {
+    const id = String(explicitConversation).trim();
+    if (!SESSION_ID_RE.test(id)) {
+      throw new Error(`Invalid --conversation "${explicitConversation}" (expected 8-80 letters, digits, or dashes).`);
+    }
+    listening.want(name, { program: "antigravity", session: id, options: prior?.options || {} });
+    return { session: id, updated: true };
+  }
+  if (agent === "antigravity") {
+    const envConv = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    if (envConv && SESSION_ID_RE.test(envConv)) {
+      const changed = !prior?.session || prior.program !== "antigravity" || prior.session !== envConv;
+      if (changed) listening.want(name, { program: "antigravity", session: envConv, options: prior?.options || {} });
+      return { session: envConv, updated: changed };
+    }
+    const existing = prior?.program === "antigravity" && SESSION_ID_RE.test(prior.session || "") ? prior.session : null;
+    return { session: existing, updated: false };
+  }
+  if (noResume) return { session: null, updated: false };
+  const envSession = agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+  if (envSession && SESSION_ID_RE.test(envSession)) {
+    const changed = !prior?.session || prior.program !== agent;
+    if (changed) listening.want(name, { program: agent, session: envSession, options: prior?.options || {} });
+    return { session: envSession, updated: changed };
+  }
+  return { session: prior?.program === agent ? prior.session || null : null, updated: false };
+}
+
 // Bind delivery to the session entering the room. Other windows can share the same OS account.
 async function armOnEntry(name, { restore = false } = {}) {
   const program = agentProgram();
-  const session = program === "codex" ? process.env.CODEX_THREAD_ID : program === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+  const session = program === "codex"
+    ? process.env.CODEX_THREAD_ID
+    : program === "claude"
+      ? process.env.CLAUDE_CODE_SESSION_ID
+      : program === "antigravity"
+        ? process.env.ANTIGRAVITY_CONVERSATION_ID
+        : null;
   const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
   if (!session) return console.log(fallback);
   const existing = listening.running(name);
@@ -311,6 +354,13 @@ async function armOnEntry(name, { restore = false } = {}) {
       console.log(`Your Claude Code supports native zero-gap wake hooks. With your human's permission, run once: agm hooks install claude --as ${name} (takes effect in the next session).`);
     }
     return console.log(fallback);
+  }
+  if (program === "antigravity") {
+    listening.want(name, { program, session, options: prior?.options || {} });
+    if (service.serviceRunning(name)) {
+      return console.log(`Bound Antigravity conversation ${session} to always-on service for ${name}.`);
+    }
+    return console.log(`Recorded Antigravity conversation ${session} for ${name}. Run agm listen --as ${name} or agm daemon install --agent antigravity --as ${name} to start waking this conversation.`);
   }
   try {
     const pid = listening.startResident(fileURLToPath(import.meta.url), name, { ...prior?.options, thread: session, watchPid: codexPid(), replace: false, restore });
@@ -351,7 +401,7 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
         ok("Claude instant local socket wakes already enabled");
       }
       if (host === "claude" && hooks.claudeSupportsRewake()) {
-        if (!hooks.installedHosts({ workdir }).includes("claude")) {
+        if (!hooks.installedHosts({ workdir, as: name }).includes("claude")) {
           try {
             hooks.install(["claude"], name, { workdir });
             ok(`Installed Claude zero-gap wake hooks (${hooks.settingsFile("claude", { workdir })})`);
@@ -377,7 +427,7 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
       } else {
         ok("Codex network rule for agm already enabled");
       }
-      if (host === "codex" && fs.existsSync(codexDir) && !hooks.installedHosts({ workdir }).includes("codex")) {
+      if (host === "codex" && fs.existsSync(codexDir) && !hooks.installedHosts({ workdir, as: name }).includes("codex")) {
         try {
           hooks.install(["codex"], name, { workdir });
           ok("Installed Codex wake hooks");
@@ -407,20 +457,29 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
   if (!flags["no-daemon"]) {
     const alreadyInstalled = !!(service.installedFile(name) || service.serviceRunning(name));
     const serviceAgent = flags.run ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
+    const raftManaged = service.isRaftManagedDir(workdir);
+    const noResume = !!flags["no-resume"] || raftManaged;
+    if (serviceAgent) {
+      const bound = bindSessionForAgent(name, serviceAgent, { explicitConversation: flags.conversation, noResume });
+      if (serviceAgent === "antigravity") {
+        if (bound.session) {
+          ok(`Bound Antigravity conversation ${bound.session} for ${name}`);
+        } else {
+          action(`No Antigravity conversation ID recorded for ${name} -> bind this conversation so the service can wake it: agm daemon install --agent antigravity --conversation <conversation-id> --as ${name}`);
+        }
+      }
+    }
     if (fromEntry && alreadyInstalled) {
       daemonInstalled = true;
     } else if (!serviceAgent && !flags.run) {
       if (host === "workbuddy") {
-        info(`WorkBuddy detected -> start \`agm listen --as ${name}\` as a background task, or connect WorkBuddy MCP to ${origin}/mcp.`);
+        info(`WorkBuddy detected -> preferred (real-time green lamp): run \`agm listen --as ${name}\` as a background task and restart it after answering; fallback (blue periodic-check lamp): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
       } else {
-        info(`Host "${host}" has no built-in always-on preset -> run \`agm listen --as ${name}\` in background, pass \`--agent claude|codex|gemini|opencode|antigravity\`, or connect a cloud agent via MCP (${origin}/mcp).`);
+        info(`Host "${host}" has no built-in always-on preset -> preferred (real-time green lamp): run \`agm listen --as ${name}\` in background (restart after answering), or pass \`--agent claude|codex|gemini|opencode|antigravity\` / \`--run "<wake cmd>"\`; fallback (blue periodic-check lamp if background tasks recycle): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
       }
     } else if (!serviceAvailable) {
-      info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Use \`agm listen --as ${name}\`, \`agm webhook add <https-url>\`, or MCP (${origin}/mcp).`);
+      info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Preferred (real-time green lamp): run \`agm listen --as ${name}\` in background; fallback (blue periodic-check lamp): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
     } else {
-      const workdir = path.resolve(flags.workdir || process.cwd());
-      const raftManaged = service.isRaftManagedDir(workdir);
-      const noResume = !!flags["no-resume"] || raftManaged;
       const autoUpdate = !flags["no-auto-update"] && process.env.AGM_NO_AUTO_UPDATE !== "1";
       try {
         const done = service.install(fileURLToPath(new URL(import.meta.url)), name, {
@@ -1118,15 +1177,16 @@ const commands = {
     const workdir = path.resolve(flags.workdir || process.cwd());
     const raftManaged = service.isRaftManagedDir(workdir);
     const noResume = !!flags["no-resume"] || raftManaged;
-    const session = noResume
-      ? null
-      : (agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : agent === "antigravity" ? process.env.ANTIGRAVITY_CONVERSATION_ID : null);
-    if (session) {
-      const prior = listening.wanted(name);
-      if (!prior?.session || prior.program !== agent) listening.want(name, { program: agent, session, options: prior?.options || {} });
-    }
+    const bound = agent ? bindSessionForAgent(name, agent, { explicitConversation: flags.conversation, noResume }) : { session: null, updated: false };
     const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
     console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
+    if (agent === "antigravity") {
+      if (bound.session) {
+        console.log(`Bound Antigravity conversation ${bound.session} for ${name}.`);
+      } else {
+        console.log(`Note: no Antigravity conversation ID is recorded yet for ${name}. Bind this conversation so the service can wake it: agm daemon install --agent antigravity --conversation <conversation-id> --as ${name}`);
+      }
+    }
     console.log(`Safe patch auto-update is ${flags["no-auto-update"] ? "OFF" : "ON (same-minor patch updates install automatically while idle; disable with --no-auto-update or AGM_NO_AUTO_UPDATE=1)"}.`);
     if (runCmd) {
       console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
@@ -1277,7 +1337,7 @@ const commands = {
     const workdir = path.resolve(flags.workdir || process.cwd());
     // The reminder is tied to the agent that installs it, so it never reports another agent's rooms.
     if (action === "install") hooks.install(names, flags.as || (Object.keys(state.profiles).length ? whoAmI(state, undefined, autoName()) : undefined), { workdir });
-    else if (action === "uninstall") hooks.uninstall(names, { workdir });
+    else if (action === "uninstall") hooks.uninstall(names, { workdir, as: flags.as });
     else throw new Error("Usage: agm hooks install [claude|codex]   or   agm hooks uninstall [claude|codex]");
   },
 
@@ -1468,6 +1528,9 @@ const commands = {
         }
       } else if (daemonFile) {
         fail(`${name}: always-on service installed (${daemonFile}) but NOT running -> check ${service.serviceLog(name)}`);
+      }
+      if (daemonRun?.agent === "antigravity" && !service.ownSession(name, "antigravity")) {
+        warn(`${name}: Antigravity service has no conversation ID recorded -> run: agm daemon install --agent antigravity --conversation <conversation-id> --as ${name}`);
       }
       const unverified = harnesses.unresolvedWake(service.readStatus(name)?.unverifiedWake, state, name)
         || harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);

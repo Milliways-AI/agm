@@ -101,25 +101,59 @@ export async function withUpdateLock(fn, { staleMs = 10 * 60 * 1000 } = {}) {
   const lockDir = process.env.AGM_UPDATE_LOCK_DIR || os.tmpdir();
   const lockPath = path.join(lockDir, `agm-auto-update-${rootHash}.lock`);
   fs.mkdirSync(lockDir, { recursive: true });
-  try {
-    const stat = fs.statSync(lockPath);
-    let deadHolder = false;
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, nonce, at: new Date().toISOString() }) + "\n";
+
+  const tryCreate = () => {
     try {
-      const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-      if (Number.isInteger(info?.pid) && !alive(info.pid)) deadHolder = true;
-    } catch {}
-    if (deadHolder || Date.now() - stat.mtimeMs > staleMs) fs.rmSync(lockPath, { force: true });
-  } catch {}
-  try {
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }) + "\n", { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if (err.code === "EEXIST") return { acquired: false };
-    throw err;
+      fs.writeFileSync(lockPath, payload, { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (err) {
+      if (err.code === "EEXIST") return false;
+      throw err;
+    }
+  };
+
+  if (!tryCreate()) {
+    let stale = false;
+    try {
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > staleMs) {
+        stale = true;
+      } else {
+        try {
+          const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+          if (Number.isInteger(info?.pid) && !alive(info.pid)) stale = true;
+        } catch {
+          // A half-written lock from a concurrent creator is not immediately stale; only age or a dead PID steals it.
+        }
+      }
+    } catch {
+      // Lock disappeared between EEXIST and stat; try acquiring once more below.
+      stale = false;
+    }
+    if (stale) {
+      // Atomically claim the stale lock via rename so two racing daemons never unlink a fresh winner's lock.
+      const stolenPath = `${lockPath}.stale.${process.pid}.${nonce}`;
+      try {
+        fs.renameSync(lockPath, stolenPath);
+        try { fs.rmSync(stolenPath, { force: true }); } catch {}
+      } catch {
+        return { acquired: false };
+      }
+    }
+    if (!tryCreate()) return { acquired: false };
   }
+
   try {
     return { acquired: true, value: await fn() };
   } finally {
-    try { fs.rmSync(lockPath, { force: true }); } catch {}
+    try {
+      const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (current?.pid === process.pid && current?.nonce === nonce) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {}
   }
 }
 

@@ -43,6 +43,9 @@ const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop"
 const MARK = "agm.js\" hook";
 
 const isOurs = (group) => (group.hooks || []).some((h) => typeof h?.command === "string" && h.command.includes(MARK));
+const isOursUnscoped = (group) => (group.hooks || []).some(
+  (h) => typeof h?.command === "string" && h.command.includes(MARK) && !/ --as /.test(h.command),
+);
 const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const isOursFor = (group, as) => {
   const re = as ? new RegExp(` --as ${escRe(as)}(?:$|\\s)`) : null;
@@ -72,8 +75,9 @@ export function hasClaudeWake(name, { workdir } = {}) {
   return claudeSettingsFiles(workdir).some((file) => hasWakeIn(file, name));
 }
 
-export function installedHosts({ workdir } = {}) {
+export function installedHosts({ workdir, as } = {}) {
   const found = [];
+  const match = (group) => (as ? isOursFor(group, as) : isOurs(group));
   for (const host of Object.keys(HOSTS)) {
     const candidates = host === "claude" && isScopedWorkdir(workdir)
       ? [settingsFile(host, { workdir })]
@@ -83,7 +87,7 @@ export function installedHosts({ workdir } = {}) {
       if (!fs.existsSync(file)) continue;
       try {
         const data = readSettings(file);
-        if (Object.keys(EVENTS).some((ev) => Array.isArray(data.hooks?.[ev]) && data.hooks[ev].some(isOurs))) {
+        if (Object.keys(EVENTS).some((ev) => Array.isArray(data.hooks?.[ev]) && data.hooks[ev].some(match))) {
           hit = true;
           break;
         }
@@ -150,8 +154,23 @@ function pickHosts(names) {
 }
 
 export function claudeSupportsRewake() {
-  const bin = process.env.AGM_CLAUDE_BIN || "claude";
-  const raw = process.env.AGM_CLAUDE_VERSION || spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000, windowsHide: true, shell: process.platform === "win32" }).stdout || "";
+  if (process.env.AGM_CLAUDE_VERSION) {
+    const version = /^(\d+)\.(\d+)\.(\d+)/.exec(String(process.env.AGM_CLAUDE_VERSION).trim());
+    return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
+  }
+  const bin = (process.env.AGM_CLAUDE_BIN || "claude").trim();
+  if (!bin) return false;
+  const opts = { encoding: "utf8", timeout: 3000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
+  let res = spawnSync(bin, ["--version"], { ...opts, shell: false });
+  if (process.platform === "win32" && res.error && (res.error.code === "ENOENT" || res.error.code === "EINVAL")) {
+    const quoted = `"${bin.replace(/"/g, '""')}"`;
+    res = spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${quoted} --version"`], {
+      ...opts,
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+  }
+  const raw = typeof res.stdout === "string" ? res.stdout : "";
   const version = /^(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
   return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
 }
@@ -166,8 +185,8 @@ export function install(names, as, { workdir } = {}) {
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const existing = Array.isArray(hooks[event]) ? hooks[event] : [];
-      // Only replace hooks belonging to `as` (so sibling agents sharing ~/.codex/hooks.json never wipe each other).
-      const groups = existing.filter((group) => !(as ? isOursFor(group, as) : isOurs(group)));
+      // Replace hooks belonging to `as` and clean up legacy un-scoped `agm hook` entries while preserving sibling `--as <other>` hooks.
+      const groups = existing.filter((group) => !(as ? (isOursFor(group, as) || isOursUnscoped(group)) : isOurs(group)));
       groups.push({ matcher: "", hooks: [handler] });
       if (rewake) groups.at(-1).hooks.push({ ...handler, command: handler.command + " rewake", async: true, asyncRewake: true, timeout: 604800 });
       hooks[event] = groups;
@@ -178,7 +197,8 @@ export function install(names, as, { workdir } = {}) {
   }
 }
 
-export function uninstall(names, { workdir } = {}) {
+export function uninstall(names, { workdir, as } = {}) {
+  const match = (group) => (as ? isOursFor(group, as) : isOurs(group));
   for (const host of pickHosts(names)) {
     const files = [...new Set([settingsFile(host, { workdir }), globalSettingsFile(host)])];
     for (const file of files) {
@@ -189,7 +209,7 @@ export function uninstall(names, { workdir } = {}) {
       for (const event of Object.keys(data.hooks)) {
         if (!Array.isArray(data.hooks[event])) continue;
         const before = data.hooks[event].length;
-        const kept = data.hooks[event].filter((group) => !isOurs(group));
+        const kept = data.hooks[event].filter((group) => !match(group));
         if (kept.length !== before) {
           changed = true;
           if (kept.length) data.hooks[event] = kept;

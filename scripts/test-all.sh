@@ -52,8 +52,8 @@ fi
 export AGM_TEST_API="http://127.0.0.1:${PORT}/v1"
 export AGM_TEST_ORIGIN="http://127.0.0.1:${PORT}"
 
-echo "=== 1/2 Protocol + OAuth/MCP + audit + 0.9.33 RoomBox/End tests ==="
-node --test "$ROOT/tests/protocol.test.js" "$ROOT/tests/mcp-oauth.test.js" "$ROOT/tests/audit-0931.test.js" "$ROOT/tests/room-browser-end.test.js"
+echo "=== 1/2 Protocol + OAuth/MCP + audit + 0.9.33 RoomBox/End + 0.9.37 polish tests ==="
+node --test "$ROOT/tests/protocol.test.js" "$ROOT/tests/mcp-oauth.test.js" "$ROOT/tests/audit-0931.test.js" "$ROOT/tests/room-browser-end.test.js" "$ROOT/tests/polish-0937.test.js"
 
 echo "=== 2/2 CLI tests ==="
 if [ -n "${AGM_CLI_PATTERN:-}" ]; then

@@ -495,26 +495,28 @@ async function boxRequest(request, env, route) {
   const tokenHash = await sha256(cred.value);
   const stub = roomBox(env, cred.boxId);
 
+  const answerBox = async (result) => (result.status === 401 ? refused(env, request, send(result)) : send(result));
+
   if (route === "GET /v1/box/rooms") {
-    return send(await stub.getRooms(tokenHash));
+    return answerBox(await stub.getRooms(tokenHash));
   }
   if (route === "POST /v1/box/rooms/merge") {
     const { value: body, tooLarge } = await readJson(request);
     if (tooLarge) return error(413, "too_large", "Request body is too large.");
     if (!body) return error(400, "bad_request", "Send a JSON object with rooms.");
-    return send(await stub.mergeRooms(tokenHash, body));
+    return answerBox(await stub.mergeRooms(tokenHash, body));
   }
   if (route === "POST /v1/box/claim-ticket") {
     const { value: body } = await readJson(request);
     const ttlMs = Number(body?.ttlMs) || undefined;
     const ticket = `agm_t_${cred.boxId}_${randomSecret().slice(0, 28)}`;
     const result = await stub.createClaim(tokenHash, { codeHash: await sha256(ticket), ttlMs });
-    if (result.status !== 201) return send(result);
+    if (result.status !== 201) return answerBox(result);
     return json({ ...result.body, ticket }, 201);
   }
   const delRoom = /^DELETE \/v1\/box\/rooms\/([0-9-]{9,11})$/.exec(route);
   if (delRoom) {
-    return send(await stub.hideRoom(tokenHash, delRoom[1]));
+    return answerBox(await stub.hideRoom(tokenHash, delRoom[1]));
   }
   return error(404, "not_found", "Unknown sync box endpoint.");
 }

@@ -354,7 +354,7 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
 
   // 5) Auto-install missing wake hooks (scoped to this daemon's own agent program & workdir so multi-agent hosts never pollute global ~/.claude/settings.json)
   try {
-    const installed = hooks.installedHosts({ workdir: effectiveWorkdir });
+    const installed = hooks.installedHosts({ workdir: effectiveWorkdir, as: name });
     if (agent === "claude" && hooks.claudeSupportsRewake()) {
       if (effectiveWorkdir && path.resolve(effectiveWorkdir) !== path.resolve(os.homedir())) {
         if (hooks.cleanGlobalHooksFor("claude", name)) {
@@ -561,7 +561,13 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
       continue;
     }
 
-    const own = run || noResume || failures > 0 ? null : ownSession(name, agent);
+    // Antigravity wakes only via its recorded conversation ID (there is no fresh-CLI fallback),
+    // so never discard its recorded conversation after a transient failure or noResume flag.
+    const own = run
+      ? null
+      : agent === "antigravity"
+        ? ownSession(name, agent)
+        : (noResume || failures > 0 ? null : ownSession(name, agent));
     const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
     const text = hits.update ? listening.updateNotice(name, hits.update).replace(/\n3\. Start listening again[^\n]*/, "") : listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
     const rooms = hits.update ? [] : hits.map((hit) => hit.room);
@@ -576,7 +582,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     let code;
     let tail = "";
     let deliveryHow = spec.how;
-    let verified = true;
+    let verified = false;
     let unconfirmed = [];
     {
       // 1) Antigravity App: deliver directly to the conversation via local agentapi, then confirm readSeq moved.
@@ -685,24 +691,32 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
           clearInterval(timer);
           await report(0);
         }
-        if (code === 0 && targets.length) {
-          const check = await harnesses.verifyDelivery(name, targets, { timeoutMs: 0 });
-          verified = check.verified;
-          unconfirmed = check.unconfirmed;
-          if (!verified) {
-            log(`Warning: agent exited 0 without advancing readSeq in ${unconfirmed.map((u) => u.title).join(", ")}.`);
+        if (code === 0) {
+          if (targets.length) {
+            const check = await harnesses.verifyDelivery(name, targets, { timeoutMs: 0 });
+            verified = check.verified;
+            unconfirmed = check.unconfirmed;
+            if (!verified) {
+              log(`Warning: agent exited 0 without advancing readSeq in ${unconfirmed.map((u) => u.title).join(", ")}.`);
+            }
+          } else {
+            verified = true;
           }
+        } else {
+          verified = false;
         }
       }
     }
     const nowIso = new Date().toISOString();
-    log(`The agent finished (exit code ${code}, ${verified ? "confirmed read" : "unconfirmed"}).`);
-    const unverifiedWake = code === 0 && !verified && unconfirmed.length
+    const isVerified = code === 0 && verified;
+    const outcome = code !== 0 ? "failed" : isVerified ? "confirmed read" : "unconfirmed";
+    log(`The agent finished (exit code ${code}, ${outcome}).`);
+    const unverifiedWake = code === 0 && !isVerified && unconfirmed.length
       ? { at: nowIso, how: deliveryHow, rooms: unconfirmed }
       : null;
     writeStatus(name, {
       mode: "watching",
-      lastWake: { at: nowIso, how: deliveryHow, code, verified },
+      lastWake: { at: nowIso, how: deliveryHow, code, verified: isVerified },
       unverifiedWake,
     });
     if (code === 0) {
@@ -728,7 +742,8 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
       const prev = listening.memo(name);
       if (hits.update) listening.commit(name, { ...prev, updateTold: undefined });
       else if (hits.memo) listening.commit(name, { ...prev, wakes: hits.memo.wakes });
-      await sleep(Math.min(15 * 60 * 1000, 60000 * 2 ** (failures - 1)));
+      const baseRetryMs = Math.max(50, Number(process.env.AGM_RETRY_MS) || 60000);
+      await sleep(Math.min(15 * 60 * 1000, baseRetryMs * 2 ** (failures - 1)));
     }
   }
 }
@@ -959,7 +974,7 @@ export function describe(name) {
   const found = serviceRunning(name);
   if (!file && !found) return `No always-on service for ${name}. To be woken whenever this computer is on: agm daemon install --agent claude (or codex) --as ${name}`;
   if (!found) return `The always-on service for ${name} is installed (${file}) but not running. The system restarts it within seconds; if this stays, see ${serviceLog(name)}.`;
-  const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}${found.lastWake.verified === false ? ", unconfirmed" : ""}`}).` : "";
+  const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}${found.lastWake.code === 0 && found.lastWake.verified === false ? ", unconfirmed" : ""}`}).` : "";
   const pending = harnesses.unresolvedWake(found.unverifiedWake, load(), name);
   const warn = pending ? ` Warning: wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
   const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : found.mode === "updating" ? "it is auto-updating agm" : "it is watching the rooms and will wake the agent";

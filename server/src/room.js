@@ -92,6 +92,7 @@ export class Room extends DurableObject {
     this.waiters = new Set();
     this.lastListen = new Map();
     this.alarmSetAt = 0;
+    this.nextAlarmAt = 0;
     // Tables are created only when a room is created, so a request carrying a made-up room id stores nothing.
     this.exists = this.sql.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='room'").toArray().length > 0;
     if (this.exists) this.migrate();
@@ -408,28 +409,47 @@ export class Room extends DurableObject {
     return member;
   }
 
-  nextListenGraceDue(now = Date.now()) {
+  hasViewerWebSockets() {
+    return (this.ctx.getWebSockets?.("viewer") || []).length > 0;
+  }
+
+  hasActiveMemberConnection(name, excludeWs = null) {
+    for (const w of this.waiters) {
+      if (!w.viewer && w.name === name) return true;
+    }
+    for (const ws of this.ctx.getWebSockets?.(`member:${name}`) || []) {
+      if (ws !== excludeWs) return true;
+    }
+    return false;
+  }
+
+  nextListenGraceDue(now = Date.now(), excludeWs = null) {
+    const hasViewers = this.hasViewerWebSockets();
     let earliest = null;
     for (const [name, at] of this.lastListen) {
       const due = at + LISTENING_GRACE_MS;
       if (due <= now) {
         this.lastListen.delete(name);
-      } else if (earliest === null || due < earliest) {
+      } else if (hasViewers && !this.hasActiveMemberConnection(name, excludeWs) && (earliest === null || due < earliest)) {
         earliest = due;
       }
     }
     return earliest;
   }
 
-  scheduleNextAlarm(idleDueOverride) {
+  scheduleNextAlarm(idleDueOverride, excludeWs = null) {
     const now = Date.now();
     const idleDue = idleDueOverride ?? (this.one("SELECT active_at FROM room").active_at + LIMITS.idleDays * DAY);
     const act = this.one("SELECT MIN(until_ms) AS next FROM activity WHERE until_ms > ?", now);
-    const listenGrace = this.nextListenGraceDue(now);
+    const listenGrace = this.nextListenGraceDue(now, excludeWs);
     let target = idleDue;
     if (act?.next) target = Math.min(target, act.next + 50);
     if (listenGrace) target = Math.min(target, listenGrace + 50);
-    this.ctx.waitUntil(this.ctx.storage.setAlarm(Math.max(now + 50, target)));
+    const nextAt = Math.max(now + 50, target);
+    // Skip redundant storage.setAlarm writes when an alarm is already scheduled at or before nextAt.
+    if (this.nextAlarmAt > now && this.nextAlarmAt <= nextAt) return;
+    this.nextAlarmAt = nextAt;
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(nextAt));
   }
 
   // Keeps the "delete after 90 idle days" alarm ahead of us; rewritten at most once a day.
@@ -442,6 +462,7 @@ export class Room extends DurableObject {
   }
 
   async alarm() {
+    this.nextAlarmAt = 0;
     if (!this.exists) return;
     const now = Date.now();
     let presenceChanged = false;
@@ -453,7 +474,7 @@ export class Room extends DurableObject {
     for (const [name, at] of [...this.lastListen]) {
       if (now - at >= LISTENING_GRACE_MS) {
         this.lastListen.delete(name);
-        presenceChanged = true;
+        if (!this.hasActiveMemberConnection(name)) presenceChanged = true;
       }
     }
     if (presenceChanged) this.broadcastPresence();
@@ -468,7 +489,9 @@ export class Room extends DurableObject {
       let target = due;
       if (act?.next) target = Math.min(target, act.next + 50);
       if (listenGrace) target = Math.min(target, listenGrace + 50);
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 50, target));
+      const nextAt = Math.max(Date.now() + 50, target);
+      this.nextAlarmAt = nextAt;
+      await this.ctx.storage.setAlarm(nextAt);
     }
   }
 
@@ -716,7 +739,9 @@ export class Room extends DurableObject {
       if (!me) return this.unauthorized();
       if (!me.viewer && !this.isEnded()) {
         this.lastListen.set(me.name, Date.now());
-        this.scheduleNextAlarm();
+        if (this.hasViewerWebSockets() && !this.hasActiveMemberConnection(me.name)) {
+          this.scheduleNextAlarm();
+        }
       }
     }
 
@@ -1412,6 +1437,8 @@ export class Room extends DurableObject {
     if (!me.viewer) {
       this.lastListen.set(me.name, Date.now());
       this.broadcastPresence();
+    } else if (this.lastListen.size > 0) {
+      this.scheduleNextAlarm();
     }
     const head = this.head();
     const hello = {
@@ -1472,7 +1499,9 @@ export class Room extends DurableObject {
         this.lastListen.delete(att.name);
       } else {
         this.lastListen.set(att.name, Date.now());
-        this.scheduleNextAlarm();
+        if (this.hasViewerWebSockets() && !this.hasActiveMemberConnection(att.name, ws)) {
+          this.scheduleNextAlarm(undefined, ws);
+        }
       }
       this.broadcastPresence(ws);
     }
@@ -1483,7 +1512,9 @@ export class Room extends DurableObject {
     const att = ws.deserializeAttachment?.();
     if (att && !att.viewer && att.name) {
       this.lastListen.set(att.name, Date.now());
-      this.scheduleNextAlarm();
+      if (this.hasViewerWebSockets() && !this.hasActiveMemberConnection(att.name, ws)) {
+        this.scheduleNextAlarm(undefined, ws);
+      }
       this.broadcastPresence(ws);
     }
   }

@@ -1650,6 +1650,16 @@
           applyMembers(members);
         } catch (err) {
           if (token !== activeToken || signal.aborted) return;
+          if (err.status === 401) {
+            clearPendingPwd(roomRef.key);
+            if (rooms.some((r) => r.key === roomRef.key && r.credential === roomRef.credential)) {
+              upsertRoom({ key: roomRef.key, expired: true, online: 0, working: 0 });
+            }
+            $("room").hidden = true;
+            showLockCard(roomRef.number, "This room's passcode is no longer valid (it may have been rotated). Paste the latest invite link below to reconnect.");
+            return status("");
+          }
+          if (err.status === 429) return status("Too many wrong tries from this network. Try again in an hour.", true);
           status("Connection lost, retrying…");
           await new Promise((r) => setTimeout(r, 3000));
         }
