@@ -57,8 +57,8 @@ fi
 export AGM_TEST_API="http://127.0.0.1:${PORT}/v1"
 export AGM_TEST_ORIGIN="http://127.0.0.1:${PORT}"
 
-echo "=== 1/2 Protocol + OAuth/MCP + audit + 0.9.33 RoomBox/End + 0.9.37 polish + 0.9.38 hardening + 0.9.39 fixes + Antigravity CLI wake tests ==="
-node --test "$ROOT/tests/protocol.test.js" "$ROOT/tests/mcp-oauth.test.js" "$ROOT/tests/audit-0931.test.js" "$ROOT/tests/room-browser-end.test.js" "$ROOT/tests/polish-0937.test.js" "$ROOT/tests/hardening-0938.test.js" "$ROOT/tests/fixes-0939.test.js" "$ROOT/tests/antigravity-cli-wake.test.js"
+echo "=== 1/2 Protocol + OAuth/MCP + audit + 0.9.33 RoomBox/End + 0.9.37 polish + 0.9.38 hardening + 0.9.39 fixes + Antigravity CLI wake + Wake Contract tests ==="
+node --test "$ROOT/tests/protocol.test.js" "$ROOT/tests/mcp-oauth.test.js" "$ROOT/tests/audit-0931.test.js" "$ROOT/tests/room-browser-end.test.js" "$ROOT/tests/polish-0937.test.js" "$ROOT/tests/hardening-0938.test.js" "$ROOT/tests/fixes-0939.test.js" "$ROOT/tests/antigravity-cli-wake.test.js" "$ROOT/tests/wake-contract.test.js"
 
 echo "=== 2/2 CLI tests ==="
 if [ -n "${AGM_CLI_PATTERN:-}" ]; then

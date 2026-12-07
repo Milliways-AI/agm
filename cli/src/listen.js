@@ -21,7 +21,8 @@ import { call, ApiError, DEFAULT_API, latestSeen, noteServerCli } from "./api.js
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, mutateState, removeLocalRoom } from "./state.js";
-import { codexQueueAdd, antigravitySend, verifyDelivery } from "./harnesses.js";
+import { verifyDelivery } from "./harnesses.js";
+import * as adapters from "./adapters/index.js";
 import { alive, stateDir as dir, safeName as safe } from "./util.js";
 
 export { alive };
@@ -875,13 +876,17 @@ export async function listenHook(name, session) {
   }
 }
 
-// Codex or Antigravity App: stay resident and push each notice into the session we were started from.
-export async function listenResident(name, { thread, conversation, codex = "codex", watchPid, restore, ...options }) {
-  const isAntigravity = !!conversation;
-  const program = isAntigravity ? "antigravity" : "codex";
-  const targetId = isAntigravity ? conversation : thread;
+// Resident listener: stay running and push each notice into a live session via its wake adapter
+// (Codex thread, Antigravity conversation, or external `agm-wake/1` `--wake-cmd`).
+export async function listenResident(name, { thread, conversation, wakeCmd, session, codex = "codex", watchPid, restore, ...options }) {
+  const isWakeCmd = !!wakeCmd;
+  const isAntigravity = !isWakeCmd && !!conversation;
+  const program = isWakeCmd ? "wake-cmd" : isAntigravity ? "antigravity" : "codex";
+  const targetId = isWakeCmd ? (session || "wake-cmd") : isAntigravity ? conversation : thread;
+  const adapter = isWakeCmd ? null : adapters.getAdapter(program);
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
-  const holder = claim(name, isAntigravity ? { conversation } : { thread });
+  const claimInfo = isWakeCmd ? { wakeCmd: true, ...(session ? { session } : {}) } : isAntigravity ? { conversation } : { thread };
+  const holder = claim(name, claimInfo);
   if (holder) return log(`Another listener is already running for ${name} (process ${holder.pid}). Stopping.`);
   const quit = onSignals(name);
   if (restore) {
@@ -892,13 +897,18 @@ export async function listenResident(name, { thread, conversation, codex = "code
   } else {
     want(name, { program, session: targetId, ...(watchPid ? { hostPid: watchPid } : {}), options: keep(options) });
   }
-  log(`Listening for ${name}; waking ${isAntigravity ? "Antigravity conversation" : "Codex session"} ${targetId}.`);
+  const targetDesc = isWakeCmd
+    ? `wake-cmd (agm-wake/1${session ? `, session ${session}` : ""})`
+    : isAntigravity
+      ? `Antigravity conversation ${targetId}`
+      : `Codex session ${targetId}`;
+  log(`Listening for ${name}; waking ${targetDesc}.`);
   // The listener ends with the host program it was started under. Where that program could not be told,
   // it ends after a day instead of staying for ever.
   const startedMs = Date.now();
   const guard = setInterval(() => {
     if (watchPid ? !alive(watchPid) : Date.now() - startedMs > 24 * 3600 * 1000) {
-      log(watchPid ? `The ${isAntigravity ? "Antigravity" : "Codex"} session ended. Stopping.` : "Listened for a day. Stopping; run agm listen again to go on.");
+      log(watchPid ? `The ${isWakeCmd ? "host" : isAntigravity ? "Antigravity" : "Codex"} session ended. Stopping.` : "Listened for a day. Stopping; run agm listen again to go on.");
       quit(watchPid ? "session-ended" : "day");
     }
   }, 30000);
@@ -915,44 +925,13 @@ export async function listenResident(name, { thread, conversation, codex = "code
     return quit(why);
   };
 
-  const readSavedAuthEnv = () => {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(dir(), `service-${safe(name)}.env.json`), "utf8"));
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  };
-
-  const deliverOnce = async (text) => {
-    if (isAntigravity) {
-      const env = process.env.ANTIGRAVITY_LS_ADDRESS ? undefined : readSavedAuthEnv();
-      const res = await antigravitySend(conversation, text, env ? { env } : undefined);
+  const deliverOnce = async (text, hits) => {
+    if (isWakeCmd) {
+      const payload = adapters.buildWakePayload({ name, session: session || null, cwd: process.cwd(), hits, notice: text });
+      const res = await adapters.invokeWakeContract({ command: wakeCmd, payload, cwd: process.cwd() });
       return { delivered: !!res.ok, errText: res.error || "" };
     }
-    // On Windows with multiline text, prefer stdin JSON-RPC (`codex app-server`) first so cmd.exe never splits lines.
-    if (process.platform === "win32" && /[\r\n]/.test(text)) {
-      const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
-      if (viaRpc.ok) return { delivered: true, errText: "" };
-    }
-    // shell on Windows only: npm puts codex there as a .cmd file, which cannot be started without one.
-    const winShell = process.platform === "win32";
-    const q = (a) => {
-      const s = String(a).replace(/[\r\n]+/g, " ");
-      return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/%/g, "%%").replace(/"/g, '""')}"`;
-    };
-    const rawArgs = ["queue", "--thread", thread, "--message", text];
-    const sent = spawnSync(winShell ? q(codex) : codex, winShell ? rawArgs.map(q) : rawArgs, { encoding: "utf8", timeout: 60000, windowsHide: true, shell: winShell });
-    if (sent.status === 0) return { delivered: true, errText: "" };
-    let errText = (sent.stderr || sent.error?.message || "").trim();
-    // Fallback: if codex ran and rejected queueing (e.g. thread not loaded on the shared daemon),
-    // enqueue via `codex app-server` thread/queue/add.
-    if (!sent.error && errText) {
-      const viaRpc = await codexQueueAdd(thread, text, undefined, { codexBin: codex });
-      if (viaRpc.ok) return { delivered: true, errText: "" };
-      if (viaRpc.error) errText = `${errText}; rpc fallback: ${viaRpc.error}`;
-    }
-    return { delivered: false, errText };
+    return adapter.deliverResident({ name, targetId, text, codexBin: codex });
   };
 
   let failures = 0;
@@ -969,7 +948,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
         release(name);
         startResident(update.script(), name, {
           ...options,
-          ...(isAntigravity ? { conversation } : { thread }),
+          ...(isWakeCmd ? { wakeCmd, session } : isAntigravity ? { conversation } : { thread }),
           watchPid,
           replace: false,
           restore: true,
@@ -981,7 +960,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
     const text = hits.update
       ? updateNotice(name, hits.update)
       : notice(name, hits, { again: false, inline: process.platform !== "win32" });
-    const { delivered, errText } = await deliverOnce(text);
+    const { delivered, errText } = await deliverOnce(text, hits);
     if (delivered) {
       failures = 0;
       if (hits.update) {
@@ -1019,7 +998,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
           return;
         }
         log(`Wake for ${first.unconfirmed.map((u) => u.title).join(", ")} was not confirmed read; retrying once.`);
-        const retried = await deliverOnce(text);
+        const retried = await deliverOnce(text, hits);
         if (ac.signal.aborted) return;
         const second = retried.delivered
           ? await verifyDelivery(name, targets, { signal: ac.signal })
@@ -1033,7 +1012,7 @@ export async function listenResident(name, { thread, conversation, codex = "code
         } else {
           cur.unverifiedWake = {
             at: new Date().toISOString(),
-            how: isAntigravity ? `antigravity ${conversation}` : `codex-resident ${thread}`,
+            how: isWakeCmd ? "wake-cmd" : isAntigravity ? `antigravity ${conversation}` : `codex-resident ${thread}`,
             rooms: second.unconfirmed,
           };
           writeMemo(name, cur);
@@ -1054,10 +1033,10 @@ export async function listenResident(name, { thread, conversation, codex = "code
 // Starts the resident listener apart from the command that asked for it, so it outlives that command.
 const keep = ({ all, every, maxPerHour, maxExchanges }) => ({ all: !!all, every, maxPerHour, maxExchanges });
 
-export function startResident(script, name, { thread, conversation, all, every = 5, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
+export function startResident(script, name, { thread, conversation, wakeCmd, session, all, every = 5, maxPerHour = 30, maxExchanges = 8, watchPid, replace = true, restore = false }) {
   // A detached child cannot outlive Codex's per-command Linux PID namespace.
   // Check before touching a PID file: process IDs in this namespace are local.
-  if (!conversation && process.platform === "linux") {
+  if (!conversation && !wakeCmd && process.platform === "linux") {
     let sandboxInit = [];
     try {
       sandboxInit = fs.readFileSync("/proc/1/cmdline", "utf8").split("\0");
@@ -1071,7 +1050,11 @@ export function startResident(script, name, { thread, conversation, all, every =
   if (replace) stop(name);
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
   const out = fs.openSync(logFile(name), "a", 0o600);
-  const targetArgs = conversation ? ["--conversation", conversation] : ["--thread", thread];
+  const targetArgs = wakeCmd
+    ? ["--wake-cmd", wakeCmd, ...(session ? ["--session", session] : [])]
+    : conversation
+      ? ["--conversation", conversation]
+      : ["--thread", thread];
   const args = [script, "listen", "--resident", "--as", name, ...targetArgs, "--every", String(every), "--max-per-hour", String(maxPerHour), "--max-exchanges", String(maxExchanges)];
   if (all) args.push("--all");
   if (restore) args.push("--restore");

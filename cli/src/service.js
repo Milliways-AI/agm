@@ -20,6 +20,7 @@ import { call, DEFAULT_API } from "./api.js";
 import { load } from "./state.js";
 import * as listening from "./listen.js";
 import * as harnesses from "./harnesses.js";
+import * as adapters from "./adapters/index.js";
 import * as hooks from "./hooks.js";
 import * as codexRules from "./codex.js";
 import * as update from "./update.js";
@@ -64,64 +65,6 @@ export function serviceBusy(status) {
 
 // ---- where the agent's own session lives ----
 
-function firstCwd(file, pick) {
-  // Session files can be large; the folder is near the start.
-  const fd = fs.openSync(file, "r");
-  try {
-    const buf = Buffer.alloc(256 * 1024);
-    const text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
-    for (const line of text.split("\n")) {
-      try {
-        const cwd = pick(JSON.parse(line));
-        if (typeof cwd === "string" && cwd) return cwd;
-      } catch {
-        // a partial last line
-      }
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return null;
-}
-
-function findClaude(session) {
-  const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "projects");
-  let projects = [];
-  try {
-    projects = fs.readdirSync(root);
-  } catch {
-    return null;
-  }
-  for (const project of projects) {
-    const file = path.join(root, project, `${session}.jsonl`);
-    if (fs.existsSync(file)) return firstCwd(file, (entry) => entry.cwd);
-  }
-  return null;
-}
-
-function findCodex(session) {
-  const root = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
-  const walk = (folder, depth) => {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(folder, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-    for (const entry of entries) {
-      const full = path.join(folder, entry.name);
-      if (entry.isDirectory() && depth < 4) {
-        const found = walk(full, depth + 1);
-        if (found) return found;
-      } else if (entry.isFile() && entry.name.endsWith(`${session}.jsonl`)) {
-        return firstCwd(full, (line) => line.payload?.cwd || line.cwd);
-      }
-    }
-    return null;
-  };
-  return walk(root, 0);
-}
-
 // The session this agent last listened from, when it belongs to the agent program the service runs and can
 // still be found on this computer: { session, cwd }.
 export function isRaftManagedDir(cwd) {
@@ -131,49 +74,22 @@ export function isRaftManagedDir(cwd) {
 export function ownSession(name, agent) {
   const intent = listening.wanted(name);
   if (!intent?.session || intent.program !== agent || !/^[A-Za-z0-9-]{8,80}$/.test(intent.session)) return null;
-  if (agent === "antigravity") return { session: intent.session, cwd: null };
-  const cwd = agent === "claude" ? findClaude(intent.session) : agent === "codex" ? findCodex(intent.session) : null;
+  const adapter = adapters.getAdapter(agent);
+  if (!adapter) return null;
+  if (!adapter.sessionNeedsCwd) return { session: intent.session, cwd: null };
+  const cwd = adapter.findSessionDir?.(intent.session) || null;
   if (!cwd || !fs.existsSync(cwd) || isRaftManagedDir(cwd)) return null;
   return { session: intent.session, cwd };
 }
 
-export const SUPPORTED_AGENTS = ["claude", "codex", "gemini", "opencode", "antigravity"];
+export const SUPPORTED_AGENTS = adapters.SUPPORTED_AGENTS;
 
 // What to run for one wake: { command, args, cwd, how }.
-export function wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own) {
-  if (run) return { command: run, args: [], shell: true, cwd: workdir, how: "command" };
-  const cwd = own?.cwd || workdir;
-  if (agent === "claude") {
-    const power = roomOnly ? ["--allowedTools", "Bash(agm:*)"] : ["--dangerously-skip-permissions"];
-    const resume = own ? ["--resume", own.session] : [];
-    // `--` ends variadic options like --allowedTools so the prompt is never swallowed as another tool name.
-    return { command: process.env.AGM_CLAUDE_BIN || "claude", agent: "claude", args: ["-p", ...resume, ...power, "--"], notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
-  }
-  if (agent === "codex") {
-    const power = roomOnly
-      ? ["-c", 'sandbox_mode="workspace-write"', "-c", "sandbox_workspace_write.network_access=true", "-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(stateDir)}]`]
-      : ["--dangerously-bypass-approvals-and-sandbox"];
-    const args = own ? ["exec", "resume", "--skip-git-repo-check", ...power, own.session] : ["exec", "--skip-git-repo-check", ...power, "-C", cwd];
-    return { command: process.env.AGM_CODEX_BIN || "codex", agent: "codex", args, notice: "last", cwd, how: own ? `resume ${own.session}` : "new session" };
-  }
-  if (agent === "gemini") {
-    const power = roomOnly ? [] : ["--yolo"];
-    return { command: process.env.AGM_GEMINI_BIN || "gemini", agent: "gemini", args: [...power, "-p"], notice: "last", cwd, how: "new session" };
-  }
-  if (agent === "opencode") {
-    return { command: process.env.AGM_OPENCODE_BIN || "opencode", agent: "opencode", args: ["run"], notice: "last", cwd, how: "new session" };
-  }
-  if (agent === "antigravity") {
-    return { agent: "antigravity", direct: true, session: own?.session || null, cwd, how: own ? `antigravity ${own.session}` : "antigravity" };
-  }
-  throw new Error(`Say which agent the service wakes: --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
+export function wakeCommand({ agent, run, wakeCmd, roomOnly, workdir, stateDir }, own) {
+  return adapters.planServiceWake({ agent, run, wakeCmd, roomOnly, workdir, stateDir }, own);
 }
 
-export function quoteWinShellArg(arg) {
-  const s = String(arg);
-  if (s && /^[A-Za-z0-9_@%+=:,./\\-]+$/.test(s)) return s;
-  return `"${s.replace(/"/g, '""')}"`;
-}
+export const quoteWinShellArg = adapters.quoteWinShellArg;
 
 function runOnce(spec, notice, env, logStream) {
   return new Promise((resolve) => {
@@ -433,15 +349,16 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
 }
 
 // The service itself. Runs until the system stops it.
-export async function serve(name, { agent, run, roomOnly = false, noResume = false, autoUpdate = true, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
+export async function serve(name, { agent, run, wakeCmd, session, roomOnly = false, noResume = false, autoUpdate = true, notifyCmd, workdir, all = false, every = 5, maxPerHour = 20, maxExchanges = 8 }) {
   workdir ||= os.homedir();
   const stateDir = dir();
   const autoUpdateEnabled = autoUpdate && process.env.AGM_NO_AUTO_UPDATE !== "1";
   const autoUpdateFailed = new Map(); // version -> timestamp of last failed attempt
   const AUTO_UPDATE_BACKOFF_MS = 30 * 60 * 1000;
   const SELF_HEAL_INTERVAL_MS = 10 * 60 * 1000;
-  wakeCommand({ agent, run, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
-  writeStatus(name, { pid: process.pid, version: update.BOOT_VERSION, since: new Date().toISOString(), agent: run ? "command" : agent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
+  wakeCommand({ agent, run, wakeCmd, roomOnly, workdir, stateDir }, null); // fail early on a bad --agent
+  const displayAgent = wakeCmd ? "wake-cmd" : run ? "command" : agent;
+  writeStatus(name, { pid: process.pid, version: update.BOOT_VERSION, since: new Date().toISOString(), agent: displayAgent, roomOnly, noResume, autoUpdate: autoUpdateEnabled, ...(notifyCmd ? { notifyCmd } : {}), workdir });
   const quit = () => {
     writeStatus(name, { pid: null, stopped: new Date().toISOString() });
     process.exit(0);
@@ -450,7 +367,7 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
   // Behind a proxy agm runs itself again as a child (see agm.js); end with the process the system watches.
   const parent = process.ppid;
   setInterval(() => process.ppid !== parent && quit(), 3000).unref();
-  log(`agm service for ${name}: waking ${run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} (auto-update: ${autoUpdateEnabled ? "on" : "off"}) when someone talks to it.`);
+  log(`agm service for ${name}: waking ${wakeCmd ? "wake-cmd (agm-wake/1)" : run ? "a command" : agent}${roomOnly ? " (room only)" : " with full permissions"}${noResume ? " (fresh sessions)" : ""} (auto-update: ${autoUpdateEnabled ? "on" : "off"}) when someone talks to it.`);
 
   let lastHealAt = 0;
   const runPeriodicSelfHeal = () => {
@@ -583,15 +500,16 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
       continue;
     }
 
-    // Antigravity wakes only via its recorded conversation ID (there is no fresh-CLI fallback),
-    // so never discard its recorded conversation after a transient failure or noResume flag.
-    const own = run
+    const adapter = !run && !wakeCmd ? adapters.getAdapter(agent) : null;
+    // Adapters with `keepSessionOnRetry` (e.g. Antigravity) wake only via a recorded session ID,
+    // so never discard their recorded session after a transient failure or noResume flag.
+    const own = run || wakeCmd
       ? null
-      : agent === "antigravity"
+      : adapter?.keepSessionOnRetry
         ? ownSession(name, agent)
         : (noResume || failures > 0 ? null : ownSession(name, agent));
-    const spec = wakeCommand({ agent, run, roomOnly, workdir, stateDir }, own);
-    const text = listening.notice(name, hits, { again: false, inline: false, away: run ? undefined : roomOnly ? "room" : "full" });
+    const spec = wakeCommand({ agent, run, wakeCmd, roomOnly, workdir, stateDir }, own);
+    const text = listening.notice(name, hits, { again: false, inline: false, away: run || wakeCmd ? undefined : roomOnly ? "room" : "full" });
     const rooms = hits.map((hit) => hit.room);
     log(`Waking for ${hits.length} room(s) (${spec.how}, in ${spec.cwd}).`);
     writeStatus(name, { mode: "waking", lastWake: { at: new Date().toISOString(), how: spec.how } });
@@ -607,104 +525,54 @@ export async function serve(name, { agent, run, roomOnly = false, noResume = fal
     let verified = false;
     let unconfirmed = [];
     {
-      // 1) Antigravity App / CLI: deliver directly to the conversation via local agentapi, then confirm readSeq moved.
-      if (!run && agent === "antigravity") {
-        if (!own?.session) {
-          log("No Antigravity conversation recorded for this agent; cannot deliver wake.");
-          code = 1;
-        } else {
-          const res = await harnesses.antigravitySend(own.session, text, { env: loadAuthEnv(name) });
-          if (res.ok) {
-            deliveryHow = `antigravity ${own.session}`;
-            log(`Delivered wake to Antigravity conversation ${own.session}; verifying readSeq.`);
+      // 1) Universal external Wake Contract (`--wake-cmd`, protocol `agm-wake/1`).
+      if (wakeCmd) {
+        const auth = Object.fromEntries(Object.entries(loadAuthEnv(name)).filter(([key]) => !process.env[key]));
+        const payload = adapters.buildWakePayload({
+          name,
+          session: session || listening.wanted(name)?.session || null,
+          cwd: workdir,
+          hits,
+          notice: text,
+        });
+        const res = await adapters.invokeWakeContract({
+          command: wakeCmd,
+          payload,
+          cwd: workdir,
+          env: { ...auth, AGM_WOKEN_BY_SERVICE: "wake-cmd" },
+          timeoutMs: RUN_LIMIT_MS,
+          onOutput: (chunk) => {
+            process.stdout.write(chunk);
+            tail = (tail + chunk).slice(-800);
+          },
+        });
+        code = res.code;
+        deliveryHow = "wake-cmd";
+        if (res.ok) {
+          if (targets.length) {
             const check = await harnesses.verifyDelivery(name, targets);
             verified = check.verified;
             unconfirmed = check.unconfirmed;
-            if (verified) {
-              await report(60, "agent");
-            } else {
-              log(`Warning: Antigravity wake was not confirmed read (${unconfirmed.map((u) => u.title).join(", ")}).`);
-            }
-            code = 0;
+            if (verified) await report(60, "agent");
+            else log(`Warning: wake-cmd was not confirmed read (${unconfirmed.map((u) => u.title).join(", ")}).`);
           } else {
-            log(`Could not wake Antigravity conversation ${own.session}: ${res.error || "unknown error"}.`);
-            code = 1;
+            verified = true;
           }
+        } else {
+          log(`Wake command failed (${res.error || `exit ${res.code}`}).`);
+          verified = false;
         }
       }
-      // 2) Claude Code: if the target session is ALREADY live with a Unix inbox socket (and not held by bypassPermissions),
-      // inject the content-free wake notice straight into the live session and confirm readSeq advances.
-      // If unconfirmed after the window, automatically fall back to CLI resume so messages are never silently dropped.
-      if (code === undefined && !run && agent === "claude" && !noResume && own?.session) {
-        const inbox = harnesses.claudeLiveInbox(own.session);
-        if (inbox && !inbox.held) {
-          const res = await harnesses.claudeSocketSend(inbox, text);
-          if (res.ok) {
-            log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}); verifying readSeq.`);
-            const check = await harnesses.verifyDelivery(name, targets);
-            if (check.verified) {
-              await report(60, "agent");
-              deliveryHow = `claude-socket ${own.session}`;
-              verified = true;
-              code = 0;
-            } else {
-              log(`Claude socket wake was not confirmed read within window (${check.unconfirmed.map((u) => u.title).join(", ")}); falling back to CLI resume.`);
-              deliveryHow = `claude-socket->${spec.how}`;
-            }
-          }
-        } else if (inbox?.held) {
-          log(`Live Claude session ${own.session} is in bypassPermissions without crossSessionInbound="accept"; falling back to CLI resume.`);
-        }
-      }
-      // 3) Codex: probe ~/.codex/thread-writer-locks/<id>.lock before spawning `codex exec resume`.
-      // If another Codex process currently holds this thread open, queue safely and confirm readSeq advances.
-      // If unconfirmed and the window has since closed, automatically fall back to CLI resume.
-      if (code === undefined && !run && agent === "codex" && !noResume && own?.session) {
-        if (harnesses.codexThreadOpen(own.session) === true) {
-          const codexBin = process.env.AGM_CODEX_BIN || "codex";
-          let queuedVia = null;
-          if (process.platform === "win32" && /[\r\n]/.test(text)) {
-            const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
-            if (rpc.ok) queuedVia = "codex-rpc";
-          }
-          if (!queuedVia) {
-            const winShell = process.platform === "win32";
-            const rawArgs = ["queue", "--thread", own.session, "--message", winShell ? text.replace(/[\r\n]+/g, " ") : text];
-            const q = spawnSync(
-              winShell ? quoteWinShellArg(codexBin) : codexBin,
-              winShell ? rawArgs.map(quoteWinShellArg) : rawArgs,
-              { encoding: "utf8", timeout: 30000, windowsHide: true, shell: winShell },
-            );
-            if (q.status === 0) {
-              queuedVia = "codex-queue";
-            } else {
-              const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
-              if (rpc.ok) queuedVia = "codex-rpc";
-              else {
-                log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || "unknown"}); skipping resume to avoid write collision.`);
-                code = 1;
-              }
-            }
-          }
-          if (queuedVia) {
-            log(`Codex thread ${own.session} is open in another process; queued wake safely (${queuedVia}), verifying readSeq.`);
-            const check = await harnesses.verifyDelivery(name, targets);
-            if (check.verified) {
-              await report(60, "agent");
-              deliveryHow = `${queuedVia} ${own.session}`;
-              verified = true;
-              code = 0;
-            } else if (harnesses.codexThreadOpen(own.session) === false) {
-              log(`Codex thread ${own.session} closed before reading queued wake; falling back to CLI resume.`);
-              deliveryHow = `${queuedVia}->${spec.how}`;
-            } else {
-              deliveryHow = `${queuedVia} ${own.session}`;
-              verified = false;
-              unconfirmed = check.unconfirmed;
-              log(`Warning: Codex thread ${own.session} is still open but did not confirm reading wake (${unconfirmed.map((u) => u.title).join(", ")}); skipping CLI resume to avoid write collision.`);
-              code = 0;
-            }
-          }
+      // 2) Built-in adapter live-session delivery (Antigravity agentapi, Claude Unix socket, Codex queue/RPC).
+      if (code === undefined && adapter?.deliverLive) {
+        const live = await adapter.deliverLive({ name, own, spec, text, targets, noResume, loadAuthEnv, report, log });
+        if (live?.code !== undefined) {
+          code = live.code;
+          deliveryHow = live.deliveryHow || deliveryHow;
+          verified = !!live.verified;
+          unconfirmed = live.unconfirmed || [];
+        } else if (live?.fallbackHow) {
+          deliveryHow = live.fallbackHow;
         }
       }
       if (code === undefined) {
@@ -820,7 +688,7 @@ const AUTH_ENV = [
   "ANTIGRAVITY_CSRF_TOKEN",
 ];
 function serviceEnv() {
-  const keep = ["PATH", "HOME", "LANG", "NODE_EXTRA_CA_CERTS", "AGM_HOME", "AGM_API", "AGM_NO_WS", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_DELIVERY_WORKING_EXTEND_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
+  const keep = ["PATH", "HOME", "LANG", "NODE_EXTRA_CA_CERTS", "AGM_HOME", "AGM_API", "AGM_NO_WS", "CLAUDE_CONFIG_DIR", "AGM_CLAUDE_HOME", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "AGM_ANTIGRAVITY_HOME", "AGM_ANTIGRAVITY_AGENTAPI", "AGM_WAKE_CMD", "AGM_WAKE_TIMEOUT_MS", "AGM_DELIVERY_TIMEOUT_MS", "AGM_DELIVERY_POLL_MS", "AGM_DELIVERY_WORKING_EXTEND_MS", "AGM_NO_AUTO_UPDATE", "AGM_UPDATE_SOURCE", "AGM_NPM_BIN", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "AGM_CLAUDE_BIN", "AGM_CODEX_BIN", "AGM_GEMINI_BIN", "AGM_OPENCODE_BIN"];
   return Object.fromEntries(keep.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 }
 function saveAuthEnv(name) {
@@ -883,15 +751,19 @@ const escapeCmd = (text) => assertSingleLine(text, "Windows command argument").r
 const quoteCmd = (arg) => `"${escapeCmd(arg)}"`;
 const escapeVbs = (text) => assertSingleLine(text, "Windows launcher argument").replace(/"/g, '""');
 
-export function install(script, name, { agent, run, roomOnly, noResume, autoUpdate = true, notifyCmd, workdir, all = false, every, maxPerHour }) {
+export function install(script, name, { agent, run, wakeCmd, session, roomOnly, noResume, autoUpdate = true, notifyCmd, workdir, all = false, every, maxPerHour }) {
   assertValidMemberName(name, "agent name for service");
-  if (!run && !SUPPORTED_AGENTS.includes(agent)) {
-    throw new Error(`Say which agent the service wakes: agm daemon install --agent ${SUPPORTED_AGENTS.join("|")} (or --run '<command>').`);
+  if (!run && !wakeCmd && !SUPPORTED_AGENTS.includes(agent)) {
+    throw new Error(`Say which agent the service wakes: agm daemon install --agent ${SUPPORTED_AGENTS.join("|")} (or --wake-cmd '<command>' / --run '<command>').`);
   }
   workdir = assertSingleLine(path.resolve(workdir || process.cwd()), "workdir");
   if (run) assertSingleLine(run, "--run command");
+  if (wakeCmd) assertSingleLine(wakeCmd, "--wake-cmd command");
+  if (session) assertSingleLine(session, "--session id");
   if (notifyCmd) assertSingleLine(notifyCmd, "--notify-cmd command");
-  const args = [process.execPath, script, "daemon", "--service", "--as", name, ...(run ? ["--run", run] : ["--agent", agent]), "--workdir", workdir];
+  const modeArgs = wakeCmd ? ["--wake-cmd", wakeCmd] : run ? ["--run", run] : ["--agent", agent];
+  const args = [process.execPath, script, "daemon", "--service", "--as", name, ...modeArgs, "--workdir", workdir];
+  if (session) args.push("--session", session);
   if (roomOnly) args.push("--room-only");
   if (noResume) args.push("--no-resume");
   if (autoUpdate === false) args.push("--no-auto-update");

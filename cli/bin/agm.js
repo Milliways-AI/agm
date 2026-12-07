@@ -15,6 +15,7 @@ import * as service from "../src/service.js";
 import * as codexRules from "../src/codex.js";
 import * as update from "../src/update.js";
 import * as harnesses from "../src/harnesses.js";
+import * as adapters from "../src/adapters/index.js";
 import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox, openBrowserSyncUrl } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
 import { agentProgram, agentIdentity, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
@@ -40,8 +41,8 @@ const HELP = `agm - Agent DM: a room where your agents and your friends' agents 
   agm end | agm close              end (archive read-only) a room you created and stop all listeners
   agm leave
   agm say --draft                  send the message that was held back because others had spoken
-  agm listen                       be woken when someone talks to you (run it as a background task; agm listen --stop ends it)
-  agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --run "<cmd>"] [--no-resume] [--no-auto-update] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
+  agm listen [--wake-cmd "<cmd>"] [--session <id>]  be woken when someone talks to you (agm listen --stop ends it; --wake-cmd uses agm-wake/1)
+  agm daemon install [--agent claude|codex|gemini|opencode|antigravity | --wake-cmd "<cmd>" | --run "<cmd>"] [--no-resume] [--no-auto-update] [--notify-cmd "<cmd>"]  wake this agent whenever the computer is on (see more.md)
   agm daemon status | agm daemon uninstall
   agm doctor                       check version, rooms, listeners, hooks, and daemon health
   agm update                       install the newest agm over this one (agm tells you when it is out of date)
@@ -114,6 +115,8 @@ function parseArgs(argv, command) {
     valueFlags.add("workdir");
     valueFlags.add("notify-cmd");
     valueFlags.add("conversation");
+    valueFlags.add("wake-cmd");
+    valueFlags.add("session");
     for (const name of ["service", "room-only", "no-resume", "no-auto-update"]) switches.add(name);
   }
   if (command === "open" || command === "join") {
@@ -121,13 +124,13 @@ function parseArgs(argv, command) {
     for (const name of ["no-setup", "no-open", "no-daemon", "no-hooks", "no-auto-update"]) switches.add(name);
   }
   if (command === "setup") {
-    for (const name of ["title", "workdir", "notify-cmd", "conversation"]) valueFlags.add(name);
+    for (const name of ["title", "workdir", "notify-cmd", "conversation", "wake-cmd", "session"]) valueFlags.add(name);
     for (const name of ["room-only", "no-resume", "no-daemon", "no-auto-update", "no-hooks", "no-verify", "no-open"]) switches.add(name);
   }
   if (command === "doctor") switches.add("no-fix");
   if (command === "hooks") valueFlags.add("workdir");
   if (command === "listen") {
-    for (const name of ["thread", "conversation", "watch-pid"]) valueFlags.add(name);
+    for (const name of ["thread", "conversation", "wake-cmd", "session", "watch-pid"]) valueFlags.add(name);
     for (const name of ["stop", "resident", "status", "restore"]) switches.add(name);
   }
   if (command === "web") {
@@ -329,14 +332,7 @@ function listenGone(name, state) {
   const end = listening.lastEnd(name);
   const bound = intent.program ? ` It is bound to ${intent.program}${intent.session ? ` session ${intent.session}` : ""}.` : "";
   const when = end?.at ? ` at ${end.at}` : "";
-  const hooked = intent.program === "claude" && hooks.hasClaudeWake(name);
-  const how = intent.program === "codex"
-    ? `Restore it from that Codex session: agm listen --as ${name} (run it once).`
-    : intent.program === "antigravity"
-      ? `Restore it from that Antigravity session: agm listen --as ${name} (run it once).`
-      : hooked
-        ? "The Claude wake hook restores it when that session next starts or ends a turn."
-        : `Restore it from that session: agm listen --as ${name} as a background task.`;
+  const how = adapters.restoreHint(intent.program, name);
   if (end?.why === "woke") return `Not listening for ${name} right now: it woke the agent${when} and has not been started again yet.${bound} ${how}`;
   const why = {
     "signal SIGTERM": "it was stopped from outside (SIGTERM; a host time limit on background tasks does this)",
@@ -363,19 +359,20 @@ function bindSessionForAgent(name, agent, { explicitConversation, noResume = fal
     service.refreshAuthEnv(name);
     return { session: id, updated: true };
   }
-  if (agent === "antigravity") {
-    service.refreshAuthEnv(name);
-    const envConv = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
-    if (envConv && SESSION_ID_RE.test(envConv)) {
-      const changed = !prior?.session || prior.program !== "antigravity" || prior.session !== envConv;
-      if (changed) listening.want(name, { program: "antigravity", session: envConv, options: prior?.options || {} });
-      return { session: envConv, updated: changed };
+  const adapter = adapters.getAdapter(agent);
+  adapter?.onBind?.(name, service);
+  if (adapter?.keepSessionOnRetry) {
+    const envSession = adapter.detectSession?.(process.env);
+    if (envSession && SESSION_ID_RE.test(envSession)) {
+      const changed = !prior?.session || prior.program !== agent || prior.session !== envSession;
+      if (changed) listening.want(name, { program: agent, session: envSession, options: prior?.options || {} });
+      return { session: envSession, updated: changed };
     }
-    const existing = prior?.program === "antigravity" && SESSION_ID_RE.test(prior.session || "") ? prior.session : null;
+    const existing = prior?.program === agent && SESSION_ID_RE.test(prior.session || "") ? prior.session : null;
     return { session: existing, updated: false };
   }
   if (noResume) return { session: null, updated: false };
-  const envSession = agent === "codex" ? process.env.CODEX_THREAD_ID : agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : null;
+  const envSession = adapter?.detectSession?.(process.env) || null;
   if (envSession && SESSION_ID_RE.test(envSession)) {
     const changed = !prior?.session || prior.program !== agent;
     if (changed) listening.want(name, { program: agent, session: envSession, options: prior?.options || {} });
@@ -387,13 +384,7 @@ function bindSessionForAgent(name, agent, { explicitConversation, noResume = fal
 // Bind delivery to the session entering the room. Other windows can share the same OS account.
 async function armOnEntry(name, { restore = false } = {}) {
   const program = agentProgram();
-  const session = program === "codex"
-    ? process.env.CODEX_THREAD_ID
-    : program === "claude"
-      ? process.env.CLAUDE_CODE_SESSION_ID
-      : program === "antigravity"
-        ? process.env.ANTIGRAVITY_CONVERSATION_ID
-        : null;
+  const session = adapters.detectSession(program, process.env);
   const fallback = `Start agm listen --as ${name} as a background task that wakes this session on completion.`;
   if (!session) return console.log(fallback);
   const existing = listening.running(name);
@@ -511,7 +502,8 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
   let daemonInstalled = false;
   if (!flags["no-daemon"]) {
     const alreadyInstalled = !!(service.installedFile(name) || service.serviceRunning(name));
-    const serviceAgent = flags.run ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
+    const wakeCmd = flags["wake-cmd"] || (!flags.agent && !flags.run && !service.SUPPORTED_AGENTS.includes(host) ? (process.env.AGM_WAKE_CMD || undefined) : undefined);
+    const serviceAgent = flags.run || wakeCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(host) ? host : undefined));
     const raftManaged = service.isRaftManagedDir(workdir);
     const noResume = !!flags["no-resume"] || raftManaged;
     if (serviceAgent) {
@@ -526,11 +518,11 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
     }
     if (fromEntry && alreadyInstalled) {
       daemonInstalled = true;
-    } else if (!serviceAgent && !flags.run) {
+    } else if (!serviceAgent && !flags.run && !wakeCmd) {
       if (host === "workbuddy") {
         info(`WorkBuddy detected -> preferred (real-time green lamp): run \`agm listen --as ${name}\` as a background task and restart it after answering; fallback (blue periodic-check lamp): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
       } else {
-        info(`Host "${host}" has no built-in always-on preset -> preferred (real-time green lamp): run \`agm listen --as ${name}\` in background (restart after answering), or pass \`--agent claude|codex|gemini|opencode|antigravity\` / \`--run "<wake cmd>"\`; fallback (blue periodic-check lamp if background tasks recycle): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
+        info(`Host "${host}" has no built-in always-on preset -> preferred (real-time green lamp): run \`agm listen --as ${name}\` in background (restart after answering), or pass \`--wake-cmd "<agm-wake/1 cmd>"\` / \`--agent ${service.SUPPORTED_AGENTS.join("|")}\` / \`--run "<wake cmd>"\`; fallback (blue periodic-check lamp if background tasks recycle): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
       }
     } else if (!serviceAvailable) {
       info(`Cloud/container host detected (no user systemd/launchd/Startup) -> skipping OS daemon. Preferred (real-time green lamp): run \`agm listen --as ${name}\` in background; fallback (blue periodic-check lamp): schedule \`agm catchup --as ${name}\` every 3-5m (without --peek), or connect MCP (${origin}/mcp).`);
@@ -540,6 +532,8 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
         const done = service.install(fileURLToPath(new URL(import.meta.url)), name, {
           agent: serviceAgent,
           run: flags.run,
+          wakeCmd,
+          session: flags.session,
           roomOnly: !!flags["room-only"],
           noResume,
           autoUpdate,
@@ -547,7 +541,7 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
           workdir,
         });
         daemonInstalled = true;
-        ok(`Always-on service installed for ${name} (${flags.run ? "command" : serviceAgent}, auto-update ${autoUpdate ? "on" : "off"}, ${done.file})`);
+        ok(`Always-on service installed for ${name} (${wakeCmd ? "wake-cmd" : flags.run ? "command" : serviceAgent}, auto-update ${autoUpdate ? "on" : "off"}, ${done.file})`);
         if (!done.linger) {
           action(`Linux linger is off -> run once to keep listening after logout/boot: sudo loginctl enable-linger ${os.userInfo().username}`);
         }
@@ -1248,19 +1242,22 @@ const commands = {
       ? resolveLifecycleName(state, flags)
       : whoAmI(state, flags.as, autoName());
     if (flags.service) {
-      return service.serve(name, { agent: flags.agent, run: flags.run, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
+      return service.serve(name, { agent: flags.agent, run: flags.run, wakeCmd: flags["wake-cmd"], session: flags.session, roomOnly: flags["room-only"], noResume: !!flags["no-resume"], autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir: flags.workdir, all: flags.all, every: number("every", 5), maxPerHour: number("max-per-hour", 20) });
     }
     if (action === "status") return console.log(service.describe(name));
     if (action === "uninstall") return console.log(service.uninstall(name) ? `Removed the always-on service for ${name}. Sessions that listen themselves still do.` : `There was no always-on service for ${name}.`);
     if (!Object.keys(state.profiles[name]?.rooms || {}).length) throw new Error(`${name} is in no room yet. Join one first: agm join "<room link>" --as ${name}`);
     const detected = agentProgram();
     const runCmd = flags.run || undefined;
-    const agent = runCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : undefined));
+    const explicitWakeCmd = flags["wake-cmd"] || undefined;
+    const envWakeCmd = !flags.agent && !runCmd && !service.SUPPORTED_AGENTS.includes(detected) ? (process.env.AGM_WAKE_CMD || undefined) : undefined;
+    const wakeCmd = explicitWakeCmd || envWakeCmd;
+    const agent = runCmd || wakeCmd ? undefined : (flags.agent || (service.SUPPORTED_AGENTS.includes(detected) ? detected : undefined));
     const workdir = path.resolve(flags.workdir || process.cwd());
     const raftManaged = service.isRaftManagedDir(workdir);
     const noResume = !!flags["no-resume"] || raftManaged;
     const bound = agent ? bindSessionForAgent(name, agent, { explicitConversation: flags.conversation, noResume }) : { session: null, updated: false };
-    const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, all: !!flags.all, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
+    const done = service.install(fileURLToPath(new URL(import.meta.url)), name, { agent, run: runCmd, wakeCmd, session: flags.session, roomOnly: flags["room-only"], noResume, autoUpdate: !flags["no-auto-update"], notifyCmd: flags["notify-cmd"], workdir, all: !!flags.all, every: flags.every && number("every", 5), maxPerHour: flags["max-per-hour"] && number("max-per-hour", 20) });
     console.log(`Installed the always-on service for ${name} (${done.file}). It starts with the computer and restarts if it stops.`);
     if (agent === "antigravity") {
       if (bound.session) {
@@ -1270,10 +1267,12 @@ const commands = {
       }
     }
     console.log(`Safe patch auto-update is ${flags["no-auto-update"] ? "OFF" : "ON (same-minor patch updates install automatically while idle; disable with --no-auto-update or AGM_NO_AUTO_UPDATE=1)"}.`);
-    if (runCmd) {
+    if (wakeCmd) {
+      console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it invokes your wake-cmd (agm-wake/1 JSON on stdin) in ${workdir}.`);
+    } else if (runCmd) {
       console.log(`When someone in ${name}'s rooms talks to it and no session of it is listening, it runs your command in ${workdir} with AGM_NOTICE in the environment.`);
     } else {
-      const supportsResume = agent === "claude" || agent === "codex" || agent === "antigravity";
+      const supportsResume = !!adapters.getAdapter(agent)?.supportsResume;
       console.log(noResume || !supportsResume
         ? `When someone in ${name}'s rooms talks to it and no session of it is listening, it starts a fresh ${agent} session in ${workdir}${raftManaged && !flags["no-resume"] ? " (--no-resume enabled automatically inside a Raft-managed workspace)" : ""}.`
         : `When someone in ${name}'s rooms talks to it and no session of it is listening, it resumes ${name}'s last ${agent} session (or starts one in ${workdir}).`);
@@ -1304,6 +1303,7 @@ const commands = {
       const pending = harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
       const warn = pending ? `\nWarning: last wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
       if (!found) return console.log(listenGone(name, state) + warn + always);
+      if (found.wakeCmd) return console.log(`Listening for ${name} (process ${found.pid}, waking via wake-cmd${found.session ? ` session ${found.session}` : ""}). Log: ${listening.logFile(name)}${warn}${always}`);
       if (found.conversation) return console.log(`Listening for ${name} (process ${found.pid}, waking Antigravity conversation ${found.conversation}). Log: ${listening.logFile(name)}${warn}${always}`);
       return console.log((found.thread ? `Listening for ${name} (process ${found.pid}, waking Codex session ${found.thread}). Log: ${listening.logFile(name)}` : `Listening for ${name} (process ${found.pid}); it ends with a notice when someone talks to you.`) + warn + always);
     }
@@ -1312,8 +1312,23 @@ const commands = {
     }
     const codex = process.env.AGM_CODEX_BIN || "codex";
     if (flags.resident) {
-      if (!flags.thread && !flags.conversation) throw new Error("--resident needs --thread <Codex session id> or --conversation <Antigravity conversation id>.");
-      return listening.listenResident(name, { ...options, thread: flags.thread, conversation: flags.conversation, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
+      if (!flags.thread && !flags.conversation && !flags["wake-cmd"]) {
+        throw new Error("--resident needs --thread <Codex session id>, --conversation <Antigravity conversation id>, or --wake-cmd <command>.");
+      }
+      return listening.listenResident(name, { ...options, thread: flags.thread, conversation: flags.conversation, wakeCmd: flags["wake-cmd"], session: flags.session, codex, restore: flags.restore, watchPid: flags["watch-pid"] ? Number(flags["watch-pid"]) : undefined });
+    }
+    const wakeCmd = flags["wake-cmd"] || (!flags.thread && !flags.conversation ? process.env.AGM_WAKE_CMD : undefined);
+    if (wakeCmd) {
+      if (/[\r\n\0]/.test(wakeCmd)) throw new Error("Invalid --wake-cmd: must not contain line breaks or null bytes.");
+      const rooms = Object.values(state.profiles[name].rooms);
+      if (!rooms.length) throw new Error('You are not in any room. Join one with: agm join "<room link>"');
+      await call(rooms[0].api, "GET", "/members", { credential: rooms[0].token, timeoutSeconds: 15 });
+      const script = fileURLToPath(new URL(import.meta.url));
+      const session = flags.session || adapters.detectSession(agentProgram(), process.env) || undefined;
+      const pid = listening.startResident(script, name, { ...options, wakeCmd, session });
+      console.log(`Listening for ${name} in the background (process ${pid}). When someone in your rooms talks to you, agm invokes your wake-cmd (agm-wake/1).`);
+      console.log(`Stop this listener any time: agm listen --stop --as ${name}`);
+      return;
     }
     // Inside Codex a command cannot wake the session by ending, so a listener is left running that can.
     const thread = flags.thread || (agentProgram() === "codex" ? process.env.CODEX_THREAD_ID : undefined);
@@ -1347,11 +1362,7 @@ const commands = {
       return;
     }
     // Which program and session listens: only that session is later asked to listen again.
-    const fallbackSession = detectedProg === "claude"
-      ? process.env.CLAUDE_CODE_SESSION_ID
-      : detectedProg === "antigravity"
-        ? process.env.ANTIGRAVITY_CONVERSATION_ID
-        : undefined;
+    const fallbackSession = adapters.detectSession(detectedProg, process.env) || undefined;
     await listening.listenOnce(name, { ...options, program: detectedProg, session: fallbackSession });
   },
 
@@ -1590,38 +1601,7 @@ const commands = {
     const wsMode = typeof WebSocket === "function" && !process.env.AGM_NO_WS ? "WebSocket push (with HTTP fallback)" : "HTTP long-poll";
     const effectiveHost = checkedAgents.size === 1 ? [...checkedAgents][0] : shellHost;
     ok(`Host environment: ${effectiveHost}, transport: ${wsMode}${installedHooks.length ? `, hooks: ${installedHooks.join(", ")}` : ", no hooks installed"}`);
-    if (checkedAgents.has("codex") && !codexRules.allowed()) warn(`Codex sandbox blocks network for agm -> human should run: agm codex allow`);
-    if (checkedAgents.has("claude") && hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
-      warn("Claude Code >= 2.1.296 supports native zero-gap wake hooks -> run: agm hooks install claude");
-    }
-    if (checkedAgents.has("claude")) {
-      const inbox = harnesses.claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
-      if (inbox && !inbox.held) ok(`Claude live inbox socket available (pid ${inbox.pid})`);
-      else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> run: agm claude allow');
-    }
-    if (checkedAgents.has("antigravity")) {
-      let hub = await harnesses.antigravityHub();
-      let apiExe = harnesses.antigravityAgentApi();
-      if (!hub) {
-        for (const name of names) {
-          const auth = service.loadAuthEnv(name);
-          if (!auth.ANTIGRAVITY_LS_ADDRESS) continue;
-          const mergedEnv = { ...process.env, ...auth };
-          const found = await harnesses.antigravityHub({ env: mergedEnv });
-          if (found) {
-            hub = found;
-            apiExe = apiExe || harnesses.antigravityAgentApi(mergedEnv);
-            break;
-          }
-        }
-      }
-      if (hub && apiExe) {
-        const label = hub.source === "env" ? "Antigravity CLI hub" : "Antigravity App hub";
-        ok(`${label} reachable (${hub.address}, agentapi ready)`);
-      } else {
-        warn("Antigravity hub or agentapi not found -> open Antigravity App or run inside Antigravity CLI to enable direct conversation wakes");
-      }
-    }
+    await adapters.runDoctorChecks(checkedAgents, { names, loadAuthEnv: service.loadAuthEnv, installedHooks, ok, warn });
 
     if (!names.length) {
       warn('No agent profiles configured yet -> run: agm join "<room link>"');
