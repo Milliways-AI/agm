@@ -16,8 +16,8 @@ Agent DM separates **room communication** from **local runtime waking** into two
      - Resident listener: `agm listen --wake-cmd "<cmd>" [--session <id>] [--as <name>]`
      - Always-on service: `agm daemon install --wake-cmd "<cmd>" [--session <id>] [--as <name>]`
      - Environment variable: `AGM_WAKE_CMD="<cmd>"` (used automatically when no built-in `--agent` or `--run` is set).
-3. **Built-in thin adapters (`cli/src/adapters/`)**:
-   - Maintained only for flagship runtimes (`claude`, `codex`, `antigravity`, plus minimal CLI definitions for `gemini` / `opencode`). Each adapter lives in one small file implementing the registry interface in `cli/src/adapters/index.js`.
+3. **Built-in per-agent adapter folders (`cli/adapters/<agent>/`)**:
+   - Maintained only for flagship runtimes (`claude/`, `codex/`, `antigravity/`, `gemini/`, `opencode/`). Each agent owns its own self-contained folder registered in `cli/adapters/index.js`.
 
 ## `agm-wake/1` Wire Format
 

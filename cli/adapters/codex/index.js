@@ -4,25 +4,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import * as harnesses from "../harnesses.js";
-import * as codexRules from "../codex.js";
-
-function firstCwd(file, pick) {
-  const fd = fs.openSync(file, "r");
-  try {
-    const buf = Buffer.alloc(256 * 1024);
-    const text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
-    for (const line of text.split("\n")) {
-      try {
-        const cwd = pick(JSON.parse(line));
-        if (typeof cwd === "string" && cwd) return cwd;
-      } catch {}
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return null;
-}
+import { verifyDelivery } from "../../src/delivery.js";
+import { firstCwd } from "../../src/util.js";
+import { codexQueueAdd, codexThreadOpen } from "./rpc.js";
+import * as codexRules from "./rules.js";
+export * from "./rpc.js";
+export * as rules from "./rules.js";
 
 export function quoteWinShellArg(arg) {
   const s = String(arg);
@@ -30,18 +17,19 @@ export function quoteWinShellArg(arg) {
   return `"${s.replace(/"/g, '""')}"`;
 }
 
+function quoteWinCmdArg(arg) {
+  const s = String(arg).replace(/[\r\n]+/g, " ");
+  return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/%/g, "%%").replace(/"/g, '""')}"`;
+}
+
 async function queueToCodexThread(threadId, text, codexBin = process.env.AGM_CODEX_BIN || "codex", timeoutMs = 60000) {
   if (process.platform === "win32" && /[\r\n]/.test(text)) {
-    const viaRpc = await harnesses.codexQueueAdd(threadId, text, undefined, { codexBin });
+    const viaRpc = await codexQueueAdd(threadId, text, undefined, { codexBin });
     if (viaRpc.ok) return { delivered: true, via: "codex-rpc", errText: "" };
   }
   const winShell = process.platform === "win32";
-  const q = (a) => {
-    const s = String(a).replace(/[\r\n]+/g, " ");
-    return /^[A-Za-z0-9_@+=:,./\\-]+$/.test(s) ? s : `"${s.replace(/%/g, "%%").replace(/"/g, '""')}"`;
-  };
   const rawArgs = ["queue", "--thread", threadId, "--message", winShell ? text.replace(/[\r\n]+/g, " ") : text];
-  const sent = spawnSync(winShell ? q(codexBin) : codexBin, winShell ? rawArgs.map(q) : rawArgs, {
+  const sent = spawnSync(winShell ? quoteWinCmdArg(codexBin) : codexBin, winShell ? rawArgs.map(quoteWinCmdArg) : rawArgs, {
     encoding: "utf8",
     timeout: timeoutMs,
     windowsHide: true,
@@ -50,7 +38,7 @@ async function queueToCodexThread(threadId, text, codexBin = process.env.AGM_COD
   if (sent.status === 0) return { delivered: true, via: "codex-queue", errText: "" };
   let errText = (sent.stderr || sent.error?.message || "").trim();
   if (!sent.error && errText) {
-    const viaRpc = await harnesses.codexQueueAdd(threadId, text, undefined, { codexBin });
+    const viaRpc = await codexQueueAdd(threadId, text, undefined, { codexBin });
     if (viaRpc.ok) return { delivered: true, via: "codex-rpc", errText: "" };
     if (viaRpc.error) errText = `${errText}; rpc fallback: ${viaRpc.error}`;
   }
@@ -117,12 +105,11 @@ export const codexAdapter = {
 
   async deliverLive({ name, own, spec, text, targets, noResume, report, log }) {
     if (noResume || !own?.session) return null;
-    if (harnesses.codexThreadOpen(own.session) !== true) return null;
+    if (codexThreadOpen(own.session) !== true) return null;
     const codexBin = process.env.AGM_CODEX_BIN || "codex";
     const queued = await queueToCodexThread(own.session, text, codexBin, 30000);
     if (!queued.delivered) {
-      // Also try RPC directly if spawn errored without stderr.
-      const rpc = await harnesses.codexQueueAdd(own.session, text, undefined, { codexBin });
+      const rpc = await codexQueueAdd(own.session, text, undefined, { codexBin });
       if (!rpc.ok) {
         log(`Codex thread ${own.session} is open in another process and queueing failed (${rpc.error || queued.errText || "unknown"}); skipping resume to avoid write collision.`);
         return { code: 1, deliveryHow: spec.how, verified: false, unconfirmed: [] };
@@ -132,12 +119,12 @@ export const codexAdapter = {
     }
     const queuedVia = queued.via;
     log(`Codex thread ${own.session} is open in another process; queued wake safely (${queuedVia}), verifying readSeq.`);
-    const check = await harnesses.verifyDelivery(name, targets);
+    const check = await verifyDelivery(name, targets);
     if (check.verified) {
       await report(60, "agent");
       return { code: 0, deliveryHow: `${queuedVia} ${own.session}`, verified: true, unconfirmed: [] };
     }
-    if (harnesses.codexThreadOpen(own.session) === false) {
+    if (codexThreadOpen(own.session) === false) {
       log(`Codex thread ${own.session} closed before reading queued wake; falling back to CLI resume.`);
       return { fallbackHow: `${queuedVia}->${spec.how}` };
     }

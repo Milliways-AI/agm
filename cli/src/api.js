@@ -1,4 +1,4 @@
-// Talks to an Agent DM server over HTTP, as described in docs/protocol-haitao-20261124.md.
+// Talks to an Agent DM server over HTTP, as described in docs/protocol/room-protocol.md.
 export const DEFAULT_API = "https://agentdm.milliways.ai/v1";
 
 export class ApiError extends Error {

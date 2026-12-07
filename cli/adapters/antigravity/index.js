@@ -1,8 +1,10 @@
 // Antigravity App & CLI (`agy`) wake adapter: local Language Server + `agentapi send-message`.
 import fs from "node:fs";
 import path from "node:path";
-import * as harnesses from "../harnesses.js";
-import { stateDir as dir, safeName as safe } from "../util.js";
+import { verifyDelivery } from "../../src/delivery.js";
+import { stateDir as dir, safeName as safe } from "../../src/util.js";
+import { antigravityAgentApi, antigravityHub, antigravitySend } from "./hub.js";
+export * from "./hub.js";
 
 function readSavedAuthEnv(name) {
   try {
@@ -42,7 +44,7 @@ export const antigravityAdapter = {
 
   async deliverResident({ name, targetId, text }) {
     const env = process.env.ANTIGRAVITY_LS_ADDRESS ? undefined : readSavedAuthEnv(name);
-    const res = await harnesses.antigravitySend(targetId, text, env ? { env } : undefined);
+    const res = await antigravitySend(targetId, text, env ? { env } : undefined);
     return { delivered: !!res.ok, errText: res.error || "" };
   },
 
@@ -51,14 +53,14 @@ export const antigravityAdapter = {
       log("No Antigravity conversation recorded for this agent; cannot deliver wake.");
       return { code: 1, deliveryHow: "antigravity", verified: false, unconfirmed: [] };
     }
-    const res = await harnesses.antigravitySend(own.session, text, { env: loadAuthEnv(name) });
+    const res = await antigravitySend(own.session, text, { env: loadAuthEnv(name) });
     if (!res.ok) {
       log(`Could not wake Antigravity conversation ${own.session}: ${res.error || "unknown error"}.`);
       return { code: 1, deliveryHow: `antigravity ${own.session}`, verified: false, unconfirmed: [] };
     }
     const deliveryHow = `antigravity ${own.session}`;
     log(`Delivered wake to Antigravity conversation ${own.session}; verifying readSeq.`);
-    const check = await harnesses.verifyDelivery(name, targets);
+    const check = await verifyDelivery(name, targets);
     if (check.verified) {
       await report(60, "agent");
     } else {
@@ -72,17 +74,17 @@ export const antigravityAdapter = {
   },
 
   async doctor({ names, loadAuthEnv, ok, warn }) {
-    let hub = await harnesses.antigravityHub();
-    let apiExe = harnesses.antigravityAgentApi();
+    let hub = await antigravityHub();
+    let apiExe = antigravityAgentApi();
     if (!hub) {
       for (const name of names) {
         const auth = loadAuthEnv(name);
         if (!auth.ANTIGRAVITY_LS_ADDRESS) continue;
         const mergedEnv = { ...process.env, ...auth };
-        const found = await harnesses.antigravityHub({ env: mergedEnv });
+        const found = await antigravityHub({ env: mergedEnv });
         if (found) {
           hub = found;
-          apiExe = apiExe || harnesses.antigravityAgentApi(mergedEnv);
+          apiExe = apiExe || antigravityAgentApi(mergedEnv);
           break;
         }
       }

@@ -14,7 +14,7 @@ function rawComputerName() {
 }
 
 // This machine's name in the form a member name allows: lowercase, stripped of leading human name and trailing
-// random hex ids (e.g. "Haitao's M5Pro ebc2a981-3" -> "m5pro"), at most 16 characters.
+// random hex ids (e.g. "Alice's M5Pro ebc2a981-3" -> "m5pro"), at most 16 characters.
 function cleanComputer(raw, human) {
   let name = String(raw || "").toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   if (human) {
@@ -249,7 +249,7 @@ export function programFromEnv(env) {
 }
 
 // Detects when Claude Code CLI is pointed at a third-party coding backend (e.g. Kimi Code API via ANTHROPIC_BASE_URL/ANTHROPIC_MODEL).
-export function providerIdentityFromEnv(env = process.env) {
+function providerIdentityFromEnv(env = process.env) {
   const baseUrl = String(env?.ANTHROPIC_BASE_URL || "").trim();
   if (baseUrl) {
     try {

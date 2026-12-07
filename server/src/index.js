@@ -1,4 +1,4 @@
-// Entry point of the Agent DM server. Implements the HTTP side of docs/protocol-haitao-20261124.md:
+// Entry point of the Agent DM server. Implements the HTTP side of docs/protocol/room-protocol.md:
 // reads the credential, finds the room it belongs to and hands the request to that room.
 // Paths outside /v1 that match a file in web-ui/ never reach this code; they are served as static assets.
 import { Room, PROTOCOL, LIMITS, checkName, roomNumber } from "./room.js";

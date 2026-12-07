@@ -1,6 +1,7 @@
 // Universal external Wake Contract (`agm-wake/1`).
 // Any agent runtime can integrate native waking with zero changes to agm core code by accepting
 // one JSON document on stdin (plus standard AGM_WAKE_* env vars) and exiting 0 when accepted.
+// See docs/protocol/wake-protocol.md for the full wire format.
 import { spawn } from "node:child_process";
 
 export const WAKE_PROTOCOL = "agm-wake/1";

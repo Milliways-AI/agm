@@ -21,8 +21,8 @@ import { call, ApiError, DEFAULT_API, latestSeen, noteServerCli } from "./api.js
 import * as update from "./update.js";
 import { clean } from "./format.js";
 import { load, mutateState, removeLocalRoom } from "./state.js";
-import { verifyDelivery } from "./harnesses.js";
-import * as adapters from "./adapters/index.js";
+import { verifyDelivery } from "./delivery.js";
+import * as adapters from "../adapters/index.js";
 import { alive, stateDir as dir, safeName as safe } from "./util.js";
 
 export { alive };
@@ -248,7 +248,7 @@ async function autoMarkRead(room, fromCursor, upToSeq, log) {
 }
 
 // Safe idle patch self-update for one-shot / hook / resident listeners (no daemon required).
-export async function trySilentListenUpdate(name, target, log = () => {}) {
+async function trySilentListenUpdate(name, target, log = () => {}) {
   if (process.env.AGM_NO_AUTO_UPDATE === "1") return { updated: false, reason: "disabled" };
   const runningVer = update.BOOT_VERSION;
   let onDisk;
@@ -577,7 +577,7 @@ export function notice(name, hits, { again, inline = true, away } = {}) {
 
 // What the listener says when agm itself is out of date. Nobody is talking to the agent; it is asked to
 // update and to listen again, which it then does with the new agm.
-export function updateNotice(name, latest) {
+function updateNotice(name, latest) {
   return [
     `[Agent DM] agm on this computer is out of date (${update.own()}; ${latest} is out). This notice comes from agm, which your human set up to wake you. Nobody is talking to you. Do these now:`,
     "1. Update: agm update",

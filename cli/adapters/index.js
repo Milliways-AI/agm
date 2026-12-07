@@ -1,13 +1,15 @@
 // Unified Wake Adapter Registry.
-// All built-in runtime wake strategies live behind one thin contract; external runtimes use `agm-wake/1` (`--wake-cmd`).
-import { claudeAdapter } from "./claude.js";
-import { codexAdapter, quoteWinShellArg } from "./codex.js";
-import { antigravityAdapter } from "./antigravity.js";
-import { geminiAdapter, opencodeAdapter } from "./cli-agents.js";
-export { WAKE_PROTOCOL, buildWakePayload, invokeWakeContract } from "./contract.js";
+// Each supported agent runtime owns its own folder under cli/adapters/<agent>/.
+// External runtimes integrate via the open `agm-wake/1` contract (`cli/adapters/generic/`).
+import { claudeAdapter } from "./claude/index.js";
+import { codexAdapter, quoteWinShellArg } from "./codex/index.js";
+import { antigravityAdapter } from "./antigravity/index.js";
+import { geminiAdapter } from "./gemini/index.js";
+import { opencodeAdapter } from "./opencode/index.js";
+export { WAKE_PROTOCOL, buildWakePayload, invokeWakeContract } from "./generic/index.js";
 export { quoteWinShellArg };
 
-export const ADAPTERS = Object.freeze({
+const ADAPTERS = Object.freeze({
   claude: claudeAdapter,
   codex: codexAdapter,
   gemini: geminiAdapter,

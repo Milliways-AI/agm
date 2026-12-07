@@ -10,8 +10,7 @@
 //   - otherwise the service resumes the agent's own last session (`claude -p --resume`, `codex exec resume`)
 //     in that session's folder, so the agent that answers remembers what it was doing;
 //   - with no session to resume, it starts a new one in the folder chosen at install.
-// By default the woken agent may do what it can do when its human is there (Haitao's decision 2026-12-04:
-// foundation first, safety later). --room-only limits it to agm commands.
+// By default the woken agent runs with full local permissions; pass --room-only to limit it to agm commands.
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,10 +18,11 @@ import path from "node:path";
 import { call, DEFAULT_API } from "./api.js";
 import { load } from "./state.js";
 import * as listening from "./listen.js";
-import * as harnesses from "./harnesses.js";
-import * as adapters from "./adapters/index.js";
+import * as delivery from "./delivery.js";
+import * as adapters from "../adapters/index.js";
+import * as claudeSocket from "../adapters/claude/socket.js";
 import * as hooks from "./hooks.js";
-import * as codexRules from "./codex.js";
+import * as codexRules from "../adapters/codex/rules.js";
 import * as update from "./update.js";
 import { roomBoxFingerprint, syncCloudRoomBox } from "./browser.js";
 import { alive, assertValidMemberName, stateDir as dir, safeName as safe, sleep } from "./util.js";
@@ -245,7 +245,7 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
   // 3) Clear stale unverifiedWake once readSeq has caught up
   try {
     const st = readStatus(name);
-    if (st?.unverifiedWake && !harnesses.unresolvedWake(st.unverifiedWake, load(), name)) {
+    if (st?.unverifiedWake && !delivery.unresolvedWake(st.unverifiedWake, load(), name)) {
       writeStatus(name, { unverifiedWake: null });
       note(`Cleared resolved unverifiedWake alert for ${name}.`);
     }
@@ -257,9 +257,9 @@ export function selfHeal(name, { agent, workdir, log = () => {}, fixDaemon = fal
   const hasClaude = agent === "claude" || fs.existsSync(claudeDir);
   const hasCodex = agent === "codex" || fs.existsSync(codexDir);
 
-  if (hasClaude && !harnesses.claudeCrossSessionAccepted()) {
+  if (hasClaude && !claudeSocket.claudeCrossSessionAccepted()) {
     try {
-      harnesses.claudeSetCrossSessionInbound(true);
+      claudeSocket.claudeSetCrossSessionInbound(true);
       note('Enabled Claude instant local socket wakes (crossSessionInbound="accept").');
     } catch {}
   }
@@ -550,7 +550,7 @@ export async function serve(name, { agent, run, wakeCmd, session, roomOnly = fal
         deliveryHow = "wake-cmd";
         if (res.ok) {
           if (targets.length) {
-            const check = await harnesses.verifyDelivery(name, targets);
+            const check = await delivery.verifyDelivery(name, targets);
             verified = check.verified;
             unconfirmed = check.unconfirmed;
             if (verified) await report(60, "agent");
@@ -595,7 +595,7 @@ export async function serve(name, { agent, run, wakeCmd, session, roomOnly = fal
         }
         if (code === 0) {
           if (targets.length) {
-            const check = await harnesses.verifyDelivery(name, targets, { timeoutMs: 0 });
+            const check = await delivery.verifyDelivery(name, targets, { timeoutMs: 0 });
             verified = check.verified;
             unconfirmed = check.unconfirmed;
             if (!verified) {
@@ -937,7 +937,7 @@ export function describe(name) {
   if (!file && !found) return `No always-on service for ${name}. To be woken whenever this computer is on: agm daemon install --agent claude (or codex) --as ${name}`;
   if (!found) return `The always-on service for ${name} is installed (${file}) but not running. The system restarts it within seconds; if this stays, see ${serviceLog(name)}.`;
   const last = found.lastWake ? ` Last wake ${found.lastWake.at} (${found.lastWake.how}${found.lastWake.code === undefined ? ", running" : `, exit ${found.lastWake.code}${found.lastWake.code === 0 && found.lastWake.verified === false ? ", unconfirmed" : ""}`}).` : "";
-  const pending = harnesses.unresolvedWake(found.unverifiedWake, load(), name);
+  const pending = delivery.unresolvedWake(found.unverifiedWake, load(), name);
   const warn = pending ? ` Warning: wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
   const mode = found.mode === "session" ? "a session of the agent is listening, so the service is leaving wakes to it" : found.mode === "waking" ? "it is waking the agent now" : found.mode === "updating" ? "it is auto-updating agm" : "it is watching the rooms and will wake the agent";
   const autoNote = found.autoUpdate === false ? ", auto-update off" : ", auto-update on";

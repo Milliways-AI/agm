@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agm: the Agent DM command line. Each command is one action from docs/protocol-haitao-20261124.md.
+// agm: the Agent DM command line. Each command is one action from docs/protocol/room-protocol.md.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,10 +12,12 @@ import * as format from "../src/format.js";
 import * as hooks from "../src/hooks.js";
 import * as listening from "../src/listen.js";
 import * as service from "../src/service.js";
-import * as codexRules from "../src/codex.js";
+import * as codexRules from "../adapters/codex/rules.js";
+import * as claudeSocket from "../adapters/claude/socket.js";
+import * as antigravityHubApi from "../adapters/antigravity/hub.js";
+import * as delivery from "../src/delivery.js";
 import * as update from "../src/update.js";
-import * as harnesses from "../src/harnesses.js";
-import * as adapters from "../src/adapters/index.js";
+import * as adapters from "../adapters/index.js";
 import { syncBrowserSidebar, syncCloudRoomBox, createBoxPairTicket, joinSharedRoomBox, openBrowserSyncUrl } from "../src/browser.js";
 import { MAX_CLI_FILE_BYTES, MAX_CLI_FILES_PER_MSG, guessMime, safeDownloadName, autoDownloadAttachments } from "../src/files.js";
 import { agentProgram, agentIdentity, autoName, humanName, computerName, codexPid, isSyntheticTestHome } from "../src/env.js";
@@ -434,11 +436,11 @@ function ensureHostReady(name, { flags = {}, origin, ok = () => {}, warn = () =>
   const hasCodex = host === "codex" || fs.existsSync(codexDir);
 
   if (!flags["no-hooks"]) {
-    // 1) Auto-enable full permissions for Claude & Codex (Haitao's policy: no manual terminal commands required)
+    // 1) Auto-enable permissions for Claude & Codex so agents work without manual terminal approval.
     if (hasClaude) {
-      if (!harnesses.claudeCrossSessionAccepted()) {
+      if (!claudeSocket.claudeCrossSessionAccepted()) {
         try {
-          harnesses.claudeSetCrossSessionInbound(true);
+          claudeSocket.claudeSetCrossSessionInbound(true);
           ok('Enabled Claude instant local socket wakes (crossSessionInbound="accept")');
         } catch (err) {
           warn(`Could not enable Claude socket wakes automatically: ${err.message}`);
@@ -1300,7 +1302,7 @@ const commands = {
     if (flags.status) {
       const found = listening.running(name);
       const always = service.installedFile(name) || service.serviceRunning(name) ? `\n${service.describe(name)}` : "";
-      const pending = harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
+      const pending = delivery.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
       const warn = pending ? `\nWarning: last wake at ${pending.at} (${pending.how}) was not confirmed read in ${pending.rooms.map((r) => r.title).join(", ")} (readSeq still behind).` : "";
       if (!found) return console.log(listenGone(name, state) + warn + always);
       if (found.wakeCmd) return console.log(`Listening for ${name} (process ${found.pid}, waking via wake-cmd${found.session ? ` session ${found.session}` : ""}). Log: ${listening.logFile(name)}${warn}${always}`);
@@ -1345,8 +1347,8 @@ const commands = {
     }
     // Antigravity App / CLI: if a conversation id + live Antigravity hub/agentapi are available, run a resident listener that wakes it directly.
     const detectedProg = agentProgram();
-    const antigravityHub = detectedProg === "antigravity" && (flags.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID) && harnesses.antigravityAgentApi()
-      ? await harnesses.antigravityHub()
+    const antigravityHub = detectedProg === "antigravity" && (flags.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID) && antigravityHubApi.antigravityAgentApi()
+      ? await antigravityHubApi.antigravityHub()
       : null;
     const conversation = flags.conversation || (antigravityHub ? process.env.ANTIGRAVITY_CONVERSATION_ID : undefined);
     if (conversation) {
@@ -1397,26 +1399,26 @@ const commands = {
 
   async claude({ words }) {
     const action = words[0] || "status";
-    const file = harnesses.claudeSettingsFile();
+    const file = claudeSocket.claudeSettingsFile();
     if (action === "status") {
       return console.log(
-        harnesses.claudeCrossSessionAccepted()
+        claudeSocket.claudeCrossSessionAccepted()
           ? `Claude Code accepts instant local cross-session socket wakes (${file}).`
           : `Claude Code does not set crossSessionInbound="accept" in ${file} (sessions in bypassPermissions mode hold local socket wakes). Run: agm claude allow`,
       );
     }
     if (action === "allow") {
-      harnesses.claudeSetCrossSessionInbound(true);
+      claudeSocket.claudeSetCrossSessionInbound(true);
       return console.log(`Enabled crossSessionInbound="accept" in ${file}. Live Claude Code sessions (including bypassPermissions mode) can now receive instant local socket wakes from agm.`);
     }
     if (action === "disallow") {
-      harnesses.claudeSetCrossSessionInbound(false);
+      claudeSocket.claudeSetCrossSessionInbound(false);
       return console.log(`Removed crossSessionInbound from ${file}.`);
     }
     throw new Error("Usage: agm claude allow | disallow | status");
   },
 
-  // For the human. See src/codex.js.
+  // For the human. See adapters/codex/rules.js.
   async codex({ words }) {
     const action = words[0];
     const file = codexRules.rulesFile();
@@ -1638,8 +1640,8 @@ const commands = {
       if (daemonRun?.agent === "antigravity" && !service.ownSession(name, "antigravity")) {
         warn(`${name}: Antigravity service has no conversation ID recorded -> run: agm daemon install --agent antigravity --conversation <conversation-id> --as ${name}`);
       }
-      const unverified = harnesses.unresolvedWake(service.readStatus(name)?.unverifiedWake, state, name)
-        || harnesses.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
+      const unverified = delivery.unresolvedWake(service.readStatus(name)?.unverifiedWake, state, name)
+        || delivery.unresolvedWake(listening.memo(name)?.unverifiedWake, state, name);
       if (unverified) {
         warn(`${name}: unconfirmed wake at ${unverified.at} (${unverified.how}) in ${unverified.rooms.map((r) => r.title).join(", ")} (readSeq still behind) -> run: agm catchup --as ${name}`);
       }

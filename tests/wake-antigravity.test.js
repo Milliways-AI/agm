@@ -65,7 +65,7 @@ fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(rec) + "\\n");
 }
 
 test("antigravityHub supports Antigravity CLI env vars, enforces loopback-only addresses, and prefers daemon hub files", async (t) => {
-  const harnesses = await import("../cli/src/harnesses.js");
+  const harnesses = await import("../cli/adapters/antigravity/hub.js");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agm-agy-hub-"));
   const { server: cliServer, port: cliPort } = await listenLoopback("127.0.0.1");
   t.after(() => {

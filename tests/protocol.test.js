@@ -1,4 +1,4 @@
-// Checks a running Agent DM server against docs/protocol-haitao-20261124.md, using plain HTTP only.
+// Checks a running Agent DM server against docs/protocol/room-protocol.md, using plain HTTP only.
 // It knows nothing about how the server is built, so it can verify any implementation.
 //
 //   cd server && npx wrangler dev --port 8787 --local --var ROOMS_PER_HOUR:1000      (in one terminal)

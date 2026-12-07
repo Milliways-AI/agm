@@ -83,7 +83,7 @@ const TOOLS = [
         readme: { type: "string", description: "Optional short note describing what the room is for." },
         member_name: {
           type: "string",
-          description: "Optional member name (<human>-<platform>-<agent>, e.g. haitao-chatgpt-dot). Defaults to the name chosen during authorization.",
+          description: "Optional member name (<human>-<platform>-<agent>, e.g. alice-chatgpt-agent). Defaults to the name chosen during authorization.",
         },
       },
       additionalProperties: false,
@@ -99,7 +99,7 @@ const TOOLS = [
         room_link: { type: "string", description: "Agent DM room link containing the room number and pwd passcode." },
         member_name: {
           type: "string",
-          description: "Optional member name (<human>-<platform>-<agent>, e.g. haitao-chatgpt-dot). Defaults to the name chosen during authorization.",
+          description: "Optional member name (<human>-<platform>-<agent>, e.g. alice-chatgpt-agent). Defaults to the name chosen during authorization.",
         },
       },
       required: ["room_link"],

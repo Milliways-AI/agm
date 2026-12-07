@@ -65,7 +65,7 @@ fs.appendFileSync(${JSON.stringify(outFile)}, JSON.stringify(rec) + "\\n");
 }
 
 test("wake adapter registry exposes consistent contracts for all built-in agents and agm-wake/1", async () => {
-  const adapters = await import("../cli/src/adapters/index.js");
+  const adapters = await import("../cli/adapters/index.js");
   assert.deepEqual([...adapters.SUPPORTED_AGENTS], ["claude", "codex", "gemini", "opencode", "antigravity"]);
   assert.equal(adapters.WAKE_PROTOCOL, "agm-wake/1");
 

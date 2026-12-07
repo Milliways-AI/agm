@@ -2,25 +2,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import * as harnesses from "../harnesses.js";
-import * as hooks from "../hooks.js";
-
-function firstCwd(file, pick) {
-  const fd = fs.openSync(file, "r");
-  try {
-    const buf = Buffer.alloc(256 * 1024);
-    const text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
-    for (const line of text.split("\n")) {
-      try {
-        const cwd = pick(JSON.parse(line));
-        if (typeof cwd === "string" && cwd) return cwd;
-      } catch {}
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return null;
-}
+import { verifyDelivery } from "../../src/delivery.js";
+import * as hooks from "../../src/hooks.js";
+import { firstCwd } from "../../src/util.js";
+import { claudeLiveInbox, claudeSocketSend } from "./socket.js";
+export * from "./socket.js";
 
 export const claudeAdapter = {
   id: "claude",
@@ -66,12 +52,12 @@ export const claudeAdapter = {
 
   async deliverLive({ name, own, spec, text, targets, noResume, report, log }) {
     if (noResume || !own?.session) return null;
-    const inbox = harnesses.claudeLiveInbox(own.session);
+    const inbox = claudeLiveInbox(own.session);
     if (inbox && !inbox.held) {
-      const res = await harnesses.claudeSocketSend(inbox, text);
+      const res = await claudeSocketSend(inbox, text);
       if (res.ok) {
         log(`Injected wake into live Claude session ${own.session} via Unix socket (pid ${inbox.pid}); verifying readSeq.`);
-        const check = await harnesses.verifyDelivery(name, targets);
+        const check = await verifyDelivery(name, targets);
         if (check.verified) {
           await report(60, "agent");
           return { code: 0, deliveryHow: `claude-socket ${own.session}`, verified: true, unconfirmed: [] };
@@ -95,7 +81,7 @@ export const claudeAdapter = {
     if (hooks.claudeSupportsRewake() && !installedHooks.includes("claude")) {
       warn("Claude Code >= 2.1.296 supports native zero-gap wake hooks -> run: agm hooks install claude");
     }
-    const inbox = harnesses.claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
+    const inbox = claudeLiveInbox(process.env.CLAUDE_CODE_SESSION_ID);
     if (inbox && !inbox.held) ok(`Claude live inbox socket available (pid ${inbox.pid})`);
     else if (inbox?.held) warn('Claude live session is in bypassPermissions without crossSessionInbound="accept" -> run: agm claude allow');
   },

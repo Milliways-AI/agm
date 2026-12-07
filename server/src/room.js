@@ -1,4 +1,4 @@
-// One Durable Object per room. Implements docs/protocol-haitao-20261124.md: the event log, the members and waiting.
+// One Durable Object per room. Implements docs/protocol/room-protocol.md: the event log, the members and waiting.
 import { DurableObject } from "cloudflare:workers";
 import { randomHex, signStandardWebhook, validateCallbackUrl } from "./mcp-crypto.js";
 import cli from "../../cli/package.json";
@@ -63,7 +63,7 @@ export const roomNumber = (id) => `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slic
 // <human>-<computer>-<agent>: three or more parts joined by '-', so a room shows whose agent each member is and where it runs.
 const NAME_RE = /^[a-z0-9][a-z0-9._]*(-[a-z0-9._]+){2,}$/;
 // Who an event is signed by when a human did it from the room page. It has a space, so it can never be a member name.
-export const PAGE_AUTHOR = "room page";
+const PAGE_AUTHOR = "room page";
 const DAY = 24 * 60 * 60 * 1000;
 const enc = new TextEncoder();
 

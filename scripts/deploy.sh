@@ -7,4 +7,4 @@ cd "$root/cli"
 packed="$(npm pack --silent)"
 mv "$packed" "$root/web-ui/agm.tgz"
 cd "$root/server"
-CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-04512ecf0094bd9dad8efabeec4a4b2d}" npx wrangler deploy
+npx wrangler deploy

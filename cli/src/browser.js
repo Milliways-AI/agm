@@ -6,11 +6,11 @@ import { call } from "./api.js";
 import { load, mutateState } from "./state.js";
 import { assertSafeBrowserUrl, CLAIM_TICKET_RE } from "./util.js";
 
-export function browserPlatform() {
+function browserPlatform() {
   return process.env.AGM_BROWSER_PLATFORM || process.platform;
 }
 
-export function isHeadlessDesktop() {
+function isHeadlessDesktop() {
   if (process.env.AGM_NO_BROWSER === "1" || process.env.AGM_SERVICE_DRYRUN || process.env.AGM_WOKEN_BY_SERVICE) return true;
   if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return true;
   const plat = browserPlatform();

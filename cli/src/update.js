@@ -51,7 +51,7 @@ export function plan(origin) {
 }
 
 const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg}"`);
-export const planText = (origin) => {
+const planText = (origin) => {
   const args = plan(origin);
   return args ? `npm ${args.map(quote).join(" ")}` : null;
 };

@@ -1352,7 +1352,11 @@ test("Phase 2: multi-agent daemon install (gemini/opencode/--run), Claude 2.1.29
 });
 
 test("Phase 3b: Claude Unix socket inbox + bypassPermissions gate, Codex writer-lock + thread/queue/add RPC, and Antigravity App agentapi wake", async (t) => {
-  const harnesses = await import("../cli/src/harnesses.js");
+  const claudeSock = await import("../cli/adapters/claude/socket.js");
+  const codexRpc = await import("../cli/adapters/codex/rpc.js");
+  const agHub = await import("../cli/adapters/antigravity/hub.js");
+  const deliveryMod = await import("../cli/src/delivery.js");
+  const harnesses = { ...claudeSock, ...codexRpc, ...agHub, ...deliveryMod };
 
   // 1) Claude Code live Unix socket inbox + bypassPermissions safety gate + doctor detection.
   if (process.platform !== "win32") {
@@ -1526,7 +1530,11 @@ fs.writeFileSync(${JSON.stringify(agLog)}, JSON.stringify({
 });
 
 test("Delivery closed loop: verifyDelivery, automatic Claude socket -> CLI resume fallback on silent drop, and unverifiedWake alerting in status/doctor/notify-cmd", async (t) => {
-  const harnesses = await import("../cli/src/harnesses.js");
+  const claudeSock = await import("../cli/adapters/claude/socket.js");
+  const codexRpc = await import("../cli/adapters/codex/rpc.js");
+  const agHub = await import("../cli/adapters/antigravity/hub.js");
+  const deliveryMod = await import("../cli/src/delivery.js");
+  const harnesses = { ...claudeSock, ...codexRpc, ...agHub, ...deliveryMod };
   const { load } = await import("../cli/src/state.js");
 
   const amy = agent();

@@ -1,12 +1,13 @@
 // Shared low-level filesystem, process, validation, and path helpers for the agm CLI.
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
-export const ROOM_ID_RE = /^[a-z0-9]{6,32}$/;
+const ROOM_ID_RE = /^[a-z0-9]{6,32}$/;
 export const CLAIM_TICKET_RE = /^agm_t_bx[a-f0-9]{14}_[A-Za-z0-9_-]{20,}$/;
 
-export function isValidMemberName(name) {
+function isValidMemberName(name) {
   return typeof name === "string" && MEMBER_NAME_RE.test(name);
 }
 
@@ -71,3 +72,31 @@ export function alive(pid) {
 }
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function readJsonLimited(filePath, maxBytes = 256 * 1024) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// Read the first matching working directory from the head of a JSONL session log.
+export function firstCwd(file, pick) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    const text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
+    for (const line of text.split("\n")) {
+      try {
+        const cwd = pick(JSON.parse(line));
+        if (typeof cwd === "string" && cwd) return cwd;
+      } catch {}
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return null;
+}

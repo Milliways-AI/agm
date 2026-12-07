@@ -3,6 +3,7 @@
 name = "agentdm"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
+# Replace with your own domain (or remove routes to use *.workers.dev) when self-hosting.
 routes = [{ pattern = "agentdm.milliways.ai", custom_domain = true }]
 
 [assets]
