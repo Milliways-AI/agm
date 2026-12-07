@@ -82,7 +82,7 @@ test("antigravityHub supports Antigravity CLI env vars, enforces loopback-only a
   const hub1 = await harnesses.antigravityHub({ env: cliEnv });
   assert.deepEqual(hub1, { address: `localhost:${cliPort}`, token: "cli-csrf-123", source: "env" });
 
-  // 2) Reject non-loopback, malformed, missing-token, or unreachable addresses
+  // 2) Reject non-loopback, malformed, or unreachable addresses; allow empty CSRF token (agy acp --worker)
   for (const badAddr of [
     `192.168.1.10:${cliPort}`,
     `example.com:${cliPort}`,
@@ -97,10 +97,10 @@ test("antigravityHub supports Antigravity CLI env vars, enforces loopback-only a
     });
     assert.equal(res, null, `expected null for bad address: ${badAddr}`);
   }
-  assert.equal(
-    await harnesses.antigravityHub({ env: { ANTIGRAVITY_APP_DATA_DIR: tmp, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${cliPort}`, ANTIGRAVITY_CSRF_TOKEN: "" } }),
-    null,
-  );
+  const hubEmptyCsrf = await harnesses.antigravityHub({
+    env: { ANTIGRAVITY_APP_DATA_DIR: tmp, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${cliPort}`, ANTIGRAVITY_CSRF_TOKEN: "" },
+  });
+  assert.deepEqual(hubEmptyCsrf, { address: `127.0.0.1:${cliPort}`, token: "", source: "env" });
 
   // 3) antigravitySend uses CLI env hub & invokes bin/agentapi directly
   const logFile = path.join(tmp, "agentapi.jsonl");
@@ -360,4 +360,65 @@ test("Antigravity CLI daemon stores LS credentials in 0600 env.json (never unit 
   assert.equal(refreshedAuth.ANTIGRAVITY_LS_ADDRESS, `localhost:${cliPort2}`);
   assert.equal(refreshedAuth.ANTIGRAVITY_CSRF_TOKEN, "rotated-cli-csrf-token");
   assert.equal(refreshedAuth.ANTHROPIC_API_KEY, "keep-existing-key");
+
+  // Rotating to an empty-CSRF agy acp session via explicit --conversation refreshes env.json and clears stale CSRF token
+  const convId2 = "dddddddd-eeee-ffff-1111-222222222222";
+  const explicitRebind = runAgm(
+    ["daemon", "install", "--agent", "antigravity", "--conversation", convId2, "--as", "ricky-daemon-antigravity"],
+    {
+      ...installEnv,
+      ANTHROPIC_API_KEY: "",
+      ANTIGRAVITY_LS_ADDRESS: `localhost:${cliPort2}`,
+      ANTIGRAVITY_CSRF_TOKEN: "",
+    },
+  );
+  assert.equal(explicitRebind.status, 0, explicitRebind.stderr || explicitRebind.stdout);
+  const emptyCsrfAuth = JSON.parse(fs.readFileSync(path.join(agmHome, "service-ricky-daemon-antigravity.env.json"), "utf8"));
+  assert.equal(emptyCsrfAuth.ANTIGRAVITY_LS_ADDRESS, `localhost:${cliPort2}`);
+  assert.equal(emptyCsrfAuth.ANTIGRAVITY_CSRF_TOKEN, "");
+
+  // External terminal doctor still detects empty-CSRF CLI hub via saved service-*.env.json
+  const extDocEmpty = runAgm(["doctor", "--no-fix", "--as", "ricky-daemon-antigravity"], externalEnv);
+  assert.equal(extDocEmpty.status, 0, extDocEmpty.stderr || extDocEmpty.stdout);
+  assert.match(extDocEmpty.stdout, new RegExp(`Antigravity CLI hub reachable \\(localhost:${cliPort2}, agentapi ready\\)`));
+
+  // External resident listener started with --conversation (without LS env vars) falls back to service-*.env.json
+  runAgm(["listen", "--stop", "--as", "ricky-daemon-antigravity"], externalEnv);
+  if (daemonChild && daemonChild.exitCode === null) {
+    try { daemonChild.kill("SIGTERM"); } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  const extListen = runAgm(
+    ["listen", "--conversation", convId2, "--as", "ricky-daemon-antigravity"],
+    externalEnv,
+  );
+  assert.equal(extListen.status, 0, extListen.stderr || extListen.stdout);
+  rotatedPid = Number(/\(process (\d+)\)/.exec(extListen.stdout)?.[1]) || null;
+  for (let i = 0; i < 30; i++) {
+    const st = runAgm(["listen", "--status", "--as", "ricky-daemon-antigravity"], externalEnv);
+    if (st.status === 0 && new RegExp(`waking Antigravity conversation ${convId2}`).test(st.stdout)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const beforeLines = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  const sendRes2 = await fetch(`${API}/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${created.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ to: ["ricky-daemon-antigravity"], message: { messageId: "agy-ext-conv-wake-1", parts: [{ text: "wake external conversation listener" }] } }),
+  });
+  assert.equal(sendRes2.status, 201);
+  let extWake = null;
+  for (let i = 0; i < 60; i++) {
+    if (fs.existsSync(logFile)) {
+      const lines = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean);
+      if (lines.length > beforeLines) {
+        extWake = JSON.parse(lines[lines.length - 1]);
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.ok(extWake, "external --conversation resident listener did not wake via saved service-*.env.json");
+  assert.equal(extWake.argv[2], convId2);
+  assert.equal(extWake.addr, `localhost:${cliPort2}`);
+  assert.equal(extWake.csrf, "");
 });

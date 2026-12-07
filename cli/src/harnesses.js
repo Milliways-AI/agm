@@ -463,11 +463,12 @@ export async function antigravityHub({ env = process.env } = {}) {
       return { address: `127.0.0.1:${port}`, token, source: "daemon" };
     }
   }
-  // Antigravity CLI (`agy`) exposes its local Language Server via ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN
-  // instead of writing daemon/hub_*.json. Accept loopback addresses only and verify reachability.
+  // Antigravity CLI (`agy`) exposes its local Language Server via ANTIGRAVITY_LS_ADDRESS (+ optional ANTIGRAVITY_CSRF_TOKEN;
+  // standalone `agy` sets a token, while `agy acp --worker` sets an empty string and accepts empty CSRF).
+  // Accept loopback addresses only and verify reachability.
   const parsed = parseLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
   const envToken = typeof env.ANTIGRAVITY_CSRF_TOKEN === "string" ? env.ANTIGRAVITY_CSRF_TOKEN.trim() : "";
-  if (parsed && envToken && (await loopbackReachable(parsed.host, parsed.port))) {
+  if (parsed && (await loopbackReachable(parsed.host, parsed.port))) {
     return { address: parsed.address, token: envToken, source: "env" };
   }
   return null;

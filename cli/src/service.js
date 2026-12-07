@@ -825,6 +825,9 @@ function serviceEnv() {
 }
 function saveAuthEnv(name) {
   const found = Object.fromEntries(AUTH_ENV.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && !found.ANTIGRAVITY_CSRF_TOKEN) {
+    found.ANTIGRAVITY_CSRF_TOKEN = "";
+  }
   if (!Object.keys(found).length) return fs.rmSync(envFile(name), { force: true });
   const tmp = `${envFile(name)}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(found) + "\n", { mode: 0o600 });
@@ -841,6 +844,9 @@ export function loadAuthEnv(name) {
 export function refreshAuthEnv(name) {
   if (!installedFile(name)) return false;
   const fresh = Object.fromEntries(AUTH_ENV.filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && !fresh.ANTIGRAVITY_CSRF_TOKEN) {
+    fresh.ANTIGRAVITY_CSRF_TOKEN = "";
+  }
   if (!Object.keys(fresh).length) return false;
   const merged = { ...loadAuthEnv(name), ...fresh };
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });

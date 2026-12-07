@@ -915,9 +915,19 @@ export async function listenResident(name, { thread, conversation, codex = "code
     return quit(why);
   };
 
+  const readSavedAuthEnv = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(dir(), `service-${safe(name)}.env.json`), "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
   const deliverOnce = async (text) => {
     if (isAntigravity) {
-      const res = await antigravitySend(conversation, text);
+      const env = process.env.ANTIGRAVITY_LS_ADDRESS ? undefined : readSavedAuthEnv();
+      const res = await antigravitySend(conversation, text, env ? { env } : undefined);
       return { delivered: !!res.ok, errText: res.error || "" };
     }
     // On Windows with multiline text, prefer stdin JSON-RPC (`codex app-server`) first so cmd.exe never splits lines.

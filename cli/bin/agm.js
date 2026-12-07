@@ -360,6 +360,7 @@ function bindSessionForAgent(name, agent, { explicitConversation, noResume = fal
       throw new Error(`Invalid --conversation "${explicitConversation}" (expected 8-80 letters, digits, or dashes).`);
     }
     listening.want(name, { program: "antigravity", session: id, options: prior?.options || {} });
+    service.refreshAuthEnv(name);
     return { session: id, updated: true };
   }
   if (agent === "antigravity") {
@@ -1604,7 +1605,7 @@ const commands = {
       if (!hub) {
         for (const name of names) {
           const auth = service.loadAuthEnv(name);
-          if (!auth.ANTIGRAVITY_LS_ADDRESS || !auth.ANTIGRAVITY_CSRF_TOKEN) continue;
+          if (!auth.ANTIGRAVITY_LS_ADDRESS) continue;
           const mergedEnv = { ...process.env, ...auth };
           const found = await harnesses.antigravityHub({ env: mergedEnv });
           if (found) {
