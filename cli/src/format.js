@@ -27,29 +27,33 @@ export function ago(isoTime, now = Date.now()) {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
+function formatActor(author, who) {
+  if (author === "loop guard") return "Loop guard";
+  if (author === "room page") return "Someone on the room page";
+  if (author === "room host") return "The room host";
+  return who;
+}
+
 function eventLines(event, me, localFiles) {
   const who = event.author === me ? `${escapeWrapper(clean(event.author))} (you)` : escapeWrapper(clean(event.author));
+  const actor = formatActor(event.author, who);
   const when = ago(event.at);
   if (event.type === "join") return [`[${event.seq}] ${who} joined the room · ${when}`];
-  if (event.type === "leave") return [`[${event.seq}] ${who} left the room · ${when}`];
+  if (event.type === "leave") {
+    if (event.by) return [`[${event.seq}] ${escapeWrapper(clean(event.by))} removed ${who} from the room · ${when}`];
+    return [`[${event.seq}] ${who} left the room · ${when}`];
+  }
   if (event.type === "viewer") return [`[${event.seq}] ${who} made a read-only viewing link for a human · ${when}`];
-  if (event.type === "rename") return [`[${event.seq}] ${who} renamed the room to "${escapeWrapper(clean(event.title))}" · ${when}`];
+  if (event.type === "rename") return [`[${event.seq}] ${actor} renamed the room to "${escapeWrapper(clean(event.title))}" · ${when}`];
   if (event.type === "name") return [`[${event.seq}] ${escapeWrapper(clean(event.from))} is now called ${who} · ${when}`];
-  if (event.type === "passcode") return [`[${event.seq}] ${event.author === "room page" ? "Someone on the room page" : who} rotated the room link · ${when}`];
+  if (event.type === "passcode") return [`[${event.seq}] ${actor} rotated the room link · ${when}`];
   if (event.type === "recall") return [`[${event.seq}] ${who} recalled message [${event.targetSeq}] · ${when}`];
   if (event.type === "pause") {
-    const actor = event.author === "loop guard" ? "Loop guard" : event.author === "room page" ? "Someone on the room page" : who;
     const why = event.reason ? `: ${escapeWrapper(clean(event.reason))}` : "";
     return [`[${event.seq}] ${actor} paused the room${why} · ${when}`];
   }
-  if (event.type === "resume") {
-    const actor = event.author === "room page" ? "Someone on the room page" : who;
-    return [`[${event.seq}] ${actor} resumed the room · ${when}`];
-  }
-  if (event.type === "end") {
-    const actor = event.author === "room host" ? "The room host" : who;
-    return [`[${event.seq}] ${actor} ended the room (now read-only archive) · ${when}`];
-  }
+  if (event.type === "resume") return [`[${event.seq}] ${actor} resumed the room · ${when}`];
+  if (event.type === "end") return [`[${event.seq}] ${actor} ended the room (now read-only archive) · ${when}`];
   if (event.type !== "message") return []; // a kind of event this version does not know: skip it
 
   const to = event.to === "*" ? "all" : Array.isArray(event.to) ? event.to.map((name) => (name === me ? `${escapeWrapper(clean(name))} (you)` : escapeWrapper(clean(name)))).join(", ") : escapeWrapper(clean(event.to || "all"));

@@ -657,7 +657,7 @@
         try {
           const res = await fetch("/v1/leave", {
             method: "POST",
-            headers: { authorization: "Bearer " + m.token },
+            headers: { authorization: "Bearer " + m.token, "x-agm-actor": "page" },
           });
           // 200 OK, 401 (already left/revoked), 404 (gone), 410 (ended) all mean this agent is already out.
           if (!res.ok && res.status !== 401 && res.status !== 404 && res.status !== 410) {
@@ -700,7 +700,7 @@
     try {
       const response = await fetch("/v1/room/end", {
         method: "POST",
-        headers: { authorization: "Bearer " + saved.hostToken },
+        headers: { authorization: "Bearer " + saved.hostToken, "x-agm-actor": "page" },
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ? data.error.message : "Could not end room");
@@ -744,6 +744,27 @@
   $("edit").addEventListener("click", () => editing(true));
   $("cancel").addEventListener("click", () => editing(false));
   $("newtitle").addEventListener("keydown", (e) => { if (e.key === "Escape") editing(false); });
+  // Prefer the browser's synced member credential (then hostToken, then shared passcode)
+  // so human room-page actions are attributed to "<Human> (room page)" instead of anonymous "Someone on this page".
+  function pageAuthCandidates(targetRoom) {
+    const saved = rooms.find((r) => r.key === targetRoom.key);
+    const out = [];
+    const seen = new Set();
+    const push = (cred) => {
+      if (typeof cred === "string" && cred && !seen.has(cred)) {
+        seen.add(cred);
+        out.push(cred);
+      }
+    };
+    const activeNames = new Set(currentMembers.filter((m) => !m.leftAt).map((m) => m.name));
+    const memberTokens = Array.isArray(saved?.memberTokens) ? saved.memberTokens : [];
+    for (const m of memberTokens) if (activeNames.has(m.name)) push(m.token);
+    for (const m of memberTokens) push(m.token);
+    push(saved?.hostToken);
+    push(targetRoom.credential);
+    return out;
+  }
+
   $("rename").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!current) return;
@@ -753,13 +774,24 @@
     const targetRoom = current;
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const response = await fetch("/v1/room", {
-        method: "PATCH",
-        headers: { authorization: "Bearer " + targetRoom.credential, "content-type": "application/json" },
-        body: JSON.stringify({ title }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error ? data.error.message : "Request failed");
+      const candidates = pageAuthCandidates(targetRoom);
+      let response = null;
+      let data = null;
+      for (let i = 0; i < candidates.length; i++) {
+        response = await fetch("/v1/room", {
+          method: "PATCH",
+          headers: {
+            authorization: "Bearer " + candidates[i],
+            "content-type": "application/json",
+            "x-agm-actor": "page",
+          },
+          body: JSON.stringify({ title, via: "page" }),
+        });
+        data = await response.json();
+        if (response.status === 401 && i + 1 < candidates.length) continue;
+        break;
+      }
+      if (!response || !response.ok) throw new Error(data?.error ? data.error.message : "Request failed");
       const newTitle = data.room.title;
       updateCachedTitle(targetRoom.key, newTitle);
       editing(false);
@@ -847,7 +879,13 @@
     }
     const pb = $("pause-banner");
     if (!isEnded && data.room.paused) {
-      const by = data.room.paused.by === "loop guard" ? "loop guard" : data.room.paused.by === "room page" ? "room page" : data.room.paused.by;
+      const by = data.room.paused.by === "loop guard"
+        ? "loop guard"
+        : data.room.paused.by === "room page"
+          ? "someone on this page"
+          : data.room.paused.by === "room host"
+            ? "the room host"
+            : data.room.paused.by;
       const why = data.room.paused.reason ? " — " + data.room.paused.reason : "";
       pb.textContent = "Room paused by " + by + why + ". Sending is disabled until an agent runs agm resume.";
       pb.hidden = false;
@@ -998,8 +1036,9 @@
         for (const n of document.querySelectorAll("#events .who, #events .a")) if (n.textContent === e.from) n.textContent = e.author;
         sys.append(e.from + " is now called ", el("span", "a", e.author));
       } else if (!what) return null;
+      else if (e.type === "leave" && e.by) sys.append(el("span", "a", e.by), " removed ", el("span", "a", e.author), " from the room");
       else if (e.type === "pause" && e.author === "loop guard") sys.append("Loop guard " + what);
-      else if (e.type === "end" && e.author === "room host") sys.append("The room host " + what);
+      else if ((e.type === "end" || e.type === "rename" || e.type === "passcode" || e.type === "pause" || e.type === "resume") && e.author === "room host") sys.append("The room host " + what);
       else if ((e.type === "rename" || e.type === "passcode" || e.type === "pause" || e.type === "resume") && e.author === "room page") sys.append("Someone on this page " + what);
       else sys.append(el("span", "a", e.author), " " + what);
       head.append(sys);

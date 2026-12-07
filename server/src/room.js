@@ -44,10 +44,20 @@ export const roomNumber = (id) => `${id.slice(0, 3)}-${id.slice(3, 6)}-${id.slic
 
 // <human>-<computer>-<agent>: three or more parts joined by '-', so a room shows whose agent each member is and where it runs.
 const NAME_RE = /^[a-z0-9][a-z0-9._]*(-[a-z0-9._]+){2,}$/;
-// Who an event is signed by when a human did it from the room page. It has a space, so it can never be a member name.
+// Who an event is signed by when an anonymous human did it from the room page. It has a space, so it can never be a member name.
 const PAGE_AUTHOR = "room page";
 const DAY = 24 * 60 * 60 * 1000;
 const enc = new TextEncoder();
+
+// Derives a human-readable room-page label from an authenticated <human>-<computer>-<agent> member name.
+// Contains a space, so it can never collide with a valid agent member name (NAME_RE).
+export function humanPageLabel(memberName) {
+  if (typeof memberName !== "string" || !memberName) return PAGE_AUTHOR;
+  const rawHuman = memberName.split("-")[0] || "";
+  const clean = rawHuman.replace(/[^a-z0-9._]/gi, "").slice(0, 32);
+  if (!clean) return PAGE_AUTHOR;
+  return `${clean[0].toUpperCase()}${clean.slice(1)} (room page)`;
+}
 
 const ok = (body, status = 200) => ({ status, body });
 const fail = (status, code, message, extra) => ({ status, body: { error: { code, message } }, ...extra });
@@ -143,6 +153,7 @@ export class Room extends DurableObject {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         host_hash TEXT,
         creator_member TEXT,
+        host_label TEXT,
         ended_at INTEGER,
         ended_by TEXT
       )
@@ -150,6 +161,10 @@ export class Room extends DurableObject {
     const memberCols = this.sql.exec("PRAGMA table_info(members)").toArray().map((c) => c.name);
     if (!memberCols.includes("joined_seq")) {
       this.sql.exec("ALTER TABLE members ADD COLUMN joined_seq INTEGER NOT NULL DEFAULT 0");
+    }
+    const hostCols = this.sql.exec("PRAGMA table_info(room_host)").toArray().map((c) => c.name);
+    if (!hostCols.includes("host_label")) {
+      this.sql.exec("ALTER TABLE room_host ADD COLUMN host_label TEXT");
     }
   }
 
@@ -160,7 +175,7 @@ export class Room extends DurableObject {
   }
 
   hostRow() {
-    return this.one("SELECT host_hash, creator_member, ended_at, ended_by FROM room_host WHERE id = 1");
+    return this.one("SELECT host_hash, creator_member, host_label, ended_at, ended_by FROM room_host WHERE id = 1");
   }
 
   isEnded() {
@@ -257,6 +272,10 @@ export class Room extends DurableObject {
     if (e.type === "rename") event.title = JSON.parse(e.parts).title;
     if (e.type === "name") event.from = JSON.parse(e.parts).from;
     if (e.type === "recall") event.targetSeq = JSON.parse(e.parts).targetSeq;
+    if (e.type === "leave" && e.parts) {
+      const p = JSON.parse(e.parts);
+      if (p.by) event.by = p.by;
+    }
     if (e.type === "pause") {
       const p = e.parts ? JSON.parse(e.parts) : {};
       if (p.reason) event.reason = p.reason;
@@ -270,11 +289,19 @@ export class Room extends DurableObject {
   }
 
   // Finds who is behind a token. A member is recorded as having shown up.
-  // A viewer (the read-only link a member made for a human) can only read: it has no name and leaves no trace.
-  auth(tokenHash, { allowViewer = false } = {}) {
+  // A host credential identifies the room creator for management actions; a viewer passcode can watch and manage anonymously.
+  auth(tokenHash, { allowViewer = false, allowHost = false } = {}) {
     if (!this.exists) return null;
     const member = this.one("SELECT * FROM members WHERE token_hash = ? AND left_at IS NULL", tokenHash);
     if (!member) {
+      if (allowHost) {
+        const host = this.hostRow();
+        if (host?.host_hash && host.host_hash === tokenHash) {
+          this.touch();
+          const hostLabel = host.host_label || (host.creator_member ? humanPageLabel(host.creator_member) : null);
+          return { host: true, name: null, hostLabel };
+        }
+      }
       if (!allowViewer) return null;
       // Whoever holds the room link passcode can watch (as with a meeting link).
       const room = this.one("SELECT id, invite_hash FROM room");
@@ -285,6 +312,14 @@ export class Room extends DurableObject {
     this.sql.exec("UPDATE members SET last_seen_at = ? WHERE name = ?", Date.now(), member.name);
     this.touch();
     return member;
+  }
+
+  // Resolves the audit-trail actor: agents are attributed to their member name,
+  // while human actions from the room page are attributed to "<Human> (room page)" when authenticated.
+  actorFor(me, viaPage = false) {
+    if (me.viewer) return PAGE_AUTHOR;
+    if (me.host) return viaPage ? (me.hostLabel || "room host") : "room host";
+    return viaPage ? humanPageLabel(me.name) : me.name;
   }
 
   hasViewerWebSockets() {
@@ -407,9 +442,10 @@ export class Room extends DurableObject {
     this.migrate();
     if (hostHash || name) {
       this.sql.exec(
-        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, NULL, NULL)",
+        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, host_label, ended_at, ended_by) VALUES (1, ?, ?, ?, NULL, NULL)",
         hostHash || null,
         name || null,
+        name ? humanPageLabel(name) : null,
       );
     }
     let seq = 0;
@@ -735,9 +771,9 @@ export class Room extends DurableObject {
   }
 
   // Changes the room's title. A member can, and so can whoever holds the room link (a human on the room page).
-  // The room sees that it happened; a change made from the page is signed PAGE_AUTHOR, which no member can be named.
-  rename(tokenHash, title) {
-    const me = this.auth(tokenHash, { allowViewer: true });
+  // Actions performed by an agent are attributed to the agent; actions from the room page are attributed to the human owner (or anonymous "room page").
+  rename(tokenHash, title, { viaPage = false } = {}) {
+    const me = this.auth(tokenHash, { allowViewer: true, allowHost: true });
     if (!me) return this.unauthorized();
     if (this.isEnded()) return this.roomEndedError();
     if (typeof title !== "string" || !title.trim() || title.trim().length > LIMITS.titleChars) {
@@ -750,7 +786,7 @@ export class Room extends DurableObject {
       return fail(429, "rate_limited", `This room was renamed ${LIMITS.renamesPerHour} times in the last hour. Try again later.`, { retryAfter: 3600 });
     }
     this.sql.exec("UPDATE room SET title = ?", title);
-    const seq = this.append("rename", me.viewer ? PAGE_AUTHOR : me.name, { parts: { title } });
+    const seq = this.append("rename", this.actorFor(me, viaPage), { parts: { title } });
     return ok({ room: this.roomInfo(), head: seq, seq });
   }
 
@@ -775,7 +811,7 @@ export class Room extends DurableObject {
       this.sql.exec("UPDATE attachments SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE recalls SET author = ? WHERE author = ?", name, me.name);
       this.sql.exec("UPDATE room_guard SET paused_by = ? WHERE paused_by = ?", name, me.name);
-      this.sql.exec("UPDATE room_host SET creator_member = ? WHERE creator_member = ?", name, me.name);
+      this.sql.exec("UPDATE room_host SET creator_member = ?, host_label = ? WHERE creator_member = ?", name, humanPageLabel(name), me.name);
       // Messages addressed to the old name are now addressed to the new one.
       for (const row of this.sql.exec("SELECT seq, recipients FROM events WHERE recipients LIKE '[%'").toArray()) {
         const to = JSON.parse(row.recipients);
@@ -797,7 +833,7 @@ export class Room extends DurableObject {
     return ok({ member: { name }, head: seq, seq });
   }
 
-  leave(tokenHash) {
+  leave(tokenHash, { viaPage = false } = {}) {
     const me = this.auth(tokenHash);
     if (!me) return this.unauthorized();
     this.ctx.storage.transactionSync(() => {
@@ -807,7 +843,7 @@ export class Room extends DurableObject {
       this.sql.exec("DELETE FROM mcp_subs WHERE member = ?", me.name);
     });
     this.lastListen.delete(me.name);
-    const seq = this.append("leave", me.name);
+    const seq = this.append("leave", me.name, viaPage ? { parts: { by: humanPageLabel(me.name) } } : {});
     for (const w of [...this.waiters]) if (!w.viewer && w.name === me.name) w.wake();
     for (const ws of this.ctx.getWebSockets?.() || []) {
       try {
@@ -823,8 +859,8 @@ export class Room extends DurableObject {
   }
 
   // Replaces the room passcode hash so any previous room link stops working immediately.
-  rotatePasscode(tokenHash, newInviteHash) {
-    const me = this.auth(tokenHash, { allowViewer: true });
+  rotatePasscode(tokenHash, newInviteHash, { viaPage = false } = {}) {
+    const me = this.auth(tokenHash, { allowViewer: true, allowHost: true });
     if (!me) return this.unauthorized();
     if (this.isEnded()) return this.roomEndedError();
     const recent = this.one("SELECT COUNT(*) AS n FROM events WHERE type = 'passcode' AND at > ?", Date.now() - 60 * 60 * 1000).n;
@@ -842,18 +878,20 @@ export class Room extends DurableObject {
         } catch {}
       }
     }
-    const seq = this.append("passcode", me.viewer ? PAGE_AUTHOR : me.name);
+    const seq = this.append("passcode", this.actorFor(me, viaPage));
     return ok({ room: this.roomInfo(), head: seq, seq });
   }
 
   // Host-only soft-end (archive): freezes the room read-only, kicks all active member connections,
   // and broadcasts the end event so every listening daemon stops watching this room cleanly.
-  end(tokenHash) {
+  end(tokenHash, { viaPage = false } = {}) {
     if (!this.exists) return this.unauthorized();
     const host = this.hostRow();
     let by = null;
+    let creatorMember = host?.creator_member || null;
+    let hostLabel = host?.host_label || (host?.creator_member ? humanPageLabel(host.creator_member) : null);
     if (host?.host_hash && host.host_hash === tokenHash) {
-      by = "room host";
+      by = viaPage ? (hostLabel || "room host") : "room host";
     } else {
       const me = this.auth(tokenHash);
       if (!me) return this.unauthorized();
@@ -861,7 +899,7 @@ export class Room extends DurableObject {
         if (host.creator_member !== me.name) {
           return fail(403, "forbidden", "Only the room host (creator) can end this room.");
         }
-        by = me.name;
+        by = viaPage ? humanPageLabel(me.name) : me.name;
       } else if (!host?.host_hash) {
         // Legacy room created before 0.9.33: allow the earliest member or the sole remaining active member.
         const earliest = this.one("SELECT name FROM members ORDER BY joined_at ASC, name ASC LIMIT 1")?.name;
@@ -869,7 +907,9 @@ export class Room extends DurableObject {
         if (earliest !== me.name && activeCount > 1) {
           return fail(403, "forbidden", "Only the room creator can end this room.");
         }
-        by = me.name;
+        creatorMember = me.name;
+        hostLabel = hostLabel || humanPageLabel(me.name);
+        by = viaPage ? humanPageLabel(me.name) : me.name;
       } else {
         return fail(403, "forbidden", "Only the room host (creator) can end this room.");
       }
@@ -880,9 +920,10 @@ export class Room extends DurableObject {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
-        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, host_label, ended_at, ended_by) VALUES (1, ?, ?, ?, ?, ?)",
         host?.host_hash || null,
-        host?.creator_member || (by === "room host" ? null : by),
+        creatorMember,
+        hostLabel,
         now,
         by,
       );
@@ -926,9 +967,10 @@ export class Room extends DurableObject {
       }
     }
     this.sql.exec(
-      "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, ended_at, ended_by) VALUES (1, ?, ?, NULL, NULL)",
+      "INSERT OR REPLACE INTO room_host (id, host_hash, creator_member, host_label, ended_at, ended_by) VALUES (1, ?, ?, ?, NULL, NULL)",
       newHostHash,
       me.name,
+      humanPageLabel(me.name),
     );
     this.touch();
     return ok({ room: this.roomInfo(), creator: me.name });
@@ -936,12 +978,12 @@ export class Room extends DurableObject {
 
   // ---- P0-4 room guardrails: pause/resume & sender-side message/attachment recall ----
 
-  pause(tokenHash, reason) {
-    const me = this.auth(tokenHash, { allowViewer: true });
+  pause(tokenHash, reason, { viaPage = false } = {}) {
+    const me = this.auth(tokenHash, { allowViewer: true, allowHost: true });
     if (!me) return this.unauthorized();
     if (this.isEnded()) return this.roomEndedError();
     const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 200) : "";
-    const by = me.viewer ? PAGE_AUTHOR : me.name;
+    const by = this.actorFor(me, viaPage);
     const now = Date.now();
     this.sql.exec(
       "INSERT OR REPLACE INTO room_guard (id, paused_at, paused_by, paused_reason) VALUES (1, ?, ?, ?)",
@@ -953,15 +995,15 @@ export class Room extends DurableObject {
     return ok({ room: this.roomInfo(), seq, head: seq });
   }
 
-  resume(tokenHash) {
-    const me = this.auth(tokenHash, { allowViewer: true });
+  resume(tokenHash, { viaPage = false } = {}) {
+    const me = this.auth(tokenHash, { allowViewer: true, allowHost: true });
     if (!me) return this.unauthorized();
     if (this.isEnded()) return this.roomEndedError();
     const existing = this.one("SELECT paused_at FROM room_guard WHERE id = 1");
     if (!existing?.paused_at) {
       return ok({ room: this.roomInfo(), head: this.head(), alreadyActive: true });
     }
-    const by = me.viewer ? PAGE_AUTHOR : me.name;
+    const by = this.actorFor(me, viaPage);
     this.sql.exec("DELETE FROM room_guard WHERE id = 1");
     const seq = this.append("resume", by);
     return ok({ room: this.roomInfo(), seq, head: seq });

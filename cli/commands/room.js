@@ -515,8 +515,17 @@ export const roomCommands = {
   async end({ flags }, state) {
     const profile = me(state, flags);
     const room = pickRoom(profile, flags.room);
-    const cred = room.hostToken || room.token;
-    await call(room.api, "POST", "/room/end", { credential: cred });
+    // Prefer the agent's member token so CLI `agm end` is attributed to the agent;
+    // fall back to hostToken if the member token cannot authorize ending (e.g. legacy/edge cases).
+    try {
+      await call(room.api, "POST", "/room/end", { credential: room.token || room.hostToken });
+    } catch (err) {
+      if (room.token && room.hostToken && err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        await call(room.api, "POST", "/room/end", { credential: room.hostToken });
+      } else {
+        throw err;
+      }
+    }
     const origin = new URL(room.api).origin;
     const linkMatch = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(room.link || "");
     let emptied = false;

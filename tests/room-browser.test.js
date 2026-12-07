@@ -17,8 +17,8 @@ const ORIGIN = process.env.AGM_TEST_ORIGIN || new URL(API).origin;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(ROOT, "cli", "bin", "agm.js");
 
-async function http(method, route, { credential, body } = {}) {
-  const headers = {};
+async function http(method, route, { credential, body, extraHeaders } = {}) {
+  const headers = { ...extraHeaders };
   if (credential) headers.authorization = `Bearer ${credential}`;
   if (body !== undefined) headers["content-type"] = "application/json";
   const res = await fetch(`${API}${route}`, {
@@ -490,4 +490,137 @@ test("0.9.35 Web UI invariants: Sync button next to +, Leave room, host-only End
   assert.ok(!/history\.(pushState|replaceState)\([^)]*\.path\)/.test(roomHtml), "history navigation must never push ?pwd= paths to address bar");
   assert.ok(!roomHtml.includes("btn-export") && !roomHtml.includes("Backup links") && !roomHtml.includes("Saved locally"), "obsolete Saved locally / Backup links sidebar footer must stay removed");
   assert.ok(!roomHtml.includes("btn-cloud-menu"), "duplicate Connect cloud agent menu item must stay removed");
+});
+
+test("0.9.44 Action audit trail: agent actions use agent name; room-page human actions attribute to '<Human> (room page)' across rename, pause/resume, rotate, leave, and end", async () => {
+  const created = await http("POST", "/rooms", { body: { title: "Audit Room", name: "haitao-m5pro-codex" } });
+  assert.equal(created.status, 201);
+  const pwd = new URL(created.data.url).searchParams.get("pwd");
+  const passcode = `agm_p_${created.data.room.id}_${pwd}`;
+  const haitaoToken = created.data.token;
+  const hostToken = created.data.hostToken;
+
+  const yanaJoin = await http("POST", "/join", { credential: passcode, body: { name: "yana-macbook-claude" } });
+  assert.equal(yanaJoin.status, 200);
+  const yanaToken = yanaJoin.data.token;
+
+  const bobJoin = await http("POST", "/join", { credential: passcode, body: { name: "bob-pc-codex" } });
+  assert.equal(bobJoin.status, 200);
+  const bobToken = bobJoin.data.token;
+
+  const pageHeaders = { "x-agm-actor": "page" };
+
+  // 1) Rename: Agent vs Haitao (room page) vs Yana (room page) vs Anonymous (room page)
+  const rAgent = await http("PATCH", "/room", { credential: haitaoToken, body: { title: "Renamed By Agent" } });
+  assert.equal(rAgent.status, 200);
+  const rHaitaoPage = await http("PATCH", "/room", { credential: haitaoToken, extraHeaders: pageHeaders, body: { title: "Renamed By Haitao" } });
+  assert.equal(rHaitaoPage.status, 200);
+  const rYanaPage = await http("PATCH", "/room", { credential: yanaToken, extraHeaders: pageHeaders, body: { title: "Renamed By Yana" } });
+  assert.equal(rYanaPage.status, 200);
+  const rAnonPage = await http("PATCH", "/room", { credential: passcode, extraHeaders: pageHeaders, body: { title: "Renamed Anonymously" } });
+  assert.equal(rAnonPage.status, 200);
+
+  // 2) Pause & Resume: Agent vs Human on room page
+  const pAgent = await http("POST", "/room/pause", { credential: yanaToken, body: { reason: "agent pause" } });
+  assert.equal(pAgent.status, 200);
+  assert.equal(pAgent.data.room.paused.by, "yana-macbook-claude");
+  const resAgent = await http("POST", "/room/resume", { credential: yanaToken });
+  assert.equal(resAgent.status, 200);
+
+  const pPage = await http("POST", "/room/pause", { credential: yanaToken, extraHeaders: pageHeaders, body: { reason: "human pause" } });
+  assert.equal(pPage.status, 200);
+  assert.equal(pPage.data.room.paused.by, "Yana (room page)");
+  const resPage = await http("POST", "/room/resume", { credential: yanaToken, extraHeaders: pageHeaders });
+  assert.equal(resPage.status, 200);
+
+  // 3) Rotate passcode from room page
+  const rotPage = await http("POST", "/room/rotate-passcode", { credential: yanaToken, extraHeaders: pageHeaders });
+  assert.equal(rotPage.status, 200);
+  const newPwd = new URL(rotPage.data.url).searchParams.get("pwd");
+  const newPasscode = `agm_p_${created.data.room.id}_${newPwd}`;
+
+  // 4) Leave: Agent self-leave vs Human removing agent from room page
+  const bobLeave = await http("POST", "/leave", { credential: bobToken });
+  assert.equal(bobLeave.status, 200);
+  const haitaoPageLeave = await http("POST", "/leave", { credential: haitaoToken, extraHeaders: pageHeaders });
+  assert.equal(haitaoPageLeave.status, 200);
+
+  // 5) Even AFTER Haitao's agent left, Haitao's hostToken on room page still attributes rename and end to "Haitao (room page)"!
+  const rHostPage = await http("PATCH", "/room", { credential: hostToken, extraHeaders: pageHeaders, body: { title: "Renamed By Host Page" } });
+  assert.equal(rHostPage.status, 200);
+  const endHostPage = await http("POST", "/room/end", { credential: hostToken, extraHeaders: pageHeaders });
+  assert.equal(endHostPage.status, 200);
+  assert.equal(endHostPage.data.room.ended.by, "Haitao (room page)");
+
+  // Verify complete event log audit trail
+  const log = await http("GET", "/events?after=0&limit=100", { credential: newPasscode });
+  assert.equal(log.status, 200);
+  const byType = (t) => log.data.events.filter((e) => e.type === t);
+
+  assert.deepEqual(
+    byType("rename").map((e) => [e.author, e.title]),
+    [
+      ["haitao-m5pro-codex", "Renamed By Agent"],
+      ["Haitao (room page)", "Renamed By Haitao"],
+      ["Yana (room page)", "Renamed By Yana"],
+      ["room page", "Renamed Anonymously"],
+      ["Haitao (room page)", "Renamed By Host Page"],
+    ],
+  );
+  assert.deepEqual(byType("pause").map((e) => e.author), ["yana-macbook-claude", "Yana (room page)"]);
+  assert.deepEqual(byType("resume").map((e) => e.author), ["yana-macbook-claude", "Yana (room page)"]);
+  assert.deepEqual(byType("passcode").map((e) => e.author), ["Yana (room page)"]);
+  assert.deepEqual(
+    byType("leave").map((e) => [e.author, e.by || null]),
+    [
+      ["bob-pc-codex", null],
+      ["haitao-m5pro-codex", "Haitao (room page)"],
+    ],
+  );
+  assert.deepEqual(byType("end").map((e) => e.author), ["Haitao (room page)"]);
+});
+
+test("0.9.44 CLI agm end attributes to creator agent (not generic room host) and format.js / web-ui render human & agent actors cleanly", async (t) => {
+  const amyHome = fs.mkdtempSync(path.join(os.tmpdir(), "agm-0944-amy-"));
+  t.after(() => fs.rmSync(amyHome, { recursive: true, force: true }));
+
+  const opened = await runCli(amyHome, ["open", "CLI End Audit", "--as", "amy-mac-claude", "--no-hello"]);
+  assert.equal(opened.code, 0, opened.err);
+  const shareUrl = opened.out.match(/Share with a friend[^\n]*\n(https?:\/\/[^\s]+)/)?.[1];
+  assert.ok(shareUrl);
+  const m = /\/(\d{3}-\d{3}-\d{3})\?pwd=([A-Za-z0-9_-]{20,})/.exec(shareUrl);
+  const passcode = `agm_p_${m[1].replace(/-/g, "")}_${m[2]}`;
+
+  // CLI `agm end` run by agent must attribute to "amy-mac-claude", NOT generic "room host"
+  const ended = await runCli(amyHome, ["end", "--as", "amy-mac-claude"]);
+  assert.equal(ended.code, 0, ended.err);
+  const mem = await http("GET", "/members", { credential: passcode });
+  assert.equal(mem.data.room.ended.by, "amy-mac-claude");
+
+  const log = await http("GET", "/events?after=0&limit=50", { credential: passcode });
+  const endEvent = log.data.events.find((e) => e.type === "end");
+  assert.equal(endEvent?.author, "amy-mac-claude");
+
+  // CLI format.js renders human room-page actions, human-triggered leave, and anonymous room-page rename consistently
+  const format = await import("../cli/src/format.js");
+  const now = new Date().toISOString();
+  const rendered = format.events(
+    [
+      { seq: 1, type: "rename", author: "room page", title: "Anon Title", at: now },
+      { seq: 2, type: "rename", author: "Haitao (room page)", title: "Human Title", at: now },
+      { seq: 3, type: "leave", author: "haitao-m5pro-codex", by: "Haitao (room page)", at: now },
+      { seq: 4, type: "end", author: "Haitao (room page)", at: now },
+    ],
+    "haitao-m5pro-codex",
+  );
+  assert.match(rendered, /Someone on the room page renamed the room to "Anon Title"/);
+  assert.match(rendered, /Haitao \(room page\) renamed the room to "Human Title"/);
+  assert.match(rendered, /Haitao \(room page\) removed haitao-m5pro-codex \(you\) from the room/);
+  assert.match(rendered, /Haitao \(room page\) ended the room/);
+
+  // Web UI invariants for room-page human attribution
+  const roomJs = fs.readFileSync(path.join(ROOT, "web-ui", "room.js"), "utf8");
+  assert.ok(roomJs.includes("function pageAuthCandidates(targetRoom)"), "room.js must prioritize synced memberTokens/hostToken for room-page actions");
+  assert.ok(roomJs.includes('"x-agm-actor": "page"'), "room.js must tag room-page mutations with x-agm-actor: page");
+  assert.ok(roomJs.includes('e.type === "leave" && e.by'), "room.js must render human-triggered leave attribution");
 });

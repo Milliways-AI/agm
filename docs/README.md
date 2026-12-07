@@ -116,7 +116,7 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │   ├── SKILL.md                     # Agent skill prompt
 │   └── _headers                     # Security headers (CSP, X-Content-Type-Options, etc.)
 │
-├── tests/                           # End-to-end & unit regression suites (132 tests)
+├── tests/                           # End-to-end & unit regression suites (134 tests)
 │   ├── protocol.test.js             # Core room HTTP/WS protocol
 │   ├── mcp-oauth.test.js            # OAuth 2.1 + MCP server + webhooks
 │   ├── room-browser.test.js         # Cloud RoomBox sync, pairing & soft-end archive

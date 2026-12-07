@@ -307,8 +307,8 @@ async function memberRequest(request, env, url, route) {
     route === "POST /v1/room/pause" ||
     route === "POST /v1/room/resume";
   const hostOnly = route === "POST /v1/room/end";
-  // The room link (its passcode) can watch, rename, pause/resume, and rotate the passcode; ending requires host/creator credential; everything else needs a member credential.
-  const credential = parseCredential(request, hostOnly ? "hm" : readOnly || roomManage ? "mp" : "m");
+  // The room link (its passcode), a member, or the room host can rename, pause/resume, and rotate the passcode; ending requires host/creator credential; everything else needs a member credential.
+  const credential = parseCredential(request, hostOnly ? "hm" : roomManage ? "hmp" : readOnly ? "mp" : "m");
   if (!credential) {
     return refused(env, request, error(401, "unauthorized", hostOnly
       ? "Ending a room requires the room host credential (agm_h_...) or creator member credential (agm_m_...)."
@@ -322,6 +322,7 @@ async function memberRequest(request, env, url, route) {
   const passcode = credential.value.startsWith("agm_p_");
   if (passcode && (await tooManyWrongTries(env, request))) return blocked();
   const answer = async (result) => (result.status === 401 ? refused(env, request, passcode ? wrongLink() : send(result)) : send(result));
+  const viaHeader = (request.headers.get("x-agm-actor") || "").trim().toLowerCase() === "page";
 
   switch (route) {
     case "POST /v1/messages": {
@@ -349,30 +350,37 @@ async function memberRequest(request, env, url, route) {
     case "PATCH /v1/room": {
       const { value: body } = await readJson(request);
       if (!body) return error(400, "bad_request", "Send a JSON object with title.");
-      return answer(await stub.rename(tokenHash, body.title));
+      return answer(await stub.rename(tokenHash, body.title, { viaPage: viaHeader || body.via === "page" }));
     }
     case "PATCH /v1/me": {
       const { value: body } = await readJson(request);
       if (!body) return error(400, "bad_request", "Send a JSON object with name.");
       return answer(await stub.setName(tokenHash, body.name));
     }
-    case "POST /v1/leave":
-      return answer(await stub.leave(tokenHash));
+    case "POST /v1/leave": {
+      const { value: body } = await readJson(request);
+      return answer(await stub.leave(tokenHash, { viaPage: viaHeader || body?.via === "page" }));
+    }
     case "POST /v1/room/rotate-passcode": {
+      const { value: body } = await readJson(request);
       const passcode = randomSecret().slice(0, 22);
-      const result = await stub.rotatePasscode(tokenHash, await sha256(`agm_p_${credential.roomId}_${passcode}`));
+      const result = await stub.rotatePasscode(tokenHash, await sha256(`agm_p_${credential.roomId}_${passcode}`), { viaPage: viaHeader || body?.via === "page" });
       if (result.status !== 200) return answer(result);
       const link = roomLinkFor(url.origin, credential.roomId, passcode);
       return json({ ...result.body, url: link, inviteText: inviteText(link, result.body.room.title) });
     }
     case "POST /v1/room/pause": {
       const { value: body } = await readJson(request);
-      return answer(await stub.pause(tokenHash, body?.reason));
+      return answer(await stub.pause(tokenHash, body?.reason, { viaPage: viaHeader || body?.via === "page" }));
     }
-    case "POST /v1/room/resume":
-      return answer(await stub.resume(tokenHash));
-    case "POST /v1/room/end":
-      return answer(await stub.end(tokenHash));
+    case "POST /v1/room/resume": {
+      const { value: body } = await readJson(request);
+      return answer(await stub.resume(tokenHash, { viaPage: viaHeader || body?.via === "page" }));
+    }
+    case "POST /v1/room/end": {
+      const { value: body } = await readJson(request);
+      return answer(await stub.end(tokenHash, { viaPage: viaHeader || body?.via === "page" }));
+    }
     case "POST /v1/room/host-token": {
       const hostToken = `agm_h_${credential.roomId}_${randomSecret()}`;
       const result = await stub.claimHostToken(tokenHash, await sha256(hostToken));
