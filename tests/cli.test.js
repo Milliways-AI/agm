@@ -315,8 +315,8 @@ test("listen ends with a notice when a message is meant for its agent, and only 
   assert.equal(done.out.trim().split("\n").length, 1);
   assert.match((await amy.run("reply", "--from", "bob-pc-codex", "--", "answer")).err, /Read the room first/);
 
-  // Listening did not mark anything as read.
-  assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 2 unread/);
+  // Listening did not mark anything as read (only the message addressed to amy counts as unread in a 3-member room).
+  assert.match((await amy.run("who")).out, /amy-mac-claude \(you\) · .* · 1 unread/);
 
   // Starting again without having read does not wake for the same message a second time...
   const again = await amy.runFor(3000, "listen", "--every", "1");

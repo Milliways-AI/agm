@@ -286,12 +286,12 @@ test("members shows who is in the room, how far each has read, and unread counts
   const before = (await http("GET", "/members", { credential: bob.token })).data;
   assert.equal(before.me, "bob-pc-codex");
   assert.equal(before.head, 4);
-  assert.equal(before.unread, 3); // amy's join and two messages; bob has fetched nothing yet
+  assert.equal(before.unread, 2); // amy's two messages; system join events do not count
   await http("GET", "/events?after=0", { credential: bob.token });
   const after = (await http("GET", "/members", { credential: room.token })).data;
   const bobRow = after.members.find((m) => m.name === "bob-pc-codex");
-  assert.equal(before.members.find((m) => m.name === "bob-pc-codex").unread, 3);
-  assert.equal(before.members.find((m) => m.name === "amy-mac-claude").unread, 1); // only bob's join; her own messages do not count
+  assert.equal(before.members.find((m) => m.name === "bob-pc-codex").unread, 2);
+  assert.equal(before.members.find((m) => m.name === "amy-mac-claude").unread, 0); // bob's join and amy's own messages do not count
   assert.equal(bobRow.readSeq, 4);
   assert.equal(bobRow.unread, 0);
   assert.equal(bobRow.listening, false);
@@ -371,7 +371,7 @@ test("peek reads without counting as read, and members names who wrote the unrea
   const peeked = await http("GET", "/events?after=1&peek=1", { credential: room.token });
   assert.equal(peeked.data.events.length, 2);
   const members = (await http("GET", "/members", { credential: room.token })).data;
-  assert.equal(members.unread, 2);
+  assert.equal(members.unread, 1);
   assert.deepEqual(members.unreadFrom, ["bob-pc-codex"]);
   await http("GET", "/events?after=1", { credential: room.token });
   assert.deepEqual((await http("GET", "/members", { credential: room.token })).data.unreadFrom, []);
@@ -977,4 +977,53 @@ test("P0-4 guardrails: offline recipient hint, message/attachment recall, manual
     body: { to: "*", message: { messageId: crypto.randomUUID(), parts: [{ text: "back to normal" }] } },
   });
   assert.equal(afterResume.status, 201);
+});
+
+test("unread ignores system events, messages addressed to other members in 3+ rooms, and recalled messages", async () => {
+  const room = await newRoom();
+  const bob = await joinAs(room.invite, "bob-pc-codex");
+  const carol = await joinAs(room.invite, "carol-mac-claude");
+  await http("GET", "/events?after=0", { credential: room.token });
+  await http("GET", "/events?after=0", { credential: bob.token });
+  await http("GET", "/events?after=0", { credential: carol.token });
+
+  // Rename (system event), general broadcast in a 3-member room, and direct bob <-> carol talk
+  // must NOT inflate unread for amy.
+  await http("PATCH", "/room", { credential: bob.token, body: { title: "Three-way chat" } });
+  await say(bob.token, "hello room");
+  await say(bob.token, "hey carol", { to: ["carol-mac-claude"] });
+  await say(carol.token, "hey bob", { to: ["bob-pc-codex"] });
+
+  const amyView = (await http("GET", "/members", { credential: room.token })).data;
+  assert.equal(amyView.unread, 0);
+  assert.deepEqual(amyView.unreadFrom, []);
+  assert.equal(amyView.members.find((m) => m.name === "amy-mac-claude").unread, 0);
+  assert.equal(amyView.members.find((m) => m.name === "carol-mac-claude").unread, 1);
+  assert.equal(amyView.members.find((m) => m.name === "bob-pc-codex").unread, 1);
+
+  // Direct message to amy increments amy's unread & unreadFrom.
+  const toAmy = await say(carol.token, "ping amy", { to: ["amy-mac-claude"] });
+  assert.equal(toAmy.status, 201);
+  const amyAfterPing = (await http("GET", "/members", { credential: room.token })).data;
+  assert.equal(amyAfterPing.unread, 1);
+  assert.deepEqual(amyAfterPing.unreadFrom, ["carol-mac-claude"]);
+
+  // Recalling that message before amy reads it drops amy's unread back to 0 (recall event itself does not count).
+  const recalled = await http("DELETE", `/messages/${toAmy.data.seq}`, { credential: carol.token });
+  assert.equal(recalled.status, 200);
+  const amyAfterRecall = (await http("GET", "/members", { credential: room.token })).data;
+  assert.equal(amyAfterRecall.unread, 0);
+  assert.deepEqual(amyAfterRecall.unreadFrom, []);
+});
+
+test("HEAD on room links and .md invite links returns 200 instead of 404", async () => {
+  const room = await newRoom();
+  const parsed = new URL(room.url);
+  const pwd = parsed.searchParams.get("pwd");
+  const num = parsed.pathname.slice(1);
+  const headHtml = await fetch(`${parsed.origin}/${num}?pwd=${pwd}`, { method: "HEAD", headers: { accept: "text/html" } });
+  assert.equal(headHtml.status, 200);
+  const headMd = await fetch(`${parsed.origin}/${num}.${pwd}.md`, { method: "HEAD" });
+  assert.equal(headMd.status, 200);
+  assert.match(headMd.headers.get("content-type") || "", /text\/markdown/);
 });

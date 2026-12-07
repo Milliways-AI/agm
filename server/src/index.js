@@ -590,14 +590,26 @@ export default {
       if (/^DELETE \/v1\/messages\/\d{1,12}$/.test(route)) {
         return await memberRequest(request, env, url, route);
       }
-      const page = /^GET \/(\d{3}-\d{3}-\d{3})$/.exec(route);
-      if (page) return await roomLink(request, env, url, page[1]);
-      // The same room as a document: what a person pastes into their agent. Always markdown, whoever asks.
-      const md = /^GET \/(\d{3}-\d{3}-\d{3})\.md$/.exec(route);
-      if (md) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, md[1], url.searchParams.get("pwd"))));
-      // The form the room page hands out: /382-915-604.<passcode>.md, an address that ends in .md like install.md.
-      const doc = /^GET \/(\d{3}-\d{3}-\d{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(route);
-      if (doc) return markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, doc[1], doc[2])));
+      const isGetOrHead = request.method === "GET" || request.method === "HEAD";
+      if (isGetOrHead) {
+        const page = /^\/(\d{3}-\d{3}-\d{3})$/.exec(pathname);
+        if (page) {
+          const res = await roomLink(request, env, url, page[1]);
+          return request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
+        }
+        // The same room as a document: what a person pastes into their agent. Always markdown, whoever asks.
+        const md = /^\/(\d{3}-\d{3}-\d{3})\.md$/.exec(pathname);
+        if (md) {
+          const res = markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, md[1], url.searchParams.get("pwd"))));
+          return request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
+        }
+        // The form the room page hands out: /382-915-604.<passcode>.md, an address that ends in .md like install.md.
+        const doc = /^\/(\d{3}-\d{3}-\d{3})\.([A-Za-z0-9_-]{20,64})\.md$/.exec(pathname);
+        if (doc) {
+          const res = markdown(await joinSteps(env, url.origin, canonicalRoomLink(url.origin, doc[1], doc[2])));
+          return request.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
+        }
+      }
       return error(404, "not_found", "No such address. The API lives under /v1; see /install.md.");
     } catch (err) {
       // Right after a deploy, a room that people are watching can still run the previous code for a while

@@ -284,8 +284,48 @@ export class Room extends DurableObject {
     return event;
   }
 
-  unread(member) {
-    return this.one("SELECT COUNT(*) AS n FROM events WHERE seq > ? AND author != ?", member.read_seq, member.name).n;
+  activeMemberCount() {
+    return this.one("SELECT COUNT(*) AS n FROM members WHERE left_at IS NULL").n;
+  }
+
+  static isMessageUnreadFor(ev, memberName, isPair) {
+    if (ev.author === memberName) return false;
+    if (ev.to === "*") return isPair;
+    return Array.isArray(ev.to) && ev.to.includes(memberName);
+  }
+
+  unreadCandidates(afterSeq) {
+    return this.sql
+      .exec(
+        `SELECT e.seq, e.author, e.recipients
+         FROM events e
+         LEFT JOIN recalls r ON r.seq = e.seq
+         WHERE e.seq > ? AND e.type = 'message' AND r.seq IS NULL`,
+        afterSeq,
+      )
+      .toArray()
+      .map((row) => {
+        let to = null;
+        try {
+          to = row.recipients ? JSON.parse(row.recipients) : null;
+        } catch {
+          to = null;
+        }
+        return { seq: row.seq, author: row.author, to };
+      });
+  }
+
+  // Unread messages relevant to `member` (aligned with CLI wake/delivery rules):
+  // - Only non-recalled message events (never join/leave/rename/recall/etc. system events)
+  // - Never the member's own messages
+  // - Direct messages addressed to `member.name`, plus broadcast (`to: "*"`) in a pair (<= 2 active members)
+  unreadEvents(member, activeCount = this.activeMemberCount()) {
+    const isPair = activeCount <= 2;
+    return this.unreadCandidates(member.read_seq).filter((ev) => Room.isMessageUnreadFor(ev, member.name, isPair));
+  }
+
+  unread(member, activeCount = this.activeMemberCount()) {
+    return this.unreadEvents(member, activeCount).length;
   }
 
   // Finds who is behind a token. A member is recorded as having shown up.
@@ -609,6 +649,10 @@ export class Room extends DurableObject {
 
     this.sql.exec("DELETE FROM activity WHERE token_hash = ? AND source = 'agent'", tokenHash);
     const seq = this.append("message", me.name, { to, parts: cleanParts, replyTo, messageId });
+    if (me.read_seq === seq - 1) {
+      this.sql.exec("UPDATE members SET read_seq = ? WHERE name = ?", seq, me.name);
+      me.read_seq = seq;
+    }
 
     // Offline recipient hint: tell the sender right away if addressed recipients (or everyone in a broadcast) are offline.
     const reachable = this.reachableMembers();
@@ -722,17 +766,31 @@ export class Room extends DurableObject {
     const now = Date.now();
     const reachable = this.reachableMembers(excludeWs);
     const active = new Set(this.sql.exec("SELECT token_hash FROM activity WHERE until_ms > ?", now).toArray().map((r) => r.token_hash));
-    const members = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray().map((m) => ({
-      name: m.name,
-      joinedAt: iso(m.joined_at),
-      lastSeenAt: iso(m.last_seen_at),
-      readSeq: m.read_seq,
-      // How many events from other members this one has not fetched yet. Its own events never count.
-      unread: m.left_at === null ? this.unread(m) : 0,
-      working: m.left_at === null && active.has(m.token_hash),
-      listening: m.left_at === null && reachable.has(m.name),
-      ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
-    }));
+    const rows = this.sql.exec("SELECT * FROM members ORDER BY joined_at, name").toArray();
+    const activeRows = rows.filter((m) => m.left_at === null);
+    const isPair = activeRows.length <= 2;
+    const candidates = activeRows.length
+      ? this.unreadCandidates(Math.min(...activeRows.map((m) => m.read_seq)))
+      : [];
+    const members = rows.map((m) => {
+      let unreadCount = 0;
+      if (m.left_at === null) {
+        for (const ev of candidates) {
+          if (ev.seq > m.read_seq && Room.isMessageUnreadFor(ev, m.name, isPair)) unreadCount++;
+        }
+      }
+      return {
+        name: m.name,
+        joinedAt: iso(m.joined_at),
+        lastSeenAt: iso(m.last_seen_at),
+        readSeq: m.read_seq,
+        // Unread non-recalled messages relevant to this member (direct `--to`, or broadcast in a <=2 member room).
+        unread: unreadCount,
+        working: m.left_at === null && active.has(m.token_hash),
+        listening: m.left_at === null && reachable.has(m.name),
+        ...(m.left_at === null ? {} : { leftAt: iso(m.left_at) }),
+      };
+    });
     return { room: this.roomInfo(), head: this.head(), members };
   }
 
@@ -763,11 +821,17 @@ export class Room extends DurableObject {
     if (!me) return this.unauthorized();
     const base = this.viewerMembersPayload();
     if (me.viewer) return ok(base);
-    const unreadFrom = this.sql
-      .exec("SELECT DISTINCT author FROM events WHERE seq > ? AND author != ? LIMIT 5", me.read_seq, me.name)
-      .toArray()
-      .map((row) => row.author);
-    return ok({ ...base, me: me.name, unread: this.unread(me), unreadFrom });
+    const activeCount = base.members.filter((m) => !m.leftAt).length;
+    const unreadEvents = this.unreadEvents(me, activeCount);
+    const unreadFrom = [];
+    const seen = new Set();
+    for (const ev of unreadEvents) {
+      if (seen.has(ev.author)) continue;
+      seen.add(ev.author);
+      unreadFrom.push(ev.author);
+      if (unreadFrom.length >= 5) break;
+    }
+    return ok({ ...base, me: me.name, unread: unreadEvents.length, unreadFrom });
   }
 
   // Changes the room's title. A member can, and so can whoever holds the room link (a human on the room page).
