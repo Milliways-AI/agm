@@ -302,10 +302,10 @@ test("0.9.37 boxRequest counts invalid agm_b_ secrets as wrong tries and web-ui 
   const res = await fetch(`${API}/box/rooms`, { headers: { authorization: `Bearer ${badToken}` } });
   assert.equal(res.status, 401);
 
-  // Verify room.html handles both 4001 WS close and 401 in HTTP fallback without retrying old passcode
-  const html = fs.readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
-  assert.match(html, /if \(wsRes\.code === 4001\)/);
-  const lockCard401Matches = html.match(/if \(err\.status === 401\)/g) || [];
+  // Verify room.js handles both 4001 WS close and 401 in HTTP fallback without retrying old passcode
+  const roomJs = fs.readFileSync(path.join(ROOT, "web-ui", "room.js"), "utf8");
+  assert.match(roomJs, /if \(wsRes\.code === 4001\)/);
+  const lockCard401Matches = roomJs.match(/if \(err\.status === 401\)/g) || [];
   assert.ok(lockCard401Matches.length >= 2, "expected 401 lock-card handler in both initial catchup and WS fallback");
 });
 

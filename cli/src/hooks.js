@@ -1,45 +1,22 @@
-// New-message reminders inside Claude Code and Codex.
-//
-// Both products can run a command at three moments: when a session starts, when the human sends a prompt,
-// and when the agent is about to stop. `agm hook` is that command. It only says how many messages are
-// waiting and where; the agent then reads them with `agm catchup`, which wraps them as outside input.
-//
-// The approach and the settings layout are ported from agent-irc (https://github.com/mja00/agent-irc,
-// MIT License, cli/agent-irc: install_hooks / run_hook).
-import { spawnSync } from "node:child_process";
+// Generic hook lifecycle runner & installer.
+// Host-specific settings paths and capabilities live in cli/adapters/<agent>/hooks.js.
+// Approach and settings layout ported from agent-irc (https://github.com/mja00/agent-irc, MIT License).
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { call } from "./api.js";
 import { lapsed, wanted, onlyOnce, listenHook } from "./listen.js";
 import { assertValidMemberName } from "./util.js";
+import { claudeHooks, hasClaudeWake, claudeSupportsRewake } from "../adapters/claude/hooks.js";
+import { codexHooks } from "../adapters/codex/hooks.js";
 
-const HOSTS = {
-  claude: path.join(".claude", "settings.json"),
-  codex: path.join(".codex", "hooks.json"),
+export { hasClaudeWake, claudeSupportsRewake };
+
+const HOOK_HOSTS = {
+  claude: claudeHooks,
+  codex: codexHooks,
 };
-function globalSettingsFile(host) {
-  const override = host === "claude" ? process.env.CLAUDE_CONFIG_DIR : process.env.CODEX_HOME;
-  return override ? path.join(override, path.basename(HOSTS[host])) : path.join(os.homedir(), HOSTS[host]);
-}
-function isScopedWorkdir(workdir) {
-  if (!workdir) return false;
-  try {
-    return path.resolve(workdir) !== path.resolve(os.homedir());
-  } catch {
-    return false;
-  }
-}
-export function settingsFile(host, { workdir } = {}) {
-  // For Claude Code, prefer workdir-local `<workdir>/.claude/settings.json` whenever a non-HOME workdir is given
-  // (unless CLAUDE_CONFIG_DIR explicitly overrides it), so multiple Claude agents sharing one OS user never
-  // fire each other's reminders or Stop hooks.
-  if (host === "claude" && !process.env.CLAUDE_CONFIG_DIR && isScopedWorkdir(workdir)) {
-    return path.join(path.resolve(workdir), HOSTS.claude);
-  }
-  return globalSettingsFile(host);
-}
+
 const EVENTS = { SessionStart: "start", UserPromptSubmit: "prompt", Stop: "stop" };
 const MARK = "agm.js\" hook";
 
@@ -55,6 +32,10 @@ const isOursFor = (group, as) => {
   );
 };
 
+export function settingsFile(host, opts = {}) {
+  return HOOK_HOSTS[host].settingsFile(opts);
+}
+
 function readSettings(file) {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -64,27 +45,34 @@ function readSettings(file) {
   }
 }
 
-// Claude Code also reads hooks from the project it runs in, so a wake hook may be set up there instead.
-const claudeSettingsFiles = (workdir) => [
-  ...(isScopedWorkdir(workdir) ? [path.join(path.resolve(workdir), ".claude", "settings.json"), path.join(path.resolve(workdir), ".claude", "settings.local.json")] : []),
-  path.join(process.cwd(), ".claude", "settings.json"),
-  path.join(process.cwd(), ".claude", "settings.local.json"),
-  globalSettingsFile("claude"),
-];
+function writeSettings(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let mode = 0o600;
+  try {
+    mode = fs.statSync(file).mode & 0o777;
+  } catch {}
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
+  fs.renameSync(tmp, file);
+}
 
-export function hasClaudeWake(name, { workdir } = {}) {
-  return claudeSettingsFiles(workdir).some((file) => hasWakeIn(file, name));
+function pickHosts(names) {
+  const hosts = names.length
+    ? names
+    : Object.keys(HOOK_HOSTS).filter((host) => fs.existsSync(path.dirname(HOOK_HOSTS[host].settingsFile())));
+  for (const host of hosts) {
+    if (!HOOK_HOSTS[host]) throw new Error(`Unknown agent "${host}". Known: ${Object.keys(HOOK_HOSTS).join(", ")}.`);
+  }
+  if (!hosts.length) throw new Error("Neither ~/.claude nor ~/.codex exists here. Name the agent: agm hooks install claude");
+  return hosts;
 }
 
 export function installedHosts({ workdir, as } = {}) {
   const found = [];
   const match = (group) => (as ? isOursFor(group, as) : isOurs(group));
-  for (const host of Object.keys(HOSTS)) {
-    const candidates = host === "claude" && isScopedWorkdir(workdir)
-      ? [settingsFile(host, { workdir })]
-      : [settingsFile(host, { workdir }), ...(host === "claude" ? [path.join(process.cwd(), HOSTS.claude)] : [])];
+  for (const [host, cfg] of Object.entries(HOOK_HOSTS)) {
     let hit = false;
-    for (const file of [...new Set(candidates)]) {
+    for (const file of cfg.candidateFiles({ workdir })) {
       if (!fs.existsSync(file)) continue;
       try {
         const data = readSettings(file);
@@ -101,10 +89,10 @@ export function installedHosts({ workdir, as } = {}) {
   return found;
 }
 
-// Removes agm hooks for `as` from global ~/.claude/settings.json when hooks belong in a workdir-local file.
 export function cleanGlobalHooksFor(host, as) {
-  if (!HOSTS[host]) return false;
-  const file = globalSettingsFile(host);
+  const cfg = HOOK_HOSTS[host];
+  if (!cfg) return false;
+  const file = cfg.globalSettingsFile();
   if (!fs.existsSync(file)) return false;
   let data;
   try {
@@ -130,66 +118,17 @@ export function cleanGlobalHooksFor(host, as) {
   return true;
 }
 
-function hasWakeIn(file, name) {
-  try {
-    return (readSettings(file).hooks?.Stop || []).some(group =>
-      (group.hooks || []).some(hook => hook.asyncRewake === true && typeof hook.command === "string"
-        && hook.command.includes(MARK) && (hook.command.endsWith(` --as ${name} rewake`) || hook.command.endsWith(" --format claude rewake"))));
-  } catch {
-    return false;
-  }
-}
-
-function writeSettings(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  let mode = 0o600;
-  try {
-    mode = fs.statSync(file).mode & 0o777;
-  } catch {}
-  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
-  fs.renameSync(tmp, file);
-}
-
-function pickHosts(names) {
-  const hosts = names.length ? names : Object.keys(HOSTS).filter((host) => fs.existsSync(path.dirname(settingsFile(host))));
-  for (const host of hosts) if (!HOSTS[host]) throw new Error(`Unknown agent "${host}". Known: ${Object.keys(HOSTS).join(", ")}.`);
-  if (!hosts.length) throw new Error("Neither ~/.claude nor ~/.codex exists here. Name the agent: agm hooks install claude");
-  return hosts;
-}
-
-export function claudeSupportsRewake() {
-  if (process.env.AGM_CLAUDE_VERSION) {
-    const version = /^(\d+)\.(\d+)\.(\d+)/.exec(String(process.env.AGM_CLAUDE_VERSION).trim());
-    return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
-  }
-  const bin = (process.env.AGM_CLAUDE_BIN || "claude").trim();
-  if (!bin) return false;
-  const opts = { encoding: "utf8", timeout: 3000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
-  let res = spawnSync(bin, ["--version"], { ...opts, shell: false });
-  if (process.platform === "win32" && res.error && (res.error.code === "ENOENT" || res.error.code === "EINVAL")) {
-    const quoted = `"${bin.replace(/"/g, '""')}"`;
-    res = spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${quoted} --version"`], {
-      ...opts,
-      shell: false,
-      windowsVerbatimArguments: true,
-    });
-  }
-  const raw = typeof res.stdout === "string" ? res.stdout : "";
-  const version = /^(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
-  return !!(version && (+version[1] > 2 || (+version[1] === 2 && (+version[2] > 1 || (+version[2] === 1 && +version[3] >= 296)))));
-}
-
 export function install(names, as, { workdir } = {}) {
   if (as !== undefined && as !== null && as !== "") {
     assertValidMemberName(as, "agent name for hooks");
   }
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agm.js");
   for (const host of pickHosts(names)) {
-    const file = settingsFile(host, { workdir });
+    const cfg = HOOK_HOSTS[host];
+    const file = cfg.settingsFile({ workdir });
     const data = readSettings(file);
     const hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
-    const rewake = host === "claude" && claudeSupportsRewake();
+    const rewake = cfg.supportsRewake();
     for (const event of Object.keys(EVENTS)) {
       const handler = { type: "command", command: `"${process.execPath}" "${script}" hook --format ${host}${as ? ` --as ${as}` : ""}`, timeout: 15 };
       const existing = Array.isArray(hooks[event]) ? hooks[event] : [];
@@ -208,7 +147,8 @@ export function install(names, as, { workdir } = {}) {
 export function uninstall(names, { workdir, as } = {}) {
   const match = (group) => (as ? isOursFor(group, as) : isOurs(group));
   for (const host of pickHosts(names)) {
-    const files = [...new Set([settingsFile(host, { workdir }), globalSettingsFile(host)])];
+    const cfg = HOOK_HOSTS[host];
+    const files = [...new Set([cfg.settingsFile({ workdir }), cfg.globalSettingsFile()])];
     for (const file of files) {
       if (!fs.existsSync(file)) continue;
       const data = readSettings(file);
@@ -235,7 +175,6 @@ export function uninstall(names, { workdir, as } = {}) {
 // Runs inside the agent's session. It must never fail, hang or print anything unexpected:
 // a server that is down must not be able to break someone's coding session.
 export async function run(state, as, { format, restart, rewake } = {}) {
-  // The agent this reminder was installed for; with no name, only speak when there is exactly one agent here.
   const names = Object.keys(state.profiles || {});
   const name = as || process.env.AGM_AS || (names.length === 1 ? names[0] : null);
   const rooms = Object.values(state.profiles?.[name]?.rooms || {});
@@ -249,7 +188,7 @@ export async function run(state, as, { format, restart, rewake } = {}) {
   const kind = EVENTS[eventName];
   if (rewake) {
     if (kind && format === "claude" && event.session_id) {
-      const candidates = name ? [name] : names.filter(profile => wanted(profile)?.session === event.session_id);
+      const candidates = name ? [name] : names.filter((profile) => wanted(profile)?.session === event.session_id);
       if (candidates.length !== 1) return;
       for (const profile of candidates) {
         if (Object.keys(state.profiles?.[profile]?.rooms || {}).length) await listenHook(profile, event.session_id);
@@ -257,10 +196,7 @@ export async function run(state, as, { format, restart, rewake } = {}) {
     }
     return;
   }
-  // stop_hook_active marks the stop that follows our own reminder; reminding again would loop the session.
   if (!kind || (kind === "stop" && event.stop_hook_active)) return;
-  // Hooks installed for the whole computer account run in every session of that program, including other
-  // agents' sessions. Once this name is bound to a session, only that session hears about its rooms.
   const bound = name ? wanted(name) : null;
   if (bound?.session && event.session_id && bound.session !== event.session_id) return;
 
@@ -279,7 +215,6 @@ export async function run(state, as, { format, restart, rewake } = {}) {
       }
     }),
   );
-  // Restart only the Codex session that originally started this listener.
   if (format === "codex" && restart && name) {
     try {
       const info = lapsed(name) ? wanted(name) : null;
@@ -293,8 +228,6 @@ export async function run(state, as, { format, restart, rewake } = {}) {
   }
   if (!waiting.length) return;
 
-  // One line per room, with who wrote and the exact command to read. No message text and no room title:
-  // both are written by other people, and this notice lands in the agent's context with the weight of a system note.
   const text = [
     `[Agent DM notice for ${name}]`,
     ...waiting,

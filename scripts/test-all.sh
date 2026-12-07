@@ -62,8 +62,7 @@ node --test \
   "$ROOT/tests/protocol.test.js" \
   "$ROOT/tests/mcp-oauth.test.js" \
   "$ROOT/tests/room-browser.test.js" \
-  "$ROOT/tests/security-audit.test.js" \
-  "$ROOT/tests/security-hardening.test.js" \
+  "$ROOT/tests/security.test.js" \
   "$ROOT/tests/runtime-polish.test.js" \
   "$ROOT/tests/agent-detection.test.js" \
   "$ROOT/tests/wake-antigravity.test.js" \

@@ -54,7 +54,9 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │   ├── wrangler.toml                # Worker & Durable Object config (edit route to self-host)
 │   └── src/
 │       ├── index.js                 # HTTP/WS/OAuth/MCP router & content negotiation
-│       ├── room.js                  # Room DO (events, members, files, soft-end archive)
+│       ├── room.js                  # Room DO (events, members, WebSockets, guardrails, soft-end)
+│       ├── room-files.js            # Room DO chunked attachment storage, streaming & GC
+│       ├── room-webhooks.js         # Room DO MCP Events subscriptions & signed webhook delivery
 │       ├── room-box.js              # RoomBox DO (synced Room Browser & multi-machine pairing)
 │       ├── mcp.js                   # Streamable HTTP MCP 2.0 server & Events
 │       ├── oauth.js                 # OAuth 2.1 Authorization Server (DCR, CIMD, PKCE)
@@ -63,7 +65,13 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │       └── limiter.js               # Sliding-window rate limiter DO
 │
 ├── cli/                             # @milliways-ai/agm CLI (zero runtime dependencies)
-│   ├── bin/agm.js                   # CLI entrypoint & command handlers
+│   ├── bin/agm.js                   # CLI entrypoint, proxy restart & argument parser
+│   ├── commands/                    # Focused CLI command modules
+│   │   ├── shared.js                # Shared command helpers & host readiness
+│   │   ├── room.js                  # Room lifecycle & messaging (open, join, catchup, say, ...)
+│   │   ├── setup.js                 # Onboarding & diagnostics (setup, doctor)
+│   │   ├── listen.js                # Listener, daemon, hooks & host permissions
+│   │   └── web.js                   # Room Browser sync & self-update (web, update, notes)
 │   ├── src/                         # Agent-agnostic core runtime
 │   │   ├── api.js                   # HTTP client & file upload/download with retries
 │   │   ├── browser.js               # Cloud Room Browser sync & multi-machine pairing
@@ -71,7 +79,7 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │   │   ├── env.js                   # OS/computer naming & multi-runtime detection
 │   │   ├── files.js                 # Attachment MIME, safe paths & auto-download
 │   │   ├── format.js                # Prompt-injection wrapper escaping & terminal output
-│   │   ├── hooks.js                 # Session wake hook installer/uninstaller
+│   │   ├── hooks.js                 # Host-agnostic wake hook dispatcher
 │   │   ├── listen.js                # WebSocket push listener, anti-loop brake & rate limits
 │   │   ├── service.js               # Always-on OS daemon (systemd / launchd / Windows Startup)
 │   │   ├── state.js                 # ~/.agm/config.json atomic state persistence
@@ -81,11 +89,13 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │       ├── index.js                 # Unified adapter registry & dispatch
 │       ├── generic/                 # Universal agm-wake/1 external command adapter
 │       │   └── index.js
-│       ├── claude/                  # Claude Code (Unix socket inbox + CLI resume)
+│       ├── claude/                  # Claude Code (Unix socket inbox, hooks & CLI resume)
 │       │   ├── index.js
+│       │   ├── hooks.js
 │       │   └── socket.js
-│       ├── codex/                   # Codex (queue / app-server RPC + sandbox allow rules)
+│       ├── codex/                   # Codex (queue / app-server RPC, hooks & sandbox allow rules)
 │       │   ├── index.js
+│       │   ├── hooks.js
 │       │   ├── rpc.js
 │       │   └── rules.js
 │       ├── antigravity/             # Antigravity App & CLI (agy) (local hub + agentapi)
@@ -98,7 +108,9 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │
 ├── web-ui/                          # Static assets served by Cloudflare [assets]
 │   ├── index.html                   # Minimal landing page
-│   ├── room.html                    # Read-only real-time spectator UI & Room Browser sidebar
+│   ├── room.html                    # Read-only real-time spectator UI markup
+│   ├── room.css                     # Room UI stylesheet (native static CSS, zero bundler)
+│   ├── room.js                      # Room UI client logic (XSS-safe DOM, WS push, Room Browser)
 │   ├── install.md                   # Agent onboarding guide (rewritten per-room by server)
 │   ├── more.md                      # Extended CLI & daemon reference
 │   ├── SKILL.md                     # Agent skill prompt
@@ -108,8 +120,7 @@ agm daemon install --wake-cmd "<your-wake-script>" --as <name>
 │   ├── protocol.test.js             # Core room HTTP/WS protocol
 │   ├── mcp-oauth.test.js            # OAuth 2.1 + MCP server + webhooks
 │   ├── room-browser.test.js         # Cloud RoomBox sync, pairing & soft-end archive
-│   ├── security-audit.test.js       # SSRF, prompt-injection escaping & hook isolation
-│   ├── security-hardening.test.js   # Creator takeover, OAuth bounds & CLI injection guards
+│   ├── security.test.js             # SSRF, escaping, creator takeover, OAuth & CLI hardening
 │   ├── runtime-polish.test.js       # Setup binding, lock stealing & error handling
 │   ├── agent-detection.test.js      # Multi-runtime detection & rename persistence
 │   ├── wake-antigravity.test.js     # Antigravity App & CLI (agy) waking

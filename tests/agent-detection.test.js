@@ -239,12 +239,12 @@ test("RoomBox rename persistence: explicit titleUpdated resists stale passive me
   }
 });
 
-test("web-ui/room.html rename updates cache, lastMembersPayload, awaits RoomBox titleUpdated, and handles WS rename events", () => {
-  const html = readFileSync(path.join(ROOT, "web-ui", "room.html"), "utf8");
-  assert.match(html, /function updateCachedTitle\(key, title\)/);
-  assert.match(html, /updateCachedTitle\(targetRoom\.key, newTitle\)/);
-  assert.match(html, /await pushCloudBoxRooms\(\[\{ number: targetRoom\.number, pwd: targetRoom\.pwd, title: newTitle, titleUpdated: true \}\]\)/);
-  assert.match(html, /if \(ev\.type === "rename" && typeof ev\.title === "string"/);
-  assert.match(html, /lastMembersPayload\.room\.title = renamedTitle/);
-  assert.match(html, /const liveTitle = \(current && current\.key === cr\.key && lastMembersPayload/);
+test("web-ui/room.js rename updates cache, lastMembersPayload, awaits RoomBox titleUpdated, and handles WS rename events", () => {
+  const roomJs = readFileSync(path.join(ROOT, "web-ui", "room.js"), "utf8");
+  assert.match(roomJs, /function updateCachedTitle\(key, title\)/);
+  assert.match(roomJs, /updateCachedTitle\(targetRoom\.key, newTitle\)/);
+  assert.match(roomJs, /await pushCloudBoxRooms\(\[\{ number: targetRoom\.number, pwd: targetRoom\.pwd, title: newTitle, titleUpdated: true \}\]\)/);
+  assert.match(roomJs, /if \(ev\.type === "rename" && typeof ev\.title === "string"/);
+  assert.match(roomJs, /lastMembersPayload\.room\.title = renamedTitle/);
+  assert.match(roomJs, /const liveTitle = \(current && current\.key === cr\.key && lastMembersPayload/);
 });

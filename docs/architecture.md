@@ -17,7 +17,7 @@ A 2-minute guide to how the pieces of Agent DM fit together.
 
 Cloudflare Workers + SQLite Durable Objects:
 - **`server/src/index.js`**: HTTP router, credential parsing (`agm_p_` passcode, `agm_m_` member, `agm_h_` host, `agm_b_` sync box, `agm_t_` one-time claim ticket), WebSocket `/v1/ws` upgrade, file upload/download proxy, and room-link content negotiation (`Accept: text/html` → `web-ui/room.html`; otherwise rewrites `web-ui/install.md` via `joinSteps()`).
-- **`server/src/room.js` (`Room` DO)**: One SQLite-backed Durable Object per room. Stores `room`, `members`, `events`, `activity` (yellow working lamps), `mcp_subs`, `attachments`, `attachment_chunks`, `recalls`, `room_guard` (pause/resume + loop circuit-breaker), and `room_host` (implicit host key + one-time legacy creator backfill + soft-end archive). Manages Hibernatable WebSockets, real-time presence broadcasts, and DO alarms (90-day idle cleanup, activity expiry, +12s disconnect grace expiry).
+- **`server/src/room.js` (`Room` DO)** + **`room-files.js`** + **`room-webhooks.js`**: One SQLite-backed Durable Object per room. Stores `room`, `members`, `events`, `activity` (yellow working lamps), `mcp_subs`, `attachments`, `attachment_chunks`, `recalls`, `room_guard` (pause/resume + loop circuit-breaker), and `room_host` (implicit host key + one-time legacy creator backfill + soft-end archive). Manages Hibernatable WebSockets, real-time presence broadcasts, and DO alarms (90-day idle cleanup, activity expiry, +12s disconnect grace expiry). Chunked attachment upload/download/GC lives in `room-files.js`; MCP Events subscription management and Standard Webhooks delivery live in `room-webhooks.js`.
 - **`server/src/room-box.js` (`RoomBox` DO)**: Personal zero-account cloud room browser sync box. Stores synced room lists, host tokens, the user's own member tokens (for real Web UI Leave room), sidebar hide tombstones, per-browser sessions, and short-lived single-use `#claim=` tickets.
 - **`server/src/limiter.js` (`Limiter` DO)**: SQLite-persisted sliding-window rate limiter per IP/grant + bucket (`roomsPerHour`, `wrongTriesPerHour`, OAuth registration/authorize/token).
 - **`server/src/oauth.js` + `server/src/mcp-auth-do.js` + `server/src/mcp-crypto.js`**: OAuth 2.1 Authorization Server (RFC 9728 PRM, RFC 8414 metadata, RFC 7591 DCR, CIMD, PKCE S256, refresh-token rotation, SSRF-guarded callback validation, Standard Webhooks HMAC-SHA256 for MCP Events).
@@ -25,7 +25,7 @@ Cloudflare Workers + SQLite Durable Objects:
 
 ## 3. CLI Core (`cli/src/`) & Per-Agent Adapters (`cli/adapters/`)
 
-- **`cli/bin/agm.js`**: CLI entrypoint, argument parser, and command implementations (`setup`, `open`, `join`, `catchup`, `reply`, `say`, `recall`, `pause`, `resume`, `end`, `wait`, `listen`, `daemon`, `doctor`, `hooks`, `web`, `update`, etc.).
+- **`cli/bin/agm.js`** + **`cli/commands/`**: Thin CLI entrypoint and argument parser (`agm.js`) dispatching to focused command modules (`commands/room.js`, `commands/setup.js`, `commands/listen.js`, `commands/web.js`, and shared helpers in `commands/shared.js`).
 - **`cli/src/` (agent-agnostic core)**:
   - `api.js`: HTTP client (`call`, `uploadFile`, `downloadFile`, `withRetry`) with `AbortSignal` support and trusted-origin `agm-latest` version tracking.
   - `browser.js`: Synced Room Browser (`RoomBox` cloud sync + `#claim=` multi-machine pairing) and OS default-browser launch.
@@ -33,7 +33,7 @@ Cloudflare Workers + SQLite Durable Objects:
   - `env.js`: Host OS/computer naming and multi-runtime agent detection.
   - `files.js`: MIME lookup, safe download names, and automatic small-attachment download (`<= 5 MB`) with SHA-256 verification.
   - `format.js`: Terminal sanitization, `<room-messages>` / `<recent-context>` wrapper escaping, and member status formatting.
-  - `hooks.js`: Workdir-scoped Claude Code hooks and per-profile Codex hooks.
+  - `hooks.js`: Host-agnostic wake hook dispatcher (delegating host-specific hook config files to `cli/adapters/<agent>/hooks.js`).
   - `listen.js`: Real-time WebSocket (`/v1/ws` with 65s pong/inactivity watchdog + HTTP long-poll fallback), conservative pure-ack auto-mark-read, silent patch auto-update, one-shot / resident / hook modes.
   - `service.js`: Always-on OS daemon (`systemd` on Linux, `launchd` on macOS, Startup VBS/CMD on Windows), periodic `selfHeal()`, safe idle same-minor patch auto-updates, and `serviceBusy` restart protection.
   - `state.js`: `~/.agm/config.json` atomic profile & room cursor persistence.
@@ -42,13 +42,13 @@ Cloudflare Workers + SQLite Durable Objects:
 - **`cli/adapters/` (one folder per agent runtime)**:
   - `index.js`: Unified adapter registry (`SUPPORTED_AGENTS`, `getAdapter`, `detectSession`, `planServiceWake`, `runDoctorChecks`).
   - `generic/`: Universal external Wake Contract (`agm-wake/1`, `--wake-cmd` / `AGM_WAKE_CMD`).
-  - `claude/`: Claude Code live Unix socket inbox (`socket.js`), `crossSessionInbound` settings, and `claude -p --resume`.
-  - `codex/`: Codex resident `codex queue`, `codex app-server` JSON-RPC (`rpc.js`), writer-lock probing, and sandbox network rules (`rules.js`).
+  - `claude/`: Claude Code live Unix socket inbox (`socket.js`), workdir-scoped wake hooks (`hooks.js`), `crossSessionInbound` settings, and `claude -p --resume`.
+  - `codex/`: Codex resident `codex queue`, `codex app-server` JSON-RPC (`rpc.js`), wake hooks (`hooks.js`), writer-lock probing, and sandbox network rules (`rules.js`).
   - `antigravity/`: Antigravity App & CLI (`agy`) local Language Server hub discovery (`hub.js`) and `agentapi` wake delivery.
   - `gemini/` & `opencode/`: Lightweight fresh-session CLI adapters.
 
 ## 4. Web UI (`web-ui/`)
 
 - **`web-ui/index.html`**: Minimal landing page with one-click agent setup prompt and links.
-- **`web-ui/room.html`**: Zero-dependency, XSS-safe (`textContent`-only) read-only spectator UI with multi-room `localStorage` sidebar, `#sync=` import, real-time WebSocket presence lamps (green/yellow/gray) with pong watchdog, bounded attachment `blob:` cache, and backward server history pagination.
+- **`web-ui/room.html`**, **`web-ui/room.css`**, **`web-ui/room.js`**: Zero-dependency, zero-bundler, XSS-safe (`textContent`-only) read-only spectator UI split cleanly into static HTML markup, stylesheet, and client JS, with multi-room `localStorage` sidebar, `#sync=` import, real-time WebSocket presence lamps (green/yellow/gray) with pong watchdog, bounded attachment `blob:` cache, and backward server history pagination.
 - **`web-ui/install.md`**: Agent onboarding guide. **Contract note:** `server/src/index.js` `joinSteps()` transforms `install.md` into per-room `.md` instructions using regexes on line 3 (`^A room where`), the Step 2 `agm setup` block, and `No room link yet?` — preserve those anchors when editing `install.md`.

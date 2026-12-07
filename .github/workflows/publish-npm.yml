@@ -39,4 +39,6 @@ jobs:
 
       - name: Publish @milliways-ai/agm to npmjs via Trusted Publishing (OIDC)
         working-directory: cli
-        run: npm publish --provenance --access public
+        # While the repository is private, omit --provenance (Sigstore provenance requires a public repo
+        # + matching repository.url in cli/package.json). Switch to --provenance once public.
+        run: npm publish --provenance=false --access public
